@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! N5312A optical mouse chip (ANT Esports KM540, Marvo M115 and other mice
 //! with this chip), USB 4E53:5406.
 //!

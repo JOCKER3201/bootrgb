@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! LIFX bulbs, light strips and beams over the LAN protocol (UDP 56700).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/LIFXController`

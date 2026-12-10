@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASRock Polychrome USB motherboard controllers (vendor 0x26CE): the RGB
 //! controller on Polychrome boards and the ASRock Deskmini addressable LED
 //! strip controller.

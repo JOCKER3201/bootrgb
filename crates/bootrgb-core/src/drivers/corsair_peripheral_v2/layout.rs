@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The keyboard key maps of the Corsair V2 keyboards.
 //!
 //! OpenRGB builds these maps with its `KeyboardLayoutManager`: a base map

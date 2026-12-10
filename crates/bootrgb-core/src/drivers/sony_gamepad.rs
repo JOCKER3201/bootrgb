@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Sony DualShock 4 and DualSense (and DualSense Edge) gamepads: the light
 //! bar and, on the DualSense, the five player LEDs.
 //!

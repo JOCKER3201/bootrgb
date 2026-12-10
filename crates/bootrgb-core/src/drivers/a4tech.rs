@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A4Tech Bloody peripherals: the B820R keyboard and the W60 Pro, W70 Max,
 //! W90 Max and W90 Pro mice and the MP 50RS mouse mat.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! BootRGB: a GTK 4 / libadwaita front end for bootrgb. Detects the RGB
 //! hardware, shows colour changes live and saves them to the user
 //! configuration that the boot service applies.

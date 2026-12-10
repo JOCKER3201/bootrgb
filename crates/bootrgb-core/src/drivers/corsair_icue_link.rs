@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair iCUE LINK System Hub (USB 0x1B1C:0x0C3F) and the iCUE LINK
 //! devices on its chain: fans, AIO coolers, pump caps, and so on.
 //!

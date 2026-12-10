@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte / AORUS graphics cards with the RGB Fusion 2 controller (NVIDIA
 //! GeForce RTX 20 to 50 series and AMD Radeon RX 6000 to 9000 series) over
 //! the GPU's I2C adapters; port of OpenRGB's `GigabyteRGBFusion2GPUController`

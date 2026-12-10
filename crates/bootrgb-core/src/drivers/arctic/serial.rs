@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A minimal Linux serial port layer for the Arctic and DMX drivers: USB
 //! serial port discovery through sysfs and raw 8N1/8N2 port I/O with
 //! modem-control and break support.

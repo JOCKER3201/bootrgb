@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair Vengeance RGB, the original single-zone DDR4 modules, over SMBus.
 //!
 //! Detection and protocol follow OpenRGB's `CorsairVengeanceController`

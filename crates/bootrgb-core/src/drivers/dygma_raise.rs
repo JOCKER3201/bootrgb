@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Dygma Raise split keyboard over its USB serial port (Focus protocol);
 //! port of OpenRGB's `DygmaRaiseController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

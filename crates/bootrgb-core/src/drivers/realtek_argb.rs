@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Realtek USB ARGB controllers (RTL9209 "HID to SCSI" bridge, USB
 //! `0BDA:9209`) that drive up to five addressable RGB groups, found on
 //! several vendors' ARGB hubs and cases.

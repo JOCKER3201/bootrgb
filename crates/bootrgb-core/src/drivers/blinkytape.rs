@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! BlinkyTape USB LED strips (Blinkinlabs), USB 1D50:605E, driven over the
 //! USB serial port.
 //!

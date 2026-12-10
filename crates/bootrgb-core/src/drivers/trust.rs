@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Trust GXT 114 and GXT 180 gaming mice.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/TrustController`

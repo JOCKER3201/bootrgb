@@ -3,11 +3,24 @@
 bootrgb sets the colours of RGB hardware early during boot (dinit service,
 before any desktop) and offers a GTK 4 / libadwaita front end that is simpler
 than OpenRGB. Device protocols are ported from OpenRGB release 1.1
-(GPL-2.0-or-later); bootrgb is GPL-2.0-or-later as well, except
-`drivers/gigabyte_fusion2_usb/layouts.rs`, which is derived from OpenRGB's
-GPL-2.0-only `GigabyteFusion2USB_Devices.cpp` (so `bootrgb-core` is
-`GPL-2.0-or-later AND GPL-2.0-only`, and the binaries are distributable
-under GPL-2.0 only). Do not port further GPL-2.0-only OpenRGB files without
+(GPL-2.0-or-later); bootrgb is GPL-2.0-or-later as well, except these
+files, which are derived from GPL-2.0-only OpenRGB files and are
+GPL-2.0-only themselves:
+
+- `drivers/gigabyte_fusion2_usb/layouts.rs` (`GigabyteFusion2USB_Devices.cpp`)
+- `drivers/hid_lamp_array.rs` (`HIDLampArrayController`, plus two hidapi
+  utility functions under hidapi's BSD-3-Clause option)
+- `drivers/lian_li/uni_hub_hid.rs` (`LianLiUniHubSLController`)
+- `drivers/mountain_keyboard/everest60.rs` and
+  `drivers/mountain_keyboard/modes.rs` (`Mountain60KeyboardController`,
+  `RGBController_Mountain60Keyboard`)
+
+`drivers/qmk/hsv.rs` is MIT (a port of OpenRGB's `qt/hsv.cpp` by Martin
+Mitas, notice kept). So `bootrgb-core` is
+`GPL-2.0-or-later AND GPL-2.0-only AND BSD-3-Clause AND MIT`, and the
+binaries are distributable under GPL-2.0 only. Every source file carries an SPDX
+header; `NOTICE` lists the OpenRGB files each module is ported from and
+their authors. Do not port further GPL-2.0-only OpenRGB files without
 noting them here and in the file's SPDX header.
 
 ## Workspace

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ENE (ASUS Aura) SMBus RGB controllers on motherboards and graphics
 //! cards, plus the register layer the storage variants (ROG Arion, XPG
 //! Spectrix S40G, see `ene_storage`) share.

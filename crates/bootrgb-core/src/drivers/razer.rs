@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Razer Chroma devices: keyboards, laptops, mice, keypads, mouse mats,
 //! headsets, speakers, docks, the Chroma Addressable RGB Controller, the
 //! Kraken headset families and the Hanbo Chroma AIO cooler.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! CRYORIG H7 Quad Lumi CPU cooler (NZXT vendor id 0x1E71, product 0x1712).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/CryorigH7QuadLumiController`

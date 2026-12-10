@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! PNY GeForce RTX 40 series (XLR8 VERTO and UPRISING) graphics cards, lit
 //! through the NVIDIA I2C adapters.
 //!

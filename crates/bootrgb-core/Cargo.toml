@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 # drivers/gigabyte_fusion2_usb/layouts.rs is derived from OpenRGB's
 # GPL-2.0-only board table; everything else is GPL-2.0-or-later.
-license = "GPL-2.0-or-later AND GPL-2.0-only"
+license = "GPL-2.0-or-later AND GPL-2.0-only AND BSD-3-Clause AND MIT"
 publish.workspace = true
 
 [lib]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS TUF Gaming and ROG keyboards (OpenRGB `AuraTUFKeyboardController`,
 //! `RGBController_AuraTUFKeyboard`, `AsusAuraTUFKeyboardLayouts.h`): ROG
 //! Azoth, Claymore, Falchion, Strix Flare (II / Animate), Strix Scope

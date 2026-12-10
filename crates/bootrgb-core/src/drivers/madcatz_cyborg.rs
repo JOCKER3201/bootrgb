@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! MadCatz (Saitek) Cyborg Gaming Light, a USB ambient light.
 //!
 //! Ported from OpenRGB's `MadCatzCyborgController` (GPL-2.0-or-later,

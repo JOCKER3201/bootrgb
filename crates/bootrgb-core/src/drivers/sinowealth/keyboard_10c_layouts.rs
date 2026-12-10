@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! LED layouts of the Sinowealth 0x010C keyboards, generated from OpenRGB
 //! 1.1 `SinowealthKeyboard10cDevices.cpp` through its
 //! `KeyboardLayoutManager` (ANSI QWERTY base, the per-model key values and

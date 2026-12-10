@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lenovo Legion K500 keyboard: OpenRGB `LenovoK500Controller` and
 //! `RGBController_LenovoK500`.
 //!

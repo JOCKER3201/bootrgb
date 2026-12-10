@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte AORUS PC cases with a Holtek lighting controller (AORUS C300
 //! GLASS, VID 0x1044 PID 0x7A30): one RGB zone for the whole case.
 //!

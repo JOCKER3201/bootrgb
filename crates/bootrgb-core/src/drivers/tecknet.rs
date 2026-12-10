@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Tecknet M008 gaming mouse (logo LED), USB 04D9:FC05.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/TecknetController`

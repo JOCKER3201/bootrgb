@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! First-generation ASUS ROG mice (OpenRGB `AsusAuraMouseGen1Controller`,
 //! `RGBController_AsusROGStrixEvolve`, `RGBController_AsusROGSpatha`):
 //! ROG Strix Evolve, ROG Spatha (wired and wireless).

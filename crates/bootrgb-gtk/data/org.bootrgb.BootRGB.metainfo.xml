@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>org.bootrgb.BootRGB</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>GPL-2.0-or-later</project_license>
+  <project_license>GPL-2.0-or-later AND GPL-2.0-only AND BSD-3-Clause AND MIT</project_license>
   <name>BootRGB</name>
   <summary>Set RGB colours that stay from early boot</summary>
   <description>

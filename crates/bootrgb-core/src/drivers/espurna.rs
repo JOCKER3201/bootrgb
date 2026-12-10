@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Espurna firmware RGB lights (ESP8266 bulbs and controllers) over their
 //! HTTP API.
 //!

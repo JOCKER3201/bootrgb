@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Skydimo serial LED devices (monitor, TV and desk backlight strips with a
 //! CH340 USB serial bridge).
 //!

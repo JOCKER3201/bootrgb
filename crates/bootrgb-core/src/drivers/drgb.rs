@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! DRGB LED controllers (DeepRGB, Airgoo, NEEDMAX, JPU, YICO): USB boxes
 //! that drive up to 36 addressable LED channels.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The crate-wide error type.
 
 use std::fmt;

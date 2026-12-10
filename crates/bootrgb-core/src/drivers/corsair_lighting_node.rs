@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair Lighting Node family: Lighting Node Core and Pro, Commander
 //! Pro, LS100 Lighting Kit, LT100, 1000D Obsidian and SPEC OMEGA RGB
 //! (USB HID, vendor id 0x1B1C), with two RGB headers (LED strips, HD/SP/ML

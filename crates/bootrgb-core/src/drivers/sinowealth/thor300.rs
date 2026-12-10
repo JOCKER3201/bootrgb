@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Genesis Thor 300 (OpenRGB `SinowealthKeyboard90Controller`,
 //! `RGBController_SinowealthKeyboard90`).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG STRIX / AREZ STRIX / TUF graphics cards with the Aura GPU
 //! controller (GeForce GTX 10 to RTX 20 series, one TUF RTX 3060 Ti and
 //! Radeon RX 400 to RX 5700 XT cards).

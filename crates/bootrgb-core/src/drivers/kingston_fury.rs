@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Kingston Fury Beast / Renegade RGB DDR4 and DDR5 modules (SPD-matched)
 //! over SMBus; port of OpenRGB's `KingstonFuryDRAMController`
 //! (GPL-2.0-or-later, https://gitlab.com/CalcProgrammer1/OpenRGB).

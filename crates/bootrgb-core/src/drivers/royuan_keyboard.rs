@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ROYUAN-based keyboards (USB vendor id 0x3151): Akko 3068B Plus,
 //! Skyloong GK68HE Pro, Epomaker TH80 Pro (cable and dongle) and Attack
 //! Shark K86.

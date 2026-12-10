@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Nollie addressable RGB controllers (32/16/8/1 channel and 28 series,
 //! also with the OS2 firmware and the OS2_1 composite devices), including
 //! the Prism8.

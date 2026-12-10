@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! LED tables of the Lenovo Legion laptop keyboards, generated from
 //! OpenRGB 1.1 `Controllers/LenovoControllers/LenovoDevices.h`
 //! (GPL-2.0-or-later). Each entry is (LED number, OpenRGB LED name).

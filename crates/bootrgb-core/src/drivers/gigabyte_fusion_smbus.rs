@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte motherboards with the first-generation RGB Fusion controller on
 //! the chipset SMBus ("Gigabyte RGB Fusion SMBus" in OpenRGB).
 //!

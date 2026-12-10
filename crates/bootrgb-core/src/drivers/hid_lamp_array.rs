@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only AND BSD-3-Clause
+//
 //! HID LampArray devices (HID Usage Page 0x59, "Lighting and Illumination"),
 //! the standard lighting interface of keyboards, mice and other peripherals;
-//! port of OpenRGB's `HIDLampArrayController` (GPL-2.0-only; OpenRGB takes
-//! the report descriptor walk from hidapi, whose notice applies to that
-//! part, https://gitlab.com/CalcProgrammer1/OpenRGB).
+//! port of OpenRGB's `HIDLampArrayController` (GPL-2.0-only, so this file is
+//! GPL-2.0-only too; OpenRGB takes the report descriptor walk from hidapi,
+//! whose notice is kept above `item_size`,
+//! https://gitlab.com/CalcProgrammer1/OpenRGB).
 //!
 //! Detection (OpenRGB `REGISTER_HID_DETECTOR_PU_ONLY`): every hidraw node
 //! with the usage pair page 0x59, usage 0x01 (LampArray), whatever the
@@ -110,6 +113,31 @@ impl ReportIds {
             && self.control != 0
     }
 }
+
+// `item_size` and `item_value` are ports of two utility functions that
+// OpenRGB's `hid_util.h` takes from hidapi, used here under hidapi's
+// BSD-style licence (BSD-3-Clause, full text in NOTICE). The notice of
+// that file, kept as it is:
+//
+//  HIDAPI - Multi-Platform library for
+//  communication with HID devices.
+//
+//  Alan Ott
+//  Signal 11 Software
+//
+//  libusb/hidapi Team
+//
+//  Copyright 2022, All Rights Reserved.
+//
+//  At the discretion of the user of this library,
+//  this software may be licensed under the terms of the
+//  GNU General Public License v3, a BSD-Style license, or the
+//  original HIDAPI license as outlined in the LICENSE.txt,
+//  LICENSE-gpl3.txt, LICENSE-bsd.txt, and LICENSE-orig.txt
+//  files located at the root of the source distribution.
+//  These files may also be found in the public source
+//  code repository located at:
+//         https://github.com/libusb/hidapi .
 
 /// Length of the item at `pos` as `(data length, key size)`, like hidapi's
 /// `get_hid_item_size`. A long item cut off at the end of the descriptor is

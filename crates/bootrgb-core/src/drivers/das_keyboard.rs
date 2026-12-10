@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Das Keyboard Q4 RGB, Q5 RGB and Q5S RGB (Metadot).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/DasKeyboardController`

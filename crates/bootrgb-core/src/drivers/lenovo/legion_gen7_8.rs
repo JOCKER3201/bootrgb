@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Legion 7 / 7S Gen 7 and Gen 8, Legion 7 Gen 9 and Gen 10 and Legion 5
 //! Gen 10 keyboards: OpenRGB `LenovoGen7And8USBController` and
 //! `LenovoRGBController_Gen7_8`.

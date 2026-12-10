@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Colorful iGame GeForce RTX 2070 SUPER Advanced OC-V graphics cards (RGB
 //! controller on the NVIDIA I2C adapter, address 0x50); port of OpenRGB's
 //! `ColorfulTuringGPUController` (GPL-2.0-or-later,

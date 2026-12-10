@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A minimal baseline JPEG encoder for single-colour images.
 //!
 //! The Stream Deck shows JPEG images on its keys; bootrgb only ever needs

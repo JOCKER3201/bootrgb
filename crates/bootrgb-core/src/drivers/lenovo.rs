@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lenovo lighting: the Legion laptop keyboards with the ITE 0x048D
 //! controller (Y740 up to Legion 7 Gen 10), the 4-zone Legion 5 / IdeaPad
 //! keyboards, and the Legion K500 and K510 keyboards and the M300 mouse.

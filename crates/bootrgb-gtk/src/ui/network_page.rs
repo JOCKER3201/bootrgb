@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The "Network devices" page: the addresses and ports of the lamps each
 //! network driver talks to (`endpoints.<driver>` in the configuration).
 

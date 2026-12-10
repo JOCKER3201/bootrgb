@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! HID++ 1.0 register access to Unifying and Lightspeed receivers, ported
 //! from OpenRGB `LogitechProtocolCommon` (`getWirelessDevice`,
 //! `getWirelessDeviceName`, `getWirelessDeviceSerial`): which devices are

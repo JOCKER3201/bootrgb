@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NZXT Hue+ (USB CDC serial, VID 0x04D8 PID 0x00DF): two addressable RGB
 //! channels of up to 40 LEDs each.
 //!

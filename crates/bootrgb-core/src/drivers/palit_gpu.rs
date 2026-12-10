@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Palit, Gainward, PNY XLR8 and NVIDIA reference graphics cards with
 //! Palit's RGB controllers, lit through the NVIDIA I2C adapters.
 //!

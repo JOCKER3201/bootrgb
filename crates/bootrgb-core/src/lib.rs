@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! bootrgb-core: detection, protocols and configuration for bootrgb.
 //!
 //! Sets RGB colours of DRAM, motherboards, graphics cards and peripherals

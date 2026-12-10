@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
 //! Mountain Everest 60 (ANSI and ISO).
 //!
 //! Ported from OpenRGB's `Mountain60KeyboardController` and
-//! `RGBController_Mountain60Keyboard`.
+//! `RGBController_Mountain60Keyboard` (both GPL-2.0-only, so this file is
+//! GPL-2.0-only too).
 //!
 //! All 147 LEDs (the 60 % keys, the numpad keys and the edge LEDs of the
 //! keyboard and of the numpad, in OpenRGB's `KeyboardLayoutManager` order)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lexip Np93 ALPHA gaming mouse.
 //!
 //! Ported from OpenRGB's `LexipMouseController` (GPL-2.0-or-later,

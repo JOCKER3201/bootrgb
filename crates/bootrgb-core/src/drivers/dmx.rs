@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! DMX512 fixtures driven through an OpenDMX-style USB serial interface
 //! (FTDI and compatible adapters that expose one DMX universe as a serial
 //! port).

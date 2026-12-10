@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Logitech HID++ 2.0 devices with the zone lighting features 0x8070
 //! (ColorLedEffects) and 0x8071 (RGBEffects), wired over USB: G502 HERO and
 //! the other wired Lightspeed/HERO mice, zone-lit keyboards, speakers.

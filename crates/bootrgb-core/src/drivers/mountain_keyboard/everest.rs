@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Mountain Everest (full size and TKL with detachable numpad).
 //!
 //! Ported from OpenRGB's `MountainKeyboardController` and

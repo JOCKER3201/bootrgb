@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte RGB Fusion 2 "Blackwell" graphics cards (GeForce RTX 50 and
 //! Radeon RX 9000 series), lit through the GPU's I2C adapter.
 //!

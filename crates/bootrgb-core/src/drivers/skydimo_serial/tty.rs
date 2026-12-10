@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A minimal Linux serial port layer for the Skydimo driver: USB serial port
 //! discovery through sysfs and raw 8N1 port I/O.
 //!

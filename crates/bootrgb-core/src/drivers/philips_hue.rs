@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Philips Hue lights through the bridge's REST API (API v1 over HTTP).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/PhilipsHueController` and the

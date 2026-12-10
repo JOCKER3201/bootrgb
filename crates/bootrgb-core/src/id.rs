@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Device id schemes. Ids are the configuration keys, so they must stay the
 //! same across boots and must not depend on enumeration order.
 //!

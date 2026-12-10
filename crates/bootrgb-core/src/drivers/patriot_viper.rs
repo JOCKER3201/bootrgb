@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Patriot Viper RGB DDR4 modules over SMBus, plus the code shared with the
 //! Viper Steel driver (`patriot_viper_steel`).
 //!

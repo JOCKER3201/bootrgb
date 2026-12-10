@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS Aura USB motherboard controllers, the ROG AURA Terminal and the ROG
 //! Strix LC III pump (OpenRGB `AuraUSBController`, `AuraMainboardController`,
 //! `AuraAddressableController`, `RGBController_AuraUSB`,

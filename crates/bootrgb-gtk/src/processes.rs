@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Finds a running OpenRGB, which would fight with BootRGB over the devices.
 
 use std::fs;

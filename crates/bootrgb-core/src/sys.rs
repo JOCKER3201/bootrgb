@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The few libc functions used, declared here so the crate needs no
 //! dependencies.
 

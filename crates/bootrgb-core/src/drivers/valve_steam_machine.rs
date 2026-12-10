@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Valve Steam Machine front LED bar, through the kernel's `leds-valve`
 //! driver (sysfs, `/sys/class/leds/valve-leds[N]`).
 //!

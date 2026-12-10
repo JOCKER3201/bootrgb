@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lenovo (Legion) motherboard RGB over USB HID with two LEDs, the CPU fan
 //! zone and the rear fan zone; port of OpenRGB's
 //! `LenovoMotherboardController` (GPL-2.0-or-later,

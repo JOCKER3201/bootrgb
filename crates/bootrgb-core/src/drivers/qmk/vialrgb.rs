@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The VialRGB protocol (Vial firmware with `VIALRGB_ENABLE`), carried
 //! in VIA's lighting get/set commands.
 //!

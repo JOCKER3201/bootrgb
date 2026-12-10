@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A minimal usbfs layer: enumerate USB devices from sysfs and exchange
 //! interrupt transfers with one claimed interface through `/dev/bus/usb`.
 //!

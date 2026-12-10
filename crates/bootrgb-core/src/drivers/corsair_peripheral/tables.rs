@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lookup tables of the Corsair peripheral drivers, generated from OpenRGB
 //! 1.1 `Controllers/CorsairPeripheralController` (GPL-2.0-or-later): the
 //! colour-buffer index of every LED and the LED names (OpenRGB

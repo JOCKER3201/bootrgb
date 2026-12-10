@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS TUF laptop keyboard backlight through the out-of-tree `faustus`
 //! kernel driver (sysfs attributes under
 //! `/sys/devices/platform/faustus/kbbl`).

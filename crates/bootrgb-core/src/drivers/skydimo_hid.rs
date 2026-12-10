@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Skydimo SK0902 7x7 LED matrix (USB HID), a headset stand; port of
 //! OpenRGB's `SkydimoHIDController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! PCI ids used to classify SMBus adapters, from OpenRGB `pci_ids/pci_ids.h`.
 //!
 //! Drivers keep their device-specific ids (GPU models, subsystem vendors) in

@@ -533,8 +533,19 @@ enables nothing and does not touch GRUB (see its help text).
 
 ## License
 
-GPL-2.0-or-later, like the OpenRGB code the device protocols are based on,
-with one exception: `crates/bootrgb-core/src/drivers/gigabyte_fusion2_usb/layouts.rs`
-is generated from OpenRGB's `GigabyteFusion2USB_Devices.cpp`, which is
-GPL-2.0-only. Binaries that contain it (`bootrgb` and `bootrgb-gtk`) can
-therefore only be distributed under GPL-2.0.
+GNU General Public License version 2 (`LICENSE`). Most files are
+GPL-2.0-or-later, like the OpenRGB code the device protocols are based on.
+Five files are ported from GPL-2.0-only OpenRGB files and are GPL-2.0-only:
+`gigabyte_fusion2_usb/layouts.rs`, `hid_lamp_array.rs`,
+`lian_li/uni_hub_hid.rs`, `mountain_keyboard/everest60.rs` and
+`mountain_keyboard/modes.rs` (all under `crates/bootrgb-core/src/drivers/`).
+Binaries that contain them (`bootrgb` and `bootrgb-gtk`) can therefore only
+be distributed under GPL-2.0. Two small parts keep their permissive
+licences: two hidapi utility functions in `hid_lamp_array.rs`
+(BSD-3-Clause) and the RGB to HSV conversion in `qmk/hsv.rs` (MIT, by
+Martin Mitas). Every source file carries an SPDX header.
+
+bootrgb is a port of [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB)
+1.1 by Adam Honse and the OpenRGB contributors. `NOTICE` lists, for every
+bootrgb module, the OpenRGB files it is ported from and their authors, and
+the hidapi notice for two utility functions in `hid_lamp_array.rs`.

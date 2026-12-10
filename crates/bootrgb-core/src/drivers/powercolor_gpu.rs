@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! PowerColor Red Devil graphics cards (AMD Radeon RX 5700 to RX 9070 XT),
 //! lit through the amdgpu I2C adapters.
 //!

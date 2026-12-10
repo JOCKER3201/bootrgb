@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The user-configured QMK keyboards.
 //!
 //! OpenRGB matches QMK OpenRGB and VialRGB keyboards only by the USB ids the

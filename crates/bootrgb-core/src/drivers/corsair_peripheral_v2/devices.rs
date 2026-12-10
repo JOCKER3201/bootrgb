@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The device table of the Corsair V2 protocol: the USB registrations
 //! (OpenRGB `CorsairPeripheralV2ControllerDetect.cpp`) and the product
 //! descriptions (`CorsairPeripheralV2Devices.cpp`).

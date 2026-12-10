@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASRock motherboard RGB controllers on the chipset SMBus: "ASR RGB"
 //! (firmware 1.x), Polychrome v1 (firmware 2.x) and Polychrome v2
 //! (firmware 3.x).

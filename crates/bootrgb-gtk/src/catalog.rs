@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Readable names for the driver list: vendor groups and labels made from
 //! the driver names, and the search used by the sidebar.
 

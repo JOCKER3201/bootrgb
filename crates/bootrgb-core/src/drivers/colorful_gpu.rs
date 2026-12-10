@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Colorful iGame GeForce RTX graphics cards (RTX 30, 40 and 50 series),
 //! lit through the NVIDIA I2C adapters.
 //!

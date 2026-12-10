@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! TUF/ROG keyboard layouts, generated from OpenRGB 1.1
 //! `AsusAuraTUFKeyboardLayouts.h` (GPL-2.0-or-later). Each layout lists
 //! the LED names and the protocol key ids in OpenRGB's LED order.

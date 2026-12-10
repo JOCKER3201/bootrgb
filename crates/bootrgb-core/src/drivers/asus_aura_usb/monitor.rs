@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG monitors with Aura backlight (OpenRGB `AuraMonitorController`,
 //! `RGBController_AuraMonitor`): Strix XG27AQ, XG27AQM, XG279Q, XG27W,
 //! XG32VC, PG32UQ.

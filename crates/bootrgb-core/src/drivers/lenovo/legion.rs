@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Legion Y740, Legion 7 / 7S Gen 5 (Y750, Y750S) and Legion 7 / 7S Gen 6
 //! (Y760, Y760S) keyboards: OpenRGB `LenovoUSBController` and
 //! `RGBController_LenovoUSB`.

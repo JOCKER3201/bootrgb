@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Every user-visible string of the GUI, kept in one place so that the
 //! interface can be translated later.
 

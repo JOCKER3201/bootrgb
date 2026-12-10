@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! EVGA GeForce GTX 10 series (Pascal) cards with the "RGB v1" controller,
 //! lit through the NVIDIA I2C adapters.
 //!

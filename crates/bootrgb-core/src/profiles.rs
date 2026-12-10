@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Named profiles: saved copies of a whole configuration, kept by BootRGB in
 //! the user's configuration folder (`~/.config/bootrgb/profiles/<name>.json`,
 //! the same format as `config.json`). They belong to BootRGB alone: nothing

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Arctic 4-channel RGB controller (USB serial bridge, 4 single-colour LED
 //! strip channels).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair USB peripherals of the older "CUE" protocol generation: the
 //! K55/K65/K68/K70/K95/Strafe RGB keyboards, the Glaive, Harpoon, Ironclaw,
 //! M65, Nightsword, Scimitar and Sabre mice, the MM800 RGB Polaris mousemat

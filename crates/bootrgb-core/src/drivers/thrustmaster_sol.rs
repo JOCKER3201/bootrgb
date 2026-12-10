@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Thrustmaster Sol-R, Sol F16 and Sol F18 joysticks (USB 044F).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/ThrustmasterSolController`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lenovo Legion K510 Mini Pro keyboard: OpenRGB `LenovoK510Controller` and
 //! `RGBController_LenovoK510`.
 //!

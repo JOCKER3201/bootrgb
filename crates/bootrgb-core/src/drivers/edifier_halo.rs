@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Edifier Halo PixelBar speaker (USB, vendor id 0x2D99, product id 0xA106):
 //! the ambient light bar and the pixel display colour.
 //!

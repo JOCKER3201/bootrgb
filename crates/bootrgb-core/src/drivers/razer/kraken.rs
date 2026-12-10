@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The Kraken headset protocols: `RazerKrakenController` (memory writes
 //! through output report 0x04), `RazerKrakenV3Controller` (output report
 //! 0x40) and `RazerKrakenV4Controller` (64-byte report 0x02 in the

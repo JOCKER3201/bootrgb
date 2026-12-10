@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Elgato Stream Deck MK.2 (15 LCD keys), used as a 15-LED colour pad.
 //!
 //! Ported from OpenRGB's `StreamDeckController` (GPL-2.0-or-later,

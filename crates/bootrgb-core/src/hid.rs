@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! A pure-Rust hidraw layer: enumeration with the same matching data
 //! hidapi gives OpenRGB (vendor/product id, USB interface number, usage page
 //! and usage of the report descriptor's collections), and report I/O.

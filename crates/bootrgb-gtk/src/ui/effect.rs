@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The effect editor: a dropdown with the lighting modes of a device or zone
 //! and the controls of the chosen mode (speed, brightness, direction,
 //! colour source and the mode's own colours). It shows only what the mode

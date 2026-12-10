@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG Throne headset stands (OpenRGB `AuraHeadsetStandController`,
 //! `RGBController_AuraHeadsetStand`): Throne, Throne Qi, Throne Qi GUNDAM.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte Aorus RGB Fusion 2 DRAM over SMBus.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/GigabyteRGBFusion2DRAMController`

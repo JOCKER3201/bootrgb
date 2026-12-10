@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Elgato Light Strip, controlled over its HTTP API on the network.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/ElgatoLightStripController`

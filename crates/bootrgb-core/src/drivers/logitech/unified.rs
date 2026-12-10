@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The parts of OpenRGB's unified HID++ 2.0 controller
 //! (`LogitechHIDPP20Controller`, `RGBController_LogitechHIDPP20`,
 //! `DetectLogitechHIDPP20`) that `logitech_hidpp20` does not cover, plus

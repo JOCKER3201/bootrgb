@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ViewSonic Elite gaming monitors with RGB lighting: XG270QG, XG271QG and
 //! XG270QC.
 //!

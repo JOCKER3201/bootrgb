@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Minimal JSON parser and writer, enough for OpenRGB profiles and the
 //! bootrgb configuration without dependencies.
 

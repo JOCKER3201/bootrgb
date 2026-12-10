@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The network devices the user enters by hand: the `endpoints` section of
 //! the configuration, one list per network driver. Only the address and
 //! the port are edited here; every other member of an entry (tokens, names,

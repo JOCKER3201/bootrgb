@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Cherry keyboards with per-key RGB (MX BOARD, G80-3000N, MV BOARD, ...)
 //! over USB HID.
 //!

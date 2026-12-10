@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Raw USB access through usbfs (`/dev/bus/usb/BBB/DDD`) for devices that
 //! OpenRGB drives with libusb instead of hidapi: enumeration from sysfs
 //! (nothing is opened), vendor control transfers, bulk and interrupt

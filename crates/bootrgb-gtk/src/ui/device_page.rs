@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The page of one device: device settings (options such as a graphics
 //! card's lighting source), effect (hardware lighting mode), lighting
 //! switch, colour, brightness, zones and single LEDs.

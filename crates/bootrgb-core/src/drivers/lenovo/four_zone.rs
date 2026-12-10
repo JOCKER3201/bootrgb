@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Legion 5 (2020-2023) and IdeaPad 4-zone keyboards: OpenRGB
 //! `Lenovo4ZoneUSBController` and `RGBController_Lenovo4ZoneUSB`.
 //!

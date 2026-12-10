@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Light&Salt keyboards and keypads (0483:5750, USB interface 1, usage page
 //! 1 usage 0).
 //!

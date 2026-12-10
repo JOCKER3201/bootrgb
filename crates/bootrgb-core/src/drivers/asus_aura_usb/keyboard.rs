@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG Strix Scope TKL keyboards (OpenRGB `AuraKeyboardController`,
 //! `RGBController_AuraKeyboard`): Scope TKL, Scope TKL PNK LTD, Scope RX
 //! TKL Wireless Deluxe.

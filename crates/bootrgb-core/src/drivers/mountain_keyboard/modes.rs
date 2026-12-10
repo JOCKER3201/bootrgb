@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
 //! Lighting-mode pieces shared by the two Mountain keyboards: the mode
 //! entries both OpenRGB controllers push (with their different ranges),
-//! the direction codes and the colour helpers.
+//! the direction codes and the colour helpers. The Everest 60 entries come
+//! from OpenRGB's GPL-2.0-only `RGBController_Mountain60Keyboard`, so this
+//! file is GPL-2.0-only.
 //!
 //! OpenRGB flags every mode of both keyboards with `MODE_FLAG_MANUAL_SAVE`
 //! and the Everest 60 sends its "save" report after each mode packet. None

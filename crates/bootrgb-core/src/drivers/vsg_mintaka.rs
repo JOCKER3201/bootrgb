@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! VSG Mintaka keyboard (USB id 05AC:0256, ISO Spanish layout, 62 keys).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/MintakaKeyboardController`

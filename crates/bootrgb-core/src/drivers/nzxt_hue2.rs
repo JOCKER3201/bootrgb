@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NZXT Hue 2 family: Hue 2, Hue 2 Ambient, Smart Device V2, RGB
 //! Controller, RGB & Fan Controller (2 and 6 channel variants), NZXT
 //! motherboard controllers and the Kraken X3 / 2024 Elite pump heads.

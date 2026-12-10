@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! OpenRGB's G815 and G915 keyboard controllers (`LogitechG815Controller`,
 //! `LogitechG915Controller` and their RGB controllers): per-key direct
 //! frames on fixed HID++ feature indices, keys grouped by colour into

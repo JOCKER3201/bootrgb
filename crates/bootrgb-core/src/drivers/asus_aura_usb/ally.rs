@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG Ally and Ally X joystick rings (OpenRGB `ROGAllyController`,
 //! `RGBController_AsusROGAlly`).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! GUI-only settings that the boot configuration cannot express: the colours
 //! before brightness scaling, the brightness, the on/off switch, the
 //! lighting modes of a device that is switched off and the "All devices"

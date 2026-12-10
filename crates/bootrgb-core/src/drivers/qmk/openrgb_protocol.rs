@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The QMK OpenRGB protocol (QMK-OpenRGB / SonixQMK firmware with
 //! `OPENRGB_ENABLE = yes`), protocol revisions 9, B, C, D and E.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The device worker: one thread that owns every detected device and does
 //! all hardware and file I/O, so the GTK main loop never blocks. The window
 //! sends [`Request`]s over a std channel and receives [`Event`]s over an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! SMBus/I2C access through the Linux i2c-dev interface and enumeration of
 //! the adapters, following OpenRGB `i2c_smbus/Linux/i2c_smbus_linux.cpp`.
 //!

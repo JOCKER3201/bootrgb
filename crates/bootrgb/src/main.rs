@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! bootrgb: sets the colours of RGB devices early during boot.
 
 use std::collections::HashMap;

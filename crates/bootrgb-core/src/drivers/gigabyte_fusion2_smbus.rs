@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte Aorus RGB Fusion 2 motherboards with an SMBus lighting
 //! controller (the pre-IT5711 boards: B450/X470/X399/X299/Z370/B360 AORUS
 //! generation).

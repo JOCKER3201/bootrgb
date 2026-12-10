@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Keychron QMK/ZMK keyboards with Keychron's RGB extension of the VIA
 //! protocol (`KC_KEYCHRON_RGB`, 0xA8).
 //!

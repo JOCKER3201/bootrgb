@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! OpenRGB's fixed-protocol Logitech controllers: G213 keyboard,
 //! G Lightsync mice (G203 Prodigy, G303, G403 HERO, G Pro, G Pro HERO),
 //! G203 Lightsync, G600, G933 headset and the X56 HOTAS. Each uses

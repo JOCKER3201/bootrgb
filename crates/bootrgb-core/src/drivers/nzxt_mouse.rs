@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NZXT Lift mouse, USB 1E71:2100.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/NZXTMouseController`

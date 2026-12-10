@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Installs bootrgb into a prefix. Run without arguments for help.
 
 set -eu

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! HyperX RGB mouse mats: Fury Ultra, Pulsefire Mat and Pulsefire Mat RGB
 //! Mouse Pad XL (USB, feature reports).
 //!

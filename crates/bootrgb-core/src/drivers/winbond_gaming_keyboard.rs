@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Winbond gaming keyboards (USB 0416:B23C): the Pulsar PCMK barebones, the
 //! KT108/KT87 boards sold under many names, and the Hator Rockfall and
 //! Skyfall.

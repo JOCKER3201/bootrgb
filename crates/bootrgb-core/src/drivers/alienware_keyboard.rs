@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Alienware AW410K and AW510K keyboards (USB, Alienware/Primax vendor id
 //! 0x04F2): per-key direct lighting.
 //!

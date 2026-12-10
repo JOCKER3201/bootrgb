@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! TeamGroup T-Force Xtreem ARGB DDR4 modules over SMBus (an ENE-derived
 //! controller with 15 LEDs per module).
 //!

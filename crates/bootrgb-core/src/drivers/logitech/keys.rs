@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Key tables generated from OpenRGB 1.1: the G815/G915 key lists
 //! (`RGBController_LogitechG815.cpp`, `RGBController_LogitechG915.cpp`,
 //! names from `RGBControllerKeyNames.cpp`, in OpenRGB LED order) and the

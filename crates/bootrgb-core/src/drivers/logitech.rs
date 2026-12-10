@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Logitech devices outside `logitech_hidpp20`, ported from OpenRGB 1.1
 //! `Controllers/LogitechController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

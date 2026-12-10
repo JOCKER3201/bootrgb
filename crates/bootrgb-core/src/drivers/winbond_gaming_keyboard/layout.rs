@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The key list of a Winbond gaming keyboard: which LED name and which
 //! (message, index) slot of the 8 colour messages each LED has.
 //!

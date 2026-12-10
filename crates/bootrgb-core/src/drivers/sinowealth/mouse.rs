@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Wired Glorious Model O / D and Everest GT-100 (OpenRGB
 //! `SinowealthController`, `RGBController_Sinowealth`).
 //!

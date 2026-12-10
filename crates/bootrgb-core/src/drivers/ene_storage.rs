@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ENE RGB controllers in storage devices: the ASUS ROG Strix Arion
 //! enclosure (SCSI pass-through) and the XPG Spectrix S40G NVMe drive
 //! (NVMe admin pass-through). Ported from OpenRGB's `ROGArionDetect.cpp`,

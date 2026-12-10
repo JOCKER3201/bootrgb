@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! DIMM identification from the SPD EEPROMs at 0x50-0x57 (JEDEC
 //! manufacturer, memory type, part number), following OpenRGB
 //! `SPDAccessor/`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Drivers, the detection context they work with, and the detection run.
 
 use std::collections::HashSet;

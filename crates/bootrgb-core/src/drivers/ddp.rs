@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! DDP (Distributed Display Protocol) LED controllers over UDP, for example
 //! WLED, xLights or Falcon controllers.
 //!

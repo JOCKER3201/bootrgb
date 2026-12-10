@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NZXT Kraken X2 series (X42/X52/X62/X72, vendor id 0x1E71, product id
 //! 0x170E) and Kraken M2 (0x1715) AIO coolers: the logo and the 8-LED ring.
 //!

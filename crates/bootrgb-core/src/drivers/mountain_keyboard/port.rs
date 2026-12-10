@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The report transport the Mountain keyboards are driven through, so the
 //! packet sequences can be tested without hardware.
 

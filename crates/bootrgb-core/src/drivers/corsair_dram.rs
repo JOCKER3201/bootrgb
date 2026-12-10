@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair DRAM RGB controllers (Vengeance RGB Pro / Pro SL / RS, Dominator
 //! Platinum / Titanium, Vengeance DDR5, Shugo) over SMBus.
 //!

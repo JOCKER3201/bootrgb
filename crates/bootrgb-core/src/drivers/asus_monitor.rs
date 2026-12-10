@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG monitors with Aura lighting and the ROG Aura Monitor Light Bar,
 //! driven over their USB HID lighting collection.
 //!

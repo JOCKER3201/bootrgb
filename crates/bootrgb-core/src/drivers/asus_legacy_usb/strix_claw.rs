@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG Strix Claw mouse (195d:1016), OpenRGB `AsusStrixClawController`.
 //!
 //! The mouse has two single-colour LEDs and no colour control: the scroll

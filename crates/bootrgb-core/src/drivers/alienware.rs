@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Dell G Series / Alienware laptop LED controllers (USB 187c:0550 and
 //! 187c:0551).
 //!

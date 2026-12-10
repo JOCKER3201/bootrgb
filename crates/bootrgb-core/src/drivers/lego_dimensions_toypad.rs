@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! LEGO Dimensions Toypad base (Logic3, USB), three lit pads.
 //!
 //! Ported from OpenRGB's `LegoDimensionsToypadBaseController`

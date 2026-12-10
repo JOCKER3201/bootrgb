@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ThingM blink(1) mk2 USB LED, 27B8:01ED.
 //!
 //! Ported from OpenRGB 1.1 `Controllers/ThingMController`

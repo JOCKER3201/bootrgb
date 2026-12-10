@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Small widget helpers: colour conversion, colour buttons, LED swatches.
 
 use std::cell::Cell;

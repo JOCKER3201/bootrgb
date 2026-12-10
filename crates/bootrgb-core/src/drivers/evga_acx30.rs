@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! EVGA ACX 30 motherboard LED controller (SMBus, address 0x28); port of
 //! OpenRGB's `EVGASMBusController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

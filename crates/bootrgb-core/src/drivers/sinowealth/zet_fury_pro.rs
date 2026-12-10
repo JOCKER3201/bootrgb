@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ZET Fury Pro (OpenRGB `SinowealthController1007`,
 //! `RGBController_Sinowealth1007`).
 //!

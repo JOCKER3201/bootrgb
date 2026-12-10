@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lighting modes of the three QMK protocols, ported from OpenRGB 1.1's
 //! `RGBController_QMKOpenRGBRev{9,B,D,E}`, `RGBController_QMKVialRGB` and
 //! `RGBController_QMKKeychron` constructors.

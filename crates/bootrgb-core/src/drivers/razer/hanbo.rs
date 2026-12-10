@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! `RazerHanboController`: the Hanbo Chroma AIO (pump and three fans),
 //! 65-byte output reports without a report id, colours in G, R, B order.
 //!

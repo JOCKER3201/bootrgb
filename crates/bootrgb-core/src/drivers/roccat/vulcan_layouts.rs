@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Roccat Vulcan family LED tables, generated from OpenRGB 1.1
 //! `RoccatVulcanKeyboardLayouts.h` (GPL-2.0-or-later). Each entry is
 //! `(OpenRGB LED name, hardware LED id)` in OpenRGB LED order; the

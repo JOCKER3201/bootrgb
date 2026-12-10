@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 // Machine-converted from OpenRGB release_1.1 Controllers/RazerController
 // (RazerDevices.h, RazerDevices.cpp, RazerControllerDetect.cpp),
 // GPL-2.0-or-later. Keep in step with OpenRGB when updating.

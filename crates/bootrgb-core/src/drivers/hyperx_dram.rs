@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! HyperX Fury / Predator RGB DDR4 modules (Kingston-made, SPD-matched)
 //! over SMBus; port of OpenRGB's `HyperXDRAMController`
 //! (GPL-2.0-or-later, https://gitlab.com/CalcProgrammer1/OpenRGB).

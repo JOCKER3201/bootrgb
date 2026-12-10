@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Dream Cheeky Webmail Notifier (USB HID), one RGB LED; port of OpenRGB's
 //! `DreamCheekyController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

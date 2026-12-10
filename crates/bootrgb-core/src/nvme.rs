@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NVMe controller character devices (`/dev/nvmeN`): enumeration through
 //! sysfs and the admin command pass-through (`NVME_IOCTL_ADMIN_CMD`) that
 //! OpenRGB's XPG Spectrix S40G interface takes from libnvme.

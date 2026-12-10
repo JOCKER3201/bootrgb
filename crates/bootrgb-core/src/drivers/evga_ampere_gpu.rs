@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! EVGA GeForce RTX 30 series ("Ampere", EVGA "v3" RGB controller) graphics
 //! cards over the NVIDIA I2C adapters; port of OpenRGB's
 //! `EVGAAmpereGPUController` (GPL-2.0-or-later,

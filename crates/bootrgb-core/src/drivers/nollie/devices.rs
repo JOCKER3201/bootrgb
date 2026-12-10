@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The Nollie device table (OpenRGB `NollieDevices.cpp` and the
 //! `REGISTER_HID_DETECTOR*` lines of `NollieControllerDetect.cpp`).
 

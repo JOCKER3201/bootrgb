@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG Strix LC (120/240/360) and ROG Ryuo / Ryujin AIO coolers
 //! (OpenRGB `AsusROGStrixLCController`, `AsusAuraRyuoAIOController` and
 //! their RGB controllers). The Strix LC III uses the mainboard protocol

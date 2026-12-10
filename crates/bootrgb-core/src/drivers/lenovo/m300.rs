@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lenovo Legion M300 mouse: OpenRGB `LenovoM300Controller` and
 //! `RGBController_LenovoM300`.
 //!

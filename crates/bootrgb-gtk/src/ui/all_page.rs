@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The "All devices" page: one switch, colour and brightness for every
 //! included device, and the include switches.
 

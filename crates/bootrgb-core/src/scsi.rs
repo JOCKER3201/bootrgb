@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! SCSI generic (`/dev/sgN`) access: enumeration through sysfs and the
 //! `SG_IO` pass-through OpenRGB's `scsiapi_linux.c` uses. Only the write
 //! direction (data to the device) is implemented.

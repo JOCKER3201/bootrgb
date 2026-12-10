@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Sapphire Radeon Nitro+, Pure and Toxic graphics cards with the "Nitro
 //! Glow" lighting controller (versions 1 and 3), lit through the AMD GPU I2C
 //! buses.

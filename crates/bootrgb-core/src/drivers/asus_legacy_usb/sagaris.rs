@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS Sagaris GK1100 keyboard (0b05:1835), OpenRGB
 //! `AsusSagarisKeyboardController`.
 //!

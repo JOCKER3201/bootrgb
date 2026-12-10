@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Roccat Vulcan keyboard family: Vulcan 100/120 Aimo, Vulcan TKL (Pro),
 //! Vulcan Pro, Vulcan II (Mini, Max), Pyro, Magma (Mini) and the Turtle
 //! Beach Vulcan II (TKL, TKL Pro), ported from OpenRGB 1.1

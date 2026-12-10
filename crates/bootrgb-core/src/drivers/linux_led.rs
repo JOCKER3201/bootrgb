@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Linux sysfs LEDs (`/sys/class/leds`): RGB LEDs of phones, boards and
 //! laptops, either three single-colour LEDs or one multicolour LED.
 //!

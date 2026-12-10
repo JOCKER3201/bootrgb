@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Sinowealth-based mice and keyboards (USB vendor id 0x258A): Glorious
 //! Model O / D (wired and wireless), Everest GT-100, ZET Fury Pro, Genesis
 //! Xenon 200, Genesis Thor 300 and the 0x010C keyboards (AULA F75 / F87 Pro /

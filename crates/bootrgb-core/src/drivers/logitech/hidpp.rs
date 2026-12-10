@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! HID++ transport shared by the Logitech drivers: the [`Link`] to a
 //! hidraw node, HID++ 2.0 framing for the standard transport (report ids
 //! 0x10/0x11 with a device index, OpenRGB `SendStandard`) and for the

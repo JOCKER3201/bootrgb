@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS legacy USB RGB devices: the Cerberus Mech keyboard, the Sagaris
 //! GK1100 keyboard and the ROG Strix Claw mouse.
 //!

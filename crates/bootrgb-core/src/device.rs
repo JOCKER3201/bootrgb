@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The device model shared by all drivers, the CLI and the GUI.
 
 use std::fmt;

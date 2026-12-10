@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASRock Radeon RX 7000/9000 series graphics cards, lit through the AMD
 //! GPU I2C adapters.
 //!

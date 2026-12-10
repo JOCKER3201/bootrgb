@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! MSI 3-zone laptop keyboards (SteelSeries based, USB 1770:FF00).
 //!
 //! Ported from OpenRGB's `MSI3ZoneController` (GPL-2.0-or-later,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The driver registry. Every driver module exports
 //! `pub fn drivers() -> Vec<Box<dyn Driver>>`; [`all`] runs them in the
 //! order OpenRGB detects device classes: SMBus devices (ENE remapping comes

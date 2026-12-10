@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 /// OpenRGB `default_tkl_led_names` (before the two layout inserts).
 pub static SCOPE_TKL_BASE: &[(&str, u8)] = &[
     ("Key: Escape", 0x00),

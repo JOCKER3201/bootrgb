@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ZOTAC GAMING GeForce RTX 30 and 40 series graphics cards ("ZOTAC V2"
 //! controller), lit through the NVIDIA I2C adapters.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS Cerberus Mech keyboard (195d:2047), OpenRGB
 //! `AsusCerberusKeyboardController`.
 //!

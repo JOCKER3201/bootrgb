@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ENE SMBus RGB controllers on DRAM modules (G.Skill Trident Z5 RGB,
 //! T-Force Delta, Geil, ...).
 //!

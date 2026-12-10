@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS Aura mouse tables, generated from OpenRGB 1.1
 //! `AsusAuraMouseDevices.h` (GPL-2.0-or-later).
 

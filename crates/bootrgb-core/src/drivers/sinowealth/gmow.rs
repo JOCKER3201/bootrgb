@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Wireless Glorious Model O / D, over the dongle or the cable (OpenRGB
 //! `SinowealthGMOWController`, `RGBController_GMOW`).
 //!

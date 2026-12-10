@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! GameSir Nova 2 Lite game controllers (wired and wireless dongle).
 //!
 //! Ported from OpenRGB's `GameSirController` (GPL-2.0-or-later,

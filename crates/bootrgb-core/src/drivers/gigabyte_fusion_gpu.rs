@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte graphics cards with the RGB Fusion GPU controller (GeForce GTX
 //! 10 series to RTX 40 series), lit through the NVIDIA I2C adapters.
 //!

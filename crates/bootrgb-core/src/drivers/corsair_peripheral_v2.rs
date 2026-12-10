@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Corsair peripherals that speak the "V2" protocol over USB: K55, K57,
 //! K60, K70, K95 and K100 keyboards, Dark Core, Harpoon, Ironclaw, Katar,
 //! M55, M65, M75 and Scimitar mice (wired, and behind Slipstream

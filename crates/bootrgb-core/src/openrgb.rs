@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Import from OpenRGB 1.x profiles (`~/.config/OpenRGB/profiles/*.json`).
 //!
 //! The profile is parsed into [`OpenRgbController`]s; each driver maps the

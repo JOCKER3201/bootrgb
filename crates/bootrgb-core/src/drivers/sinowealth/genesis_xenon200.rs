@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Genesis Xenon 200 (OpenRGB `GenesisXenon200Controller`,
 //! `RGBController_GenesisXenon200`).
 //!

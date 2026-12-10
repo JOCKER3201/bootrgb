@@ -1,5 +1,8 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 //
+//! This file ports OpenRGB's `LianLiUniHubSLController`, which is
+//! GPL-2.0-only, so the whole file is GPL-2.0-only.
+//!
 //! The Uni Hubs with a HID protocol (report id 0xE0): SL (0cf2:a100,
 //! `LianLiUniHubSLController`), AL with firmware v1.7 (0cf2:a101,
 //! `LianLiUniHubALController`), SL V2 / AL V2 / SL V2 v0.5 (0cf2:a103,

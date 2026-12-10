@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Roccat (and Turtle Beach branded Roccat) mice, keyboards, mouse mats
 //! and headsets over USB HID.
 //!

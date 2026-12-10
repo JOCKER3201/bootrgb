@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! QMK keycode to LED name table, ported from OpenRGB 1.1
 //! `Controllers/QMKController/QMKKeycodes.cpp` (`qmk_keynames`) with the
 //! names of `RGBController/RGBControllerKeyNames.cpp`.

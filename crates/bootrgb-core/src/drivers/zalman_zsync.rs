@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Zalman Z Sync LED hub (USB `1C57:7ED0`): eight addressable RGB channels,
 //! protocol of the Corsair Lighting Node Pro with eight channels.
 //!

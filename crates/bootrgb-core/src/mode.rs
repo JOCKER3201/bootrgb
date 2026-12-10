@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Lighting modes: effects a device's firmware runs by itself (static,
 //! breathing, spectrum cycle, ...), ported from OpenRGB's `mode` class with
 //! the same names, flags and value ranges.

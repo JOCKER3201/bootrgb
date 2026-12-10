@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! AMD Wraith Prism cooler (USB 2516:0051, the RGB-controlling USB cable).
 //!
 //! Ported from OpenRGB 1.1 `Controllers/AMDWraithPrismController`

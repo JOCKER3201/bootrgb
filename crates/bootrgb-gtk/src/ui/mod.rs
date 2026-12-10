@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The main window: a navigation split view with the device list on the
 //! left and one page per device on the right.
 

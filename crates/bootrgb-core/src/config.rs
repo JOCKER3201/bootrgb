@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The configuration file (JSON, schema version 1) and applying it.
 //!
 //! ```json

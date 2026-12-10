@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! LED tables of the Alienware keyboards: the key label and the hardware key
 //! index (the byte the direct-mode frame carries) of every LED, in the order
 //! of OpenRGB's `led_names` arrays. The order is the LED order of the

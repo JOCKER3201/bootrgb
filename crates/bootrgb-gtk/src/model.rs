@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! The GUI state model, free of GTK: detected devices with their editable
 //! colours, the saved configuration, and the translation of edits into
 //! requests for the device worker.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Gigabyte AORUS WATERFORCE X II 360 AIO coolers (Castor3 USB HID
 //! controller, VID 0x0414 PID 0x7A5E): the LED ring on the pump head, which
 //! the fans' lighting follows.

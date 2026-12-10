@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS graphics cards with an ENE RGB controller, from the
 //! `REGISTER_I2C_PCI_DETECTOR` lines of OpenRGB's
 //! `ENESMBusControllerDetect.cpp` (release 1.1, GPL-2.0-or-later).

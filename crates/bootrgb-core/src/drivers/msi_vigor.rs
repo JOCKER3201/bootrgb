@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! MSI Vigor GK30 keyboard (USB id 0DB0:0B30), six lighting zones with a
 //! seven-colour palette.
 //!

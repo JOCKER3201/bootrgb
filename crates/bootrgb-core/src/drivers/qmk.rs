@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! QMK keyboards over the QMK raw HID interface (usage page 0xFF60, usage
 //! 0x61): the QMK OpenRGB protocol, VialRGB and Keychron's RGB extension.
 //!

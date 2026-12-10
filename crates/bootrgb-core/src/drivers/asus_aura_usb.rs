@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS Aura USB devices (vendor id 0x0B05): motherboard and AURA Terminal
 //! controllers, ROG Strix LC / Ryuo / Ryujin coolers, keyboards, mice,
 //! mousemats, monitors, headset stands and the ROG Ally.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! MSI laptop SteelSeries RGB devices: per-key keyboard (KLC), lightbar and
 //! logo (ALC) of the Raider A18 HX, Raider 18 HX AI and Raider GE68HX.
 //!

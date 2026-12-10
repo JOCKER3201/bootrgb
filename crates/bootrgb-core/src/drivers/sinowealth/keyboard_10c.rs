@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Sinowealth 0x010C keyboards: AULA F75 / F87 Pro / F99, Kreo Swarm,
 //! LEOBOG Hi75C Pro, Redragon K686 Eisa Pro (OpenRGB
 //! `SinowealthKeyboard10cController`, `RGBController_SinowealthKeyboard10c`,

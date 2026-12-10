@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Thermaltake Riing fan controllers: the original Riing hub (PIDs
 //! 0x1FA5-0x1FB5), the Riing Quad (0x2260-0x2270, 0x232B) and the Riing Trio
 //! (0x2135-0x213F, 0x2141-0x2145). Vendor id 0x264A.

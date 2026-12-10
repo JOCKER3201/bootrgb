@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Laview Technology mice, sold as Glorious (Model I, wired); port of
 //! OpenRGB's `LaviewTechnologyController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Govee Wi-Fi lighting devices, driven through Govee's LAN API (UDP, JSON).
 //!
 //! Ported from OpenRGB's `GoveeController`

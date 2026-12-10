@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! NVIDIA ESA (Enthusiast System Architecture) USB lighting, as built into
 //! the Dell XPS 730x case.
 //!

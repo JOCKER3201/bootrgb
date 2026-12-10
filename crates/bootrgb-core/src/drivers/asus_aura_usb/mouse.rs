@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! ASUS ROG / TUF mice (OpenRGB `AuraMouseController`,
 //! `RGBController_AuraMouse`, `AsusAuraMouseDevices.h`): Gladius II/III,
 //! Chakram, Spatha X (and its dock), Pugio, Strix Impact, Keris, TUF M3/M5.

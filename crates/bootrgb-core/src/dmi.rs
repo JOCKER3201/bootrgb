@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Board identification from `/sys/class/dmi/id` (like OpenRGB's
 //! `DMIInfo`), for motherboard drivers that match by board name.
 

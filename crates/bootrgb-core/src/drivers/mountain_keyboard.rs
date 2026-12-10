@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Mountain Everest keyboards (HID).
 //!
 //! Ported from OpenRGB's `MountainKeyboardController`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! GALAX and KFA2 GeForce RTX graphics cards, lit through the NVIDIA I2C
 //! adapters.
 //!

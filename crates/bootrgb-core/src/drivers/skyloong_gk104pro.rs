@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 //! Skyloong GK104 Pro keyboard (USB, full-size ANSI, per-key lighting).
 //!
 //! Ported from OpenRGB's `SkyloongController` (GPL-2.0-or-later,
