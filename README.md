@@ -21,8 +21,8 @@ Besides the static colour per LED (OpenRGB's Direct or Static mode), every
 driver offers the hardware lighting modes (effects such as Breathing,
 Spectrum Cycle or Wave) that its OpenRGB 1.1 controller has, with OpenRGB's
 names and parameters (see "Lighting modes" below). These drivers exist but are disabled by
-default (`drivers::DEFAULT_DISABLED`): `wooting`, `corsair_commander_core`, `corsair_icue_link`, `arctic` and `skydimo_serial` (the owner
-uses Wootility; the Corsair hubs also run fans and pumps and stay in
+default (`drivers::DEFAULT_DISABLED`): `wooting`, `corsair_commander_core`, `corsair_icue_link`, `arctic` and `skydimo_serial` (Wootility
+drives the same Wooting interface; the Corsair hubs also run fans and pumps and stay in
 software mode after detection; the two serial drivers probe every CH340
 USB serial port, which resets Arduinos and 3D printers). Switch one on with
 `"enabled_drivers": ["<name>"]` or in the GUI. Only the G.Skill DDR5 DRAM

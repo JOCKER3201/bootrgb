@@ -445,7 +445,8 @@ mod tests {
         assert!(parse_usages(&[]).is_empty());
     }
 
-    /// Prints this machine's hidraw nodes (sysfs reads only):
+    /// Prints the hidraw nodes of the machine the test runs on (sysfs reads
+    /// only):
     /// `cargo test -p bootrgb-core -- --ignored --nocapture print_system_devices`
     #[test]
     #[ignore]

@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn set_colors_after_mode_ends_the_effect() {
-        // The owner's AUDA0-E6K5-0101 modules: eight LEDs, version 2
+        // AUDA0-E6K5-0101 modules (G.Skill DDR5): eight LEDs, version 2
         let ddr5 = module("AUDA0-E6K5-0101", 8, true);
         let modes = ene_smbus::mode_list(ddr5.supports_mode_14);
         let colors: Vec<Rgb> = (0..8u8).map(|n| Rgb::new(n, 0x80 + n, 0xF0 - n)).collect();

@@ -240,7 +240,8 @@ pub mod usbfs_access;
 
 /// Drivers that are off unless the configuration lists them in
 /// `enabled_drivers`:
-/// - `wooting`: the owner drives the Wooting keyboard with Wootility.
+/// - `wooting`: Wooting's own software (Wootility) drives the same
+///   interface.
 /// - `corsair_commander_core`, `corsair_icue_link`: these hubs also run
 ///   fans and pumps, detection switches them to software mode and nothing
 ///   switches them back.

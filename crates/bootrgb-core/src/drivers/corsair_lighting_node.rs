@@ -58,7 +58,8 @@
 //! seconds from a thread. A device does the same from the first write on,
 //! until it is dropped. It follows that colours set by a short-lived
 //! process (`bootrgb apply`) only last as long as the controller keeps
-//! them without keepalive; see the notes of the bundle.
+//! them without keepalive; a long-running process such as the GUI keeps
+//! them.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

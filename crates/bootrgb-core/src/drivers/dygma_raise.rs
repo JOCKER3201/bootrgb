@@ -22,7 +22,7 @@
 //! Lighting modes: OpenRGB has "Direct" only, which sends the same line as
 //! `set_colors`.
 //!
-//! Needs the core `serial` module (see the bundle notes).
+//! Talks to the keyboard through the core `serial` module.
 
 use std::io::{self, Write};
 use std::path::Path;

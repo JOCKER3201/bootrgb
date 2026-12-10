@@ -54,8 +54,9 @@
 //!   LEDs have one colour. When they differ, the "Custom Static Profile 1"
 //!   path of OpenRGB is used: the 67 colours go into the 128 slot user
 //!   picture of layer 0 (`SET_USERPIC`, 7 reports) and effect 0x0D is
-//!   selected. The keyboard stores the user picture; see the risks of the
-//!   bundle report.
+//!   selected. The keyboard stores the user picture in its own memory, so
+//!   `royuan_keyboard` is one of the `PERSISTENT_WRITE_DRIVERS` (the GUI
+//!   writes it at most every two seconds).
 //!
 //! The brightness the keyboard reports at detection time is kept (and
 //! 0 is replaced by the default), speed and the dazzle/option byte come from

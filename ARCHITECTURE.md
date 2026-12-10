@@ -846,7 +846,7 @@ noted; the 0.4.0 review added no detection-time write to any driver):
 Detection runs at boot, so it must stay fast on machines where most
 families are absent. `detect()` logs every driver that takes 100 ms or
 more (`<driver>: detection took N ms`, shown by `bootrgb list -v`).
-On the owner's machine a full `list --dry-run` takes about 3.9 s, of which
+On one test machine a full `list --dry-run` takes about 3.9 s, of which
 about 2.8 s is `logitech_hidpp20_wireless` probing a G522 Centurion dongle
 whose headset does not answer through the bridge (the first sub-device
 request uses `POLICY_FIRST_CONTACT`, ~2 s, instead of OpenRGB's

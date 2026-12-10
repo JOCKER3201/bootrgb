@@ -6,14 +6,14 @@
 //!
 //! **This driver is meant to be disabled by default** ([`DEFAULT_DISABLED`]).
 //! Wooting's own software (Wootility) drives the same configuration
-//! interface; the owner of this machine uses Wootility, so bootrgb must not
-//! touch these keyboards unless the driver is switched on explicitly.
+//! interface, so bootrgb leaves these keyboards alone unless the driver is
+//! switched on explicitly.
 //!
 //! Ported from OpenRGB release 1.1
 //! `Controllers/WootingKeyboardController` (Chris M, Diogo Trindade,
-//! GPL-2.0-or-later). Note that the OpenRGB tree on this machine has the
-//! Wooting detector registrations under `#if 0`; the ported table is the one
-//! upstream registers.
+//! GPL-2.0-or-later). Note that the OpenRGB 1.1 source (tag `release_1.1`)
+//! has the Wooting detector registrations under `#if 0`; the ported table is
+//! the one upstream registers.
 //!
 //! # Detection
 //!
@@ -83,9 +83,8 @@ const VENDOR: &str = "Wooting";
 /// OpenRGB's value of the Direct mode.
 const DIRECT_MODE_VALUE: u32 = 0xFFFF;
 
-/// The driver is off unless the user enables it (the owner uses
-/// Wootility). The integrator must honour this when building the default
-/// list of disabled drivers.
+/// The driver is off unless the user enables it, so it does not fight
+/// Wootility; `drivers::DEFAULT_DISABLED` lists it.
 pub const DEFAULT_DISABLED: bool = true;
 
 /// Atmel vendor id of the V1 firmware.
