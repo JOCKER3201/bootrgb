@@ -1,0 +1,20 @@
+[package]
+name = "bootrgb-gtk"
+description = "GTK 4 / libadwaita front end for bootrgb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# gtk4 0.11 needs Rust 1.92.
+rust-version = "1.92"
+publish.workspace = true
+
+[[bin]]
+name = "bootrgb-gtk"
+path = "src/main.rs"
+
+[dependencies]
+bootrgb-core = { path = "../bootrgb-core" }
+async-channel = "2"
+# GTK 4.24 and libadwaita 1.10 are the oldest versions this front end targets.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_24"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_10", "gtk_v4_24"] }

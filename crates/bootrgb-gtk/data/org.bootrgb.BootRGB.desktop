@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=BootRGB
+GenericName=RGB Lighting
+Comment=Set the colours of RGB memory, motherboards, graphics cards and mice from early boot
+Exec=bootrgb-gtk
+Icon=org.bootrgb.BootRGB
+Terminal=false
+Categories=GTK;GNOME;Settings;HardwareSettings;
+Keywords=RGB;LED;lighting;colour;color;OpenRGB;RAM;
+StartupNotify=true
+SingleMainWindow=true

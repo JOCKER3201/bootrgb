@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.bootrgb.BootRGB</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-2.0-or-later</project_license>
+  <name>BootRGB</name>
+  <summary>Set RGB colours that stay from early boot</summary>
+  <description>
+    <p>
+      BootRGB detects the RGB lighting of memory modules, motherboards,
+      graphics cards and mice, and lets you pick their colours. Changes show
+      on the hardware right away; saved colours are set by the bootrgb
+      service early during boot, before any desktop starts.
+    </p>
+    <p>
+      Device protocols are ported from OpenRGB. BootRGB keeps the interface
+      simple: one colour per device or per zone, a brightness slider, and a
+      page that changes every device at once.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.bootrgb.BootRGB.desktop</launchable>
+  <developer id="org.bootrgb">
+    <name>The bootrgb developers</name>
+  </developer>
+  <categories>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.3.5" date="2026-12-10">
+      <description>
+        <p>The ARGB Gen2 scan sends the same commands as OpenRGB again.</p>
+      </description>
+    </release>
+    <release version="0.3.4" date="2026-12-10">
+      <description>
+        <p>BootRGB's own profiles, independent of OpenRGB; sync never imports OpenRGB profiles.</p>
+      </description>
+    </release>
+    <release version="0.3.3" date="2026-12-10">
+      <description>
+        <p>Detect the LED counts of ARGB Gen2 devices on Gigabyte boards; the first start begins with the boot configuration.</p>
+      </description>
+    </release>
+    <release version="0.3.2" date="2026-12-10">
+      <description>
+        <p>ZOTAC RTX 5090 SOLID OC: the infinity mirror on the front is a third lighting zone.</p>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-12-10">
+      <description>
+        <p>Device settings: switch a ZOTAC RTX 50 card between its own lighting and the motherboard (SPECTRA LINK).</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-10">
+      <description>
+        <p>All device families of OpenRGB 1.1, device search, network devices page and safer detection.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-10">
+      <description>
+        <p>First release of the graphical interface.</p>
+      </description>
+    </release>
+  </releases>
+</component>

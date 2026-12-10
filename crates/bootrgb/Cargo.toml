@@ -1,0 +1,14 @@
+[package]
+name = "bootrgb"
+description = "Sets the colours of RGB devices early during boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bootrgb"
+path = "src/main.rs"
+
+[dependencies]
+bootrgb-core = { path = "../bootrgb-core" }

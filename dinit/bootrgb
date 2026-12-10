@@ -1,0 +1,9 @@
+# Set the colours of the configured RGB devices early during boot
+# (configuration: /etc/bootrgb/config.json)
+
+type = scripted
+command = /usr/bin/bootrgb apply
+log-type = buffer
+start-timeout = 30
+depends-on: early-devices.target
+waits-for: early-modules.target

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "id": "smbus:SMBus PIIX4 adapter port 0 at 0b00:0x71",
+      "name": "G.Skill DDR5 DRAM",
+      "enabled": true,
+      "colors": ["00ff00"],
+      "zone_sizes": []
+    },
+    {
+      "id": "smbus:SMBus PIIX4 adapter port 0 at 0b00:0x73",
+      "name": "G.Skill DDR5 DRAM",
+      "enabled": true,
+      "colors": ["ff0000", "ff7f00", "ffff00", "00ff00", "00ffff", "0000ff", "7f00ff", "ff00ff"],
+      "zone_sizes": []
+    }
+  ],
+  "disabled_drivers": []
+}

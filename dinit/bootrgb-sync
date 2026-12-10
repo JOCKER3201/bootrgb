@@ -1,0 +1,8 @@
+# Refresh /etc/bootrgb/config.json from the user's bootrgb configuration at
+# boot and at shutdown (settings: /etc/default/bootrgb)
+
+type = scripted
+command = /usr/bin/bootrgb sync
+stop-command = /usr/bin/bootrgb sync
+log-type = buffer
+depends-on: local.target

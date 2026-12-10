@@ -1,0 +1,16 @@
+[package]
+name = "bootrgb-core"
+description = "Device detection, protocols and configuration for bootrgb (no external dependencies)"
+version.workspace = true
+edition.workspace = true
+# drivers/gigabyte_fusion2_usb/layouts.rs is derived from OpenRGB's
+# GPL-2.0-only board table; everything else is GPL-2.0-or-later.
+license = "GPL-2.0-or-later AND GPL-2.0-only"
+publish.workspace = true
+
+[lib]
+name = "bootrgb_core"
+
+# This crate must stay free of external dependencies: it runs from an early
+# boot service on a minimal system.
+[dependencies]

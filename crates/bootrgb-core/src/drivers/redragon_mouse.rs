@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+//! Redragon mice with the 16-byte feature report protocol
+//! (USB 04D9:xxxx): M711 Cobra, M715 Dagger, M716 Inquisitor, M908 Impact,
+//! M602 Griffin, M808 Storm, M801 Sniper, M810 Taipan, M987 Reaping, M921
+//! Azzinoth and M711-FPS-1 Cobra FPS.
+//!
+//! Ported from OpenRGB's `RedragonController`
+//! (GPL-2.0-or-later, https://gitlab.com/CalcProgrammer1/OpenRGB; original
+//! driver by Adam Honse): the eleven detector registrations and the write
+//! and apply packets. (The M914 NIX wireless mice use a different chip and
+//! are handled by the `areson_mouse` driver.)
+//!
+//! Matching (OpenRGB `REGISTER_HID_DETECTOR_IP`): vendor 0x04D9, one of the
+//! product ids below, interface 2, any usage on usage page 0xFFA0.
+//! Detection only opens the node.
+//!
+//! Every packet is a 16-byte feature report with report id 0x02. A "write"
+//! packet is `02 F3 <address lo> <address hi> <size> 00 00 00 <data>`, the
+//! "apply" packet is `02 F1 02 04 00 ...`. Writing colours (`set_colors`)
+//! shows OpenRGB's Static mode (there is no direct mode):
+//!
+//! 1. the first time only: write 1 byte `00` to 0x002C (select profile 0)
+//!    and apply; OpenRGB does this when it opens the mouse;
+//! 2. write 6 bytes to 0x0449: `R G B 01 <speed 00> <mode 02>`;
+//! 3. apply.
+//!
+//! OpenRGB marks the modes "automatic save", i.e. the mouse's firmware may
+//! keep the lighting settings in its profile memory; no separate save
+//! command exists and none is sent.
+//!
+//! Differences from OpenRGB: the profile selection and its apply are sent
+//! before the first colour write, not while the node is opened during
+//! detection, so detection sends nothing.
+//!
+//! Not ported: the other modes (Wave, Breathing, random Breathing, Rainbow,
+//! Flashing), because bootrgb only sets static colours.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::config::DeviceConfig;
+use crate::detect::{DetectContext, Driver};
+use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
+use crate::error::Error;
+use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::openrgb::OpenRgbController;
+
+const DRIVER_NAME: &str = "redragon_mouse";
+
+const REDRAGON_MOUSE_VID: u16 = 0x04D9;
+const INTERFACE: u8 = 2;
+const USAGE_PAGE: u16 = 0xFFA0;
+
+const REPORT_ID: u8 = 0x02;
+const REPORT_SIZE: usize = 16;
+
+const ADDRESS_PROFILE: u16 = 0x002C;
+const ADDRESS_COLOR_MODE: u16 = 0x0449;
+
+const MODE_STATIC: u8 = 0x02;
+const SPEED_NONE: u8 = 0x00;
+
+/// One mouse the OpenRGB detector registers.
+struct Model {
+    name: &'static str,
+    product_id: u16,
+}
+
+const MODELS: [Model; 11] = [
+    Model {
+        name: "Redragon M711 Cobra",
+        product_id: 0xFC30,
+    },
+    Model {
+        name: "Redragon M715 Dagger",
+        product_id: 0xFC39,
+    },
+    Model {
+        name: "Redragon M716 Inquisitor",
+        product_id: 0xFC3A,
+    },
+    Model {
+        name: "Redragon M908 Impact",
+        product_id: 0xFC4D,
+    },
+    Model {
+        name: "Redragon M602 Griffin",
+        product_id: 0xFC38,
+    },
+    Model {
+        name: "Redragon M808 Storm",
+        product_id: 0xFC5F,
+    },
+    Model {
+        name: "Redragon M801 Sniper",
+        product_id: 0xFC58,
+    },
+    Model {
+        name: "Redragon M810 Taipan",
+        product_id: 0xFA7E,
+    },
+    Model {
+        name: "Redragon M987 Reaping",
+        product_id: 0xFC69,
+    },
+    Model {
+        name: "Redragon M921 Azzinoth",
+        product_id: 0xFC40,
+    },
+    Model {
+        name: "Redragon M711-FPS-1 Cobra FPS",
+        product_id: 0xFC62,
+    },
+];
+
+impl Model {
+    fn matches(&self, info: &HidDeviceInfo) -> bool {
+        info.matches(REDRAGON_MOUSE_VID, self.product_id)
+            && info.interface_number == Some(INTERFACE)
+            && info.has_usage_page(USAGE_PAGE)
+    }
+}
+
+pub fn drivers() -> Vec<Box<dyn Driver>> {
+    vec![Box::new(RedragonMouse)]
+}
+
+/// Where feature reports go; the hidraw node, or a recorder in tests.
+trait Sink {
+    fn send_feature(&mut self, report: &[u8]) -> io::Result<()>;
+}
+
+impl Sink for HidDevice {
+    fn send_feature(&mut self, report: &[u8]) -> io::Result<()> {
+        self.send_feature_report(report).map(|_| ())
+    }
+}
+
+/// OpenRGB `SendMouseApply`.
+fn apply_report() -> [u8; REPORT_SIZE] {
+    let mut report = [0u8; REPORT_SIZE];
+
+    report[0x00] = REPORT_ID;
+    report[0x01] = 0xF1;
+    report[0x02] = 0x02;
+    report[0x03] = 0x04;
+    report
+}
+
+/// OpenRGB `SendWritePacket`; at most 8 data bytes fit.
+fn write_report(address: u16, data: &[u8]) -> [u8; REPORT_SIZE] {
+    assert!(
+        data.len() <= REPORT_SIZE - 8,
+        "too much data for one packet"
+    );
+
+    let mut report = [0u8; REPORT_SIZE];
+
+    report[0x00] = REPORT_ID;
+    report[0x01] = 0xF3;
+    report[0x02] = (address & 0xFF) as u8;
+    report[0x03] = (address >> 8) as u8;
+    report[0x04] = data.len() as u8;
+    report[0x08..0x08 + data.len()].copy_from_slice(data);
+    report
+}
+
+/// OpenRGB `SendMouseMode(mode, speed, red, green, blue)`.
+fn color_mode_report(mode: u8, speed: u8, color: Rgb) -> [u8; REPORT_SIZE] {
+    write_report(
+        ADDRESS_COLOR_MODE,
+        &[color.r, color.g, color.b, 0x01, speed, mode],
+    )
+}
+
+/// The profile selection OpenRGB sends when it opens the mouse.
+fn select_profile(sink: &mut dyn Sink) -> io::Result<()> {
+    sink.send_feature(&write_report(ADDRESS_PROFILE, &[0x00]))?;
+    sink.send_feature(&apply_report())
+}
+
+/// OpenRGB's Static mode with `color`, then apply.
+fn show(sink: &mut dyn Sink, color: Rgb) -> io::Result<()> {
+    sink.send_feature(&color_mode_report(MODE_STATIC, SPEED_NONE, color))?;
+    sink.send_feature(&apply_report())
+}
+
+fn build_info(node: &HidDeviceInfo, model: &Model) -> DeviceInfo {
+    DeviceInfo {
+        id: node.stable_id(),
+        name: model.name.to_string(),
+        vendor: "Redragon".to_string(),
+        kind: DeviceKind::Mouse,
+        location: node.location(),
+        driver: DRIVER_NAME.to_string(),
+        zones: vec![ZoneInfo::fixed("Mouse", 1)],
+    }
+}
+
+struct RedragonMouse;
+
+impl Driver for RedragonMouse {
+    fn name(&self) -> &'static str {
+        DRIVER_NAME
+    }
+
+    fn detect(&self, ctx: &mut DetectContext) -> Vec<Box<dyn Device>> {
+        let nodes: Vec<HidDeviceInfo> = ctx.hid_devices().to_vec();
+        let mut devices: Vec<Box<dyn Device>> = Vec::new();
+
+        for node in nodes {
+            let Some(model) = MODELS.iter().find(|model| model.matches(&node)) else {
+                continue;
+            };
+
+            let path = node.path.display().to_string();
+
+            if !ctx.claim(path.clone()) {
+                continue;
+            }
+
+            let io = match node.open() {
+                Ok(io) => io,
+                Err(err) => {
+                    ctx.log(format!("cannot open {path}: {err}"));
+                    continue;
+                }
+            };
+
+            devices.push(Box::new(Mouse {
+                info: build_info(&node, model),
+                io,
+                profile_selected: false,
+            }));
+        }
+
+        devices
+    }
+
+    fn import_openrgb(&self, controller: &OpenRgbController) -> Option<DeviceConfig> {
+        let path = controller.hid_path()?;
+        let node = Path::new(path).file_name()?.to_str()?;
+        let info = hid::read_device_info(
+            &Path::new("/sys/class/hidraw").join(node),
+            PathBuf::from(path),
+        )?;
+
+        import_with(controller, &info)
+    }
+}
+
+fn import_with(controller: &OpenRgbController, node: &HidDeviceInfo) -> Option<DeviceConfig> {
+    let model = MODELS.iter().find(|model| model.matches(node))?;
+
+    if controller.name != model.name {
+        return None;
+    }
+
+    let colors = controller.effective_colors();
+
+    if colors.is_empty() {
+        return None;
+    }
+
+    Some(DeviceConfig::new(node.stable_id(), model.name, colors))
+}
+
+struct Mouse {
+    info: DeviceInfo,
+    io: HidDevice,
+    /// Profile 0 was selected by this process.
+    profile_selected: bool,
+}
+
+impl Device for Mouse {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        let Some(&color) = colors.first() else {
+            return Err(Error::protocol(format!(
+                "{} takes one colour",
+                self.info.name
+            )));
+        };
+
+        let name = &self.info.name;
+
+        if !self.profile_selected {
+            select_profile(&mut self.io)
+                .map_err(|err| Error::io(format!("selecting the profile of {name}"), err))?;
+            self.profile_selected = true;
+        }
+
+        show(&mut self.io, color)
+            .map_err(|err| Error::io(format!("writing the colour to {name}"), err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hid::{HidUsage, BUS_USB};
+    use crate::openrgb;
+
+    #[derive(Default)]
+    struct Recorder {
+        reports: Vec<Vec<u8>>,
+    }
+
+    impl Sink for Recorder {
+        fn send_feature(&mut self, report: &[u8]) -> io::Result<()> {
+            self.reports.push(report.to_vec());
+            Ok(())
+        }
+    }
+
+    fn node(product_id: u16, interface: Option<u8>, usages: &[(u16, u16)]) -> HidDeviceInfo {
+        HidDeviceInfo {
+            path: "/dev/hidraw2".into(),
+            sysfs_path: PathBuf::new(),
+            bus_type: BUS_USB,
+            vendor_id: 0x04D9,
+            product_id,
+            interface_number: interface,
+            serial: String::new(),
+            name: String::new(),
+            manufacturer: String::new(),
+            product: String::new(),
+            physical_path: "usb-0000:00:14.0-2/input2".into(),
+            usages: usages
+                .iter()
+                .map(|&(page, usage)| HidUsage { page, usage })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn registrations_match_openrgb() {
+        let pids: Vec<u16> = MODELS.iter().map(|model| model.product_id).collect();
+        assert_eq!(
+            pids,
+            [
+                0xFC30, 0xFC39, 0xFC3A, 0xFC4D, 0xFC38, 0xFC5F, 0xFC58, 0xFA7E, 0xFC69, 0xFC40,
+                0xFC62
+            ]
+        );
+
+        for model in &MODELS {
+            // Any usage on page 0xFFA0
+            assert!(model.matches(&node(model.product_id, Some(2), &[(0xFFA0, 0x01)])));
+            assert!(model.matches(&node(model.product_id, Some(2), &[(0xFFA0, 0x77)])));
+            assert!(!model.matches(&node(model.product_id, Some(1), &[(0xFFA0, 0x01)])));
+            assert!(!model.matches(&node(model.product_id, Some(2), &[(0xFF00, 0x01)])));
+        }
+
+        assert!(!MODELS[0].matches(&node(0xFC39, Some(2), &[(0xFFA0, 0x01)])));
+    }
+
+    #[test]
+    fn apply_packet() {
+        let report = apply_report();
+        assert_eq!(report.len(), 16);
+        assert_eq!(&report[..4], [0x02, 0xF1, 0x02, 0x04]);
+        assert!(report[4..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn write_packet() {
+        let report = write_report(0x0449, &[1, 2, 3]);
+        assert_eq!(
+            report,
+            [0x02, 0xF3, 0x49, 0x04, 3, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0]
+        );
+
+        let report = write_report(0x002C, &[0x00]);
+        assert_eq!(&report[..9], [0x02, 0xF3, 0x2C, 0x00, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn static_mode_packet() {
+        let report = color_mode_report(MODE_STATIC, 0, Rgb::new(0x11, 0x22, 0x33));
+        assert_eq!(
+            report,
+            [0x02, 0xF3, 0x49, 0x04, 6, 0, 0, 0, 0x11, 0x22, 0x33, 0x01, 0x00, 0x02, 0, 0]
+        );
+    }
+
+    #[test]
+    fn profile_selection_is_separate_from_the_colour() {
+        let mut recorder = Recorder::default();
+        select_profile(&mut recorder).unwrap();
+        assert_eq!(recorder.reports.len(), 2);
+        assert_eq!(recorder.reports[0][2], 0x2C);
+        assert_eq!(recorder.reports[1][1], 0xF1);
+
+        let mut recorder = Recorder::default();
+        show(&mut recorder, Rgb::WHITE).unwrap();
+        assert_eq!(recorder.reports.len(), 2);
+        assert_eq!(recorder.reports[0][1], 0xF3);
+        assert_eq!(recorder.reports[1][1], 0xF1);
+    }
+
+    #[test]
+    fn imports_the_openrgb_controller() {
+        let mouse = node(0xFC4D, Some(2), &[(0xFFA0, 0x01)]);
+        let profile = r#"{"controllers": [
+            {"name": "Redragon M908 Impact", "active_mode": 0, "modes": [{"name": "Static"}],
+             "location": "HID: /dev/hidraw2", "colors": [16711935]},
+            {"name": "Redragon M711 Cobra", "location": "HID: /dev/hidraw2", "colors": [1]}
+        ]}"#;
+        let controllers = openrgb::parse_profile(profile).unwrap();
+
+        let config = import_with(&controllers[0], &mouse).unwrap();
+        assert_eq!(config.id, "hid:04d9:fc4d:usb-0000:00:14.0-2");
+        assert_eq!(config.colors, vec![Rgb::new(255, 0, 255)]);
+
+        // The node belongs to another model
+        assert!(import_with(&controllers[1], &mouse).is_none());
+    }
+}

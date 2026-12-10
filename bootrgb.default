@@ -1,0 +1,8 @@
+# Settings for `bootrgb sync` (/etc/default/bootrgb)
+
+# Whose configuration to copy to /etc/bootrgb/config.json
+# (default: the user with UID 1000)
+#BOOTRGB_USER=
+
+# OpenRGB profiles are never read here; when the user has no
+# ~/.config/bootrgb/config.json, /etc/bootrgb/config.json stays as it is.
