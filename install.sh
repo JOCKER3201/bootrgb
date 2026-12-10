@@ -13,12 +13,22 @@ with `cargo build --release -p bootrgb-gtk`):
   <prefix>/bin/bootrgb-gtk           with its desktop file, AppStream
                                      metadata and icon (only if it was built)
   <prefix>/lib/dinit.d/bootrgb, <prefix>/lib/dinit.d/bootrgb-sync
+  <prefix>/lib/udev/rules.d/60-bootrgb.rules
+                                     device access for the user's session
+  <prefix>/lib/modules-load.d/bootrgb.conf
+                                     loads i2c-dev at boot
   <prefix>/share/doc/bootrgb/        README.md, ARCHITECTURE.md,
-                                     config.example.json, bootrgb.default
+                                     config.example.json, bootrgb.default,
+                                     bootrgb.cfg (GRUB drop-in)
 
 The dinit services refer to the installed binary. Nothing is enabled and
 nothing is written to /etc; copy bootrgb.default to /etc/default/bootrgb if
 you need to change its settings, and enable the services with dinitctl.
+udev and modules-load.d read only /usr/lib and /etc, so the rules and the
+module list take effect with --prefix=/usr. RGB memory on AMD boards also
+needs the kernel parameter acpi_enforce_resources=lax: copy bootrgb.cfg to
+/etc/default/grub.d/ and run update-grub. The Chimera package does all of
+this by itself.
 
 Examples:
   ./install.sh --prefix=/usr          system-wide, needs root (sudo or doas)
@@ -101,9 +111,12 @@ fi
 
 install_file "$here/dinit/bootrgb" "$prefix/lib/dinit.d/bootrgb" 644
 install_file "$here/dinit/bootrgb-sync" "$prefix/lib/dinit.d/bootrgb-sync" 644
+install_file "$here/udev/60-bootrgb.rules" "$prefix/lib/udev/rules.d/60-bootrgb.rules" 644
+install_file "$here/modules-load.d/bootrgb.conf" "$prefix/lib/modules-load.d/bootrgb.conf" 644
 
 for doc in README.md ARCHITECTURE.md config.example.json bootrgb.default; do
 	install_file "$here/$doc" "$prefix/share/doc/bootrgb/$doc" 644
 done
+install_file "$here/grub/bootrgb.cfg" "$prefix/share/doc/bootrgb/bootrgb.cfg" 644
 
 echo "bootrgb installed into $prefix"

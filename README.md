@@ -360,7 +360,24 @@ all options.
   (Gigabyte in particular) `i2c_piix4` only binds with the kernel parameter
   `acpi_enforce_resources=lax`. `i2c-dev` must be loaded.
 - Access: root during boot; for `list` and the GUI as a user, the device
-  nodes must be accessible (for example through OpenRGB's udev rules).
+  nodes must be accessible (`udev/60-bootrgb.rules`).
+
+The Chimera package (cports `user/bootrgb`) sets all of this up when it is
+installed, with no command to run afterwards:
+
+- `bootrgb`: `/usr/lib/udev/rules.d/60-bootrgb.rules` (device access for
+  the user's session, OpenRGB's device list without `/dev/port`) and
+  `/usr/lib/modules-load.d/bootrgb.conf` (`i2c-dev`). Its trigger loads
+  `i2c-dev` and re-applies the udev rules to the existing device nodes at
+  once.
+- `bootrgb-dinit`: the `bootrgb` and `bootrgb-sync` services, enabled.
+  Without `/etc/bootrgb/config.json` the boot service does nothing.
+- `bootrgb-grub` (installed with `bootrgb` when GRUB is installed):
+  `/etc/default/grub.d/bootrgb.cfg`, which adds `acpi_enforce_resources=lax`
+  to the kernel command line unless it is already there; its trigger
+  regenerates `/boot/grub/grub.cfg`. It takes effect at the next boot.
+  Removing the package leaves the parameter in `grub.cfg` until GRUB's
+  configuration is regenerated again (`update-grub`).
 
 ## Boot services (dinit)
 
@@ -423,7 +440,8 @@ cargo build --release -p bootrgb-gtk     # the GUI (gtk4 >= 4.24, libadwaita >= 
 ```
 
 `cargo build --workspace` builds both. Run `./install.sh` without arguments
-for help.
+for help; it installs the files, the udev rules and the module list, but
+enables nothing and does not touch GRUB (see its help text).
 
 ## License
 

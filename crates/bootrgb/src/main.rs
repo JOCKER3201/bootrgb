@@ -258,6 +258,14 @@ fn apply(options: &Options) -> Result<(), String> {
         .config
         .clone()
         .unwrap_or_else(config::system_config_path);
+
+    // The boot service is enabled when the package is installed, before
+    // anyone has saved colours: no boot configuration is not an error.
+    if options.config.is_none() && !path.exists() {
+        note!("{} does not exist yet, nothing to do", path.display());
+        return Ok(());
+    }
+
     let config = Config::load(&path).map_err(|err| err.to_string())?;
 
     if !config.devices.iter().any(|device| device.enabled) {
