@@ -17,15 +17,23 @@
 //! packets; OpenRGB resends the colours every second from a keep-alive
 //! thread. bootrgb applies colours once, so the colours only stay while
 //! something keeps sending them.
+//!
+//! # Modes
+//!
+//! OpenRGB's two modes, "Off" (0) and "Direct" (1), neither "automatic
+//! save". `DeviceUpdateMode` sends nothing; OpenRGB's "Off" only stops its
+//! keep-alive thread, so the keyboard returns to its own effect. bootrgb's
+//! "Off" therefore sends nothing either, and "Direct" is `set_colors`.
 
 use std::thread;
 use std::time::Duration;
 
 use super::keyboard_10c_layouts::MODELS;
-use super::FeatureIo;
+use super::{mode_at, FeatureIo};
 use crate::device::{Device, DeviceInfo, Rgb};
 use crate::error::Error;
 use crate::hid::HidDevice;
+use crate::mode::{ModeInfo, ModeSettings};
 
 pub(super) const REPORT_ID: u8 = 0x06;
 pub(super) const REPORT_SIZE: usize = 520;
@@ -33,6 +41,9 @@ pub(super) const REPORT_SIZE: usize = 520;
 pub(super) const MODEL_ID_OFFSET: usize = 13;
 const COLORS_OFFSET: usize = 8;
 const PACKET_REST: Duration = Duration::from_millis(1);
+/// `MODE_OFF` and `MODE_DIRECT`.
+const MODE_OFF: u32 = 0x00;
+const MODE_DIRECT: u32 = 0x01;
 
 /// A known model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +109,14 @@ pub(super) fn write_direct<I: FeatureIo>(io: &mut I, colors: &[Rgb]) -> Result<(
     Ok(())
 }
 
+/// The modes of `RGBController_SinowealthKeyboard10c`, in its order.
+pub(super) fn keyboard_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+    ]
+}
+
 pub(super) struct Keyboard10c {
     info: DeviceInfo,
     io: HidDevice,
@@ -117,6 +136,23 @@ impl Device for Keyboard10c {
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
         write_direct(&mut self.io, colors)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        keyboard_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match mode_at(keyboard_modes(), index, &self.info.name)?.value {
+            MODE_DIRECT => self.set_colors(colors),
+            // OpenRGB's DeviceUpdateMode sends nothing
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +161,7 @@ mod tests {
 
     use super::super::fake::FakeIo;
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
 
     #[test]
     fn model_table() {
@@ -184,5 +221,16 @@ mod tests {
         assert_eq!(&packet[..8], &[0x06, 0x08, 0, 0, 0x01, 0, 0x7A, 0x01]);
         assert_eq!(&packet[8..14], &[1, 2, 3, 4, 5, 6]);
         assert!(packet[14..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = keyboard_modes();
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(modes[0].name, "Off");
+        assert_eq!(modes[0].flags, crate::mode::ModeFlags::NONE);
+        assert_eq!(modes[1].name, "Direct");
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes.iter().any(ModeInfo::saves_automatically));
     }
 }

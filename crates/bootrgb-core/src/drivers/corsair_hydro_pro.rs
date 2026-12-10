@@ -38,9 +38,16 @@
 //!    sent twice because the controller needs two to update), read 3 bytes,
 //! 3. bulk write `55 01` (apply "shift"), read 3 bytes.
 //!
-//! The firmware effects of OpenRGB's other modes (Blinking, Color Shift,
-//! Pulsing) are available as [`effect_commands`], but the device interface
-//! only carries colours.
+//! # Modes
+//!
+//! OpenRGB's four modes: Direct (0), Blinking (1), Color Shift (2) and
+//! Pulsing (3). The three effects take two mode colours and a speed (a
+//! delay: the "slowest" value is the larger one, Blinking 0x0F-0x05, Color
+//! Shift 0x46-0x0F, Pulsing 0x50-0x1E) and send, like `SetBlink`,
+//! `SetShift` and `SetPulse`, the colour list `56 02 ..`, the speed
+//! `53 <speed>` and the apply command (`58 01`, `55 01`, `52 01`), each
+//! followed by a 3-byte read. The firmware keeps running the effect after
+//! the host disconnects. Nothing is saved.
 
 use std::fs;
 use std::io;
@@ -51,6 +58,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::sysfs;
 
@@ -259,6 +267,34 @@ impl Effect {
     }
 }
 
+/// OpenRGB's mode list (`RGBController_CorsairHydro`): Direct and the three
+/// effects with their delay ranges and two mode colours each.
+fn mode_list() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u32, slowest: u32, fastest: u32, default: u32| {
+        ModeInfo::new(name, value)
+            .with_speed(slowest, fastest, default)
+            .with_mode_colors(2, 2, &[Rgb::BLACK; 2])
+    };
+
+    vec![
+        ModeInfo::new("Direct", 0).with_per_led_colors(),
+        effect("Blinking", 1, 0x0F, 0x05, 0x0A),
+        effect("Color Shift", 2, 0x46, 0x0F, 0x28),
+        effect("Pulsing", 3, 0x50, 0x1E, 0x37),
+    ]
+}
+
+/// The effect behind mode `value` of [`mode_list`].
+fn effect_of(value: u32) -> Option<Effect> {
+    match value {
+        0 => Some(Effect::Fixed),
+        1 => Some(Effect::Blinking),
+        2 => Some(Effect::ColorShift),
+        3 => Some(Effect::Pulsing),
+        _ => None,
+    }
+}
+
 /// The bulk writes of an effect: colours, speed (except for Fixed) and the
 /// apply command. Each one is followed by a 3-byte acknowledgement read.
 pub fn effect_commands(effect: Effect, colors: &[Rgb], speed: u8) -> Vec<Vec<u8>> {
@@ -392,6 +428,25 @@ struct HydroPro {
     link: Option<Box<dyn UsbLink>>,
 }
 
+impl HydroPro {
+    /// Opens and initialises the USB link on first use.
+    fn link(&mut self) -> Result<&mut dyn UsbLink, Error> {
+        if self.link.is_none() {
+            let mut link = open_link(&self.node, INTERFACE).map_err(|err| {
+                Error::io(format!("opening {}", self.node.dev_path().display()), err)
+            })?;
+
+            init_link(link.as_mut()).map_err(|err| Error::io("initialising the cooler", err))?;
+            self.link = Some(link);
+        }
+
+        match self.link.as_mut() {
+            Some(link) => Ok(link.as_mut()),
+            None => Err(Error::protocol("USB link is not open")),
+        }
+    }
+}
+
 impl Device for HydroPro {
     fn info(&self) -> &DeviceInfo {
         &self.info
@@ -406,28 +461,45 @@ impl Device for HydroPro {
             )));
         };
 
-        if self.link.is_none() {
-            let mut link = open_link(&self.node, INTERFACE).map_err(|err| {
-                Error::io(format!("opening {}", self.node.dev_path().display()), err)
-            })?;
-
-            init_link(link.as_mut()).map_err(|err| Error::io("initialising the cooler", err))?;
-            self.link = Some(link);
-        }
-
-        let Some(link) = self.link.as_mut() else {
-            return Err(Error::protocol("USB link is not open"));
-        };
-
+        let link = self.link()?;
         let commands = effect_commands(Effect::Fixed, &[*color], 0);
 
-        run_commands(link.as_mut(), &commands).map_err(|err| Error::io("sending the colour", err))
+        run_commands(link, &commands).map_err(|err| Error::io("sending the colour", err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let effect = effect_of(mode.value)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if effect == Effect::Fixed {
+            return self.set_colors(colors);
+        }
+
+        let commands = effect_commands(effect, &settings.colors, settings.speed as u8);
+        let link = self.link()?;
+
+        run_commands(link, &commands).map_err(|err| Error::io("sending the effect", err))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct FakeLink {
@@ -561,5 +633,187 @@ mod tests {
         };
         assert_eq!(with_serial.id(), "usb:1b1c:0c15:ABC123");
         assert_eq!(node.dev_path(), PathBuf::from("/dev/bus/usb/001/007"));
+    }
+
+    /// A link whose log outlives the device that owns it.
+    struct SharedLink(Arc<Mutex<Vec<String>>>);
+
+    impl UsbLink for SharedLink {
+        fn control_out(
+            &mut self,
+            request: u8,
+            value: u16,
+            index: u16,
+            _: Duration,
+        ) -> io::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("ctl {request:02x} {value:04x} {index:04x}"));
+            Ok(())
+        }
+
+        fn bulk_write(&mut self, endpoint: u8, data: &[u8], _: Duration) -> io::Result<usize> {
+            let hex: Vec<String> = data.iter().map(|b| format!("{b:02x}")).collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("out {endpoint:02x} {}", hex.join(" ")));
+            Ok(data.len())
+        }
+
+        fn bulk_read(&mut self, endpoint: u8, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("in {endpoint:02x} {}", buffer.len()));
+            Ok(buffer.len())
+        }
+    }
+
+    fn device_with_log() -> (HydroPro, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let device = HydroPro {
+            info: DeviceInfo {
+                id: "usb:1b1c:0c15:test".into(),
+                name: "Corsair H100i PRO RGB".into(),
+                vendor: VENDOR.into(),
+                kind: DeviceKind::Cooler,
+                location: String::new(),
+                driver: DRIVER.into(),
+                zones: vec![ZoneInfo::fixed("Pump Zone", 1)],
+            },
+            node: UsbNode {
+                sysfs_name: "1-1".into(),
+                vendor_id: VENDOR_ID,
+                product_id: 0x0C15,
+                bus: 1,
+                address: 2,
+                serial: String::new(),
+            },
+            link: Some(Box::new(SharedLink(Arc::clone(&log)))),
+        };
+
+        (device, log)
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(names, ["Direct", "Blinking", "Color Shift", "Pulsing"]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        let ranges: Vec<(u32, u32, u32)> = modes[1..]
+            .iter()
+            .map(|mode| (mode.speed_min, mode.speed_max, mode.defaults.speed))
+            .collect();
+
+        assert_eq!(
+            ranges,
+            [(0x0F, 0x05, 0x0A), (0x46, 0x0F, 0x28), (0x50, 0x1E, 0x37)]
+        );
+
+        for mode in &modes[1..] {
+            assert_eq!((mode.colors_min, mode.colors_max), (2, 2));
+            assert_eq!(mode.defaults.colors, [Rgb::BLACK; 2]);
+            assert_eq!(mode.defaults.color_mode, ColorMode::ModeSpecific);
+        }
+
+        // Every default speed equals the one effect_commands documents
+        assert_eq!(effect_of(1).unwrap().default_speed(), Some(0x0A));
+        assert_eq!(effect_of(2).unwrap().default_speed(), Some(0x28));
+        assert_eq!(effect_of(3).unwrap().default_speed(), Some(0x37));
+    }
+
+    #[test]
+    fn color_shift_mode_sends_colors_speed_and_apply() {
+        let (mut device, log) = device_with_log();
+        let modes = device.modes();
+        let settings = modes[2].settings(&ModeChoice {
+            name: "Color Shift".into(),
+            speed: Some(0x20),
+            colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+            ..ModeChoice::default()
+        });
+
+        device.set_mode(2, &settings, &[Rgb::WHITE]).unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "out 01 56 02 01 02 03 04 05 06",
+                "in 81 3",
+                "out 01 53 20",
+                "in 81 3",
+                "out 01 55 01",
+                "in 81 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn blinking_and_pulsing_use_their_apply_commands() {
+        let (mut device, log) = device_with_log();
+        let modes = device.modes();
+
+        for (index, speed, apply) in [(1, "0a", "58"), (3, "37", "52")] {
+            log.lock().unwrap().clear();
+
+            let settings = modes[index].settings(&ModeChoice::new(modes[index].name.clone()));
+
+            device.set_mode(index, &settings, &[Rgb::WHITE]).unwrap();
+
+            let log = log.lock().unwrap();
+
+            assert_eq!(log[0], "out 01 56 02 00 00 00 00 00 00");
+            assert_eq!(log[2], format!("out 01 53 {speed}"));
+            assert_eq!(log[4], format!("out 01 {apply} 01"));
+        }
+    }
+
+    #[test]
+    fn direct_mode_is_the_fixed_colour() {
+        let (mut device, log) = device_with_log();
+        let settings = device.modes()[0].settings(&ModeChoice::new("Direct"));
+
+        device.set_mode(0, &settings, &[Rgb::new(9, 8, 7)]).unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "out 01 56 02 09 08 07 09 08 07",
+                "in 81 3",
+                "out 01 55 01",
+                "in 81 3",
+            ]
+        );
+        assert!(device.set_mode(4, &settings, &[Rgb::BLACK]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = [Rgb::new(9, 8, 7)];
+        let (mut fresh, fresh_log) = device_with_log();
+
+        fresh.set_colors(&color).unwrap();
+        let expected = fresh_log.lock().unwrap().clone();
+
+        // The fixed colour is the shift apply command (`55 01`), which
+        // replaces a blink or pulse effect
+        assert!(expected.contains(&"out 01 55 01".to_string()));
+
+        for index in 1..mode_list().len() {
+            let (mut device, log) = device_with_log();
+            let settings = device.modes()[index].defaults.clone();
+
+            device.set_mode(index, &settings, &color).unwrap();
+            log.lock().unwrap().clear();
+            device.set_colors(&color).unwrap();
+
+            assert_eq!(*log.lock().unwrap(), expected, "after mode {index}");
+        }
     }
 }

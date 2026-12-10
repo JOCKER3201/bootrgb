@@ -33,11 +33,27 @@
 //! top to bottom, left to right: Escape ... Right Arrow); [`led_names`]
 //! lists the names.
 //!
-//! Skipped from OpenRGB: the hardware effect modes (wave, const, breathe,
-//! heartrate, point, winnower, stars, spectrum, plumflower, shoot,
-//! ambilight rotate, ripple; `SetModeData`), which the boot tool does not
-//! use, and the matrix map. OpenRGB only knows the TKL variant ("other
-//! Keyrox boards" are a TODO there), so only the TKL is matched.
+//! # Lighting modes
+//!
+//! [`Device::modes`] lists OpenRGB's 13 modes: Custom (value 0x0C, per-key
+//! colours, brightness 0x00-0xFF stored in the alpha byte), Wave, Const,
+//! Breathe, Heartrate, Point, Winnower, Stars, Spectrum, Plumflower, Shoot,
+//! Ambilight Rotate and Ripple (values 0x00-0x0B, brightness 0x00-0x7F,
+//! speed 0x00-0x04, initially the fastest). Every mode is OpenRGB's
+//! `DeviceUpdateMode`: the mode command `[4]=0x01, [6]=0x04, [8]=value`
+//! and, for the effects, `SetModeData`: `[4]=0x09, [6]=0x05, [7]=value,
+//! [8]=brightness, [9]=0xFF`, the speed in `[10]` (+0x80 for Spectrum),
+//! the colour in `[11..=13]` (or +0x80 on `[10]` for random colours) and
+//! the direction added to `[10]` (`GetDirectionLRUD`: left 0x10, right
+//! 0x00, up 0x20, down 0x30; `GetDirectionUD`: up 0xA0, down 0xB0). OpenRGB
+//! never changes the direction of the up/down-only effects from its
+//! initial value 0, which that function reads as up; they start on Up
+//! here. Custom sends the per-key colours with the mode's brightness in
+//! the alpha byte. After an effect the next `set_colors` selects custom
+//! mode again. No save command is sent; no mode carries `AUTOMATIC_SAVE`.
+//!
+//! Skipped from OpenRGB: the matrix map. OpenRGB only knows the TKL variant
+//! ("other Keyrox boards" are a TODO there), so only the TKL is matched.
 
 use std::io;
 use std::path::Path;
@@ -49,6 +65,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "red_square_keyrox";
@@ -71,6 +88,12 @@ const PACKET_DATA_LENGTH: usize = 520;
 const MODE_CUSTOM: u8 = 0x0C;
 /// Custom mode stores brightness in the alpha byte, 0x00-0xFF.
 const CUSTOM_BRIGHTNESS: u8 = 0xFF;
+/// `KEYROX_BRIGHTNESS_MAX` of the effects, `KEYROX_SPEED_MIN` and `_MAX`.
+const EFFECT_BRIGHTNESS_MAX: u32 = 0x7F;
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0x04;
+/// `SPECTRUM_MODE_VALUE`.
+const MODE_SPECTRUM: u8 = 0x07;
 
 /// Names of the 87 keys, in matrix scan order (`keyrox_tkl.led_names`).
 const LED_NAMES: [&str; 87] = [
@@ -208,17 +231,168 @@ fn report(data: &[u8; PACKET_DATA_LENGTH]) -> [u8; PACKET_DATA_LENGTH + 1] {
     report
 }
 
-/// `SetMode` for the custom mode.
-fn mode_data() -> [u8; PACKET_DATA_LENGTH] {
+/// `SetMode`: selects the active mode.
+fn mode_data(value: u8) -> [u8; PACKET_DATA_LENGTH] {
     let mut data = [0u8; PACKET_DATA_LENGTH];
     data[4] = 0x01;
     data[6] = 0x04;
-    data[8] = MODE_CUSTOM;
+    data[8] = value;
     data
 }
 
-/// `SetLEDsData` in custom mode.
-fn leds_data(colors: &[Rgb]) -> [u8; PACKET_DATA_LENGTH] {
+/// `GetDirectionLRUD`: the direction of the effects that run left, right,
+/// up and down.
+fn direction_lrud(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left => 0x10,
+        Direction::Right => 0x00,
+        Direction::Up => 0x20,
+        Direction::Down => 0x30,
+        _ => 0x00,
+    }
+}
+
+/// `GetDirectionUD`: the direction of the up/down-only effects.
+fn direction_ud(direction: Direction) -> u8 {
+    match direction {
+        Direction::Down => 0xB0,
+        _ => 0xA0,
+    }
+}
+
+/// `SetModeData` for an effect (not Custom).
+fn effect_data(mode: &ModeInfo, settings: &ModeSettings) -> [u8; PACKET_DATA_LENGTH] {
+    let value = mode.value as u8;
+    let mut data = [0u8; PACKET_DATA_LENGTH];
+    data[4] = 0x09;
+    data[6] = 0x05;
+    data[7] = value;
+    data[8] = settings.brightness as u8;
+    data[9] = 0xFF;
+
+    if mode.has_speed() {
+        data[10] = settings.speed as u8;
+        data[11] = 0xFF;
+
+        if value == MODE_SPECTRUM {
+            data[10] = data[10].wrapping_add(0x80);
+        }
+    }
+
+    if mode.has_mode_colors() {
+        if mode.has(ModeFlags::RANDOM_COLOR) && settings.color_mode == ColorMode::Random {
+            data[10] = data[10].wrapping_add(0x80);
+        } else if let Some(color) = settings.colors.first() {
+            data[11] = color.r;
+            data[12] = color.g;
+            data[13] = color.b;
+        }
+    }
+
+    let left_right = mode.has(ModeFlags::DIRECTION_LR);
+    let up_down = mode.has(ModeFlags::DIRECTION_UD);
+
+    if left_right && up_down {
+        data[10] = data[10].wrapping_add(direction_lrud(settings.direction));
+    } else if up_down {
+        data[10] = data[10].wrapping_add(direction_ud(settings.direction));
+    }
+
+    data
+}
+
+/// One effect of `RGBController_RedSquareKeyrox`'s `keyrox_effects` table.
+struct Effect {
+    name: &'static str,
+    value: u8,
+    speed: bool,
+    left_right: bool,
+    up_down: bool,
+    /// Colour of its own (mode-specific colour).
+    color: bool,
+    random: bool,
+}
+
+const fn effect(
+    name: &'static str,
+    value: u8,
+    speed: bool,
+    left_right: bool,
+    up_down: bool,
+    color: bool,
+    random: bool,
+) -> Effect {
+    Effect {
+        name,
+        value,
+        speed,
+        left_right,
+        up_down,
+        color,
+        random,
+    }
+}
+
+/// The effects after Custom, in OpenRGB's order.
+const EFFECTS: [Effect; 12] = [
+    effect("Wave", 0x00, true, true, true, false, false),
+    effect("Const", 0x01, false, false, false, true, false),
+    effect("Breathe", 0x02, true, false, false, true, true),
+    effect("Heartrate", 0x03, true, false, false, true, true),
+    effect("Point", 0x04, true, false, false, true, true),
+    effect("Winnower", 0x05, true, false, true, false, false),
+    effect("Stars", 0x06, true, false, false, true, true),
+    effect("Spectrum", MODE_SPECTRUM, true, false, false, false, false),
+    effect("Plumflower", 0x08, true, false, false, true, true),
+    effect("Shoot", 0x09, true, false, false, true, true),
+    effect("Ambilight Rotate", 0x0A, true, false, true, false, false),
+    effect("Ripple", 0x0B, true, false, false, true, true),
+];
+
+/// The mode list of `RGBController_RedSquareKeyrox`: Custom, then the
+/// effects, every one with brightness.
+fn keyrox_modes() -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Custom", u32::from(MODE_CUSTOM))
+        .with_brightness(
+            0,
+            u32::from(CUSTOM_BRIGHTNESS),
+            u32::from(CUSTOM_BRIGHTNESS),
+        )
+        .with_per_led_colors()];
+
+    for effect in &EFFECTS {
+        let mut mode = ModeInfo::new(effect.name, u32::from(effect.value)).with_brightness(
+            0,
+            EFFECT_BRIGHTNESS_MAX,
+            EFFECT_BRIGHTNESS_MAX,
+        );
+
+        if effect.speed {
+            mode = mode.with_speed(SPEED_MIN, SPEED_MAX, SPEED_MAX);
+        }
+        if effect.left_right && effect.up_down {
+            mode = mode.with_directions(
+                ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD,
+                Direction::Left,
+            );
+        } else if effect.up_down {
+            mode = mode.with_directions(ModeFlags::DIRECTION_UD, Direction::Up);
+        }
+        if effect.color {
+            mode = mode.with_mode_colors(1, 1, &[Rgb::WHITE]);
+        }
+        if effect.random {
+            mode = mode.with_random_colors();
+        }
+
+        modes.push(mode);
+    }
+
+    modes
+}
+
+/// `SetLEDsData` in custom mode; `brightness` goes into the alpha byte.
+fn leds_data(colors: &[Rgb], brightness: u8) -> [u8; PACKET_DATA_LENGTH] {
     let mut data = [0u8; PACKET_DATA_LENGTH];
     data[4] = 0xB0;
     data[5] = 0x01;
@@ -229,7 +403,7 @@ fn leds_data(colors: &[Rgb]) -> [u8; PACKET_DATA_LENGTH] {
         data[offset + 1] = color.r;
         data[offset + 2] = color.g;
         data[offset + 3] = color.b;
-        data[offset + 4] = CUSTOM_BRIGHTNESS;
+        data[offset + 4] = brightness;
     }
 
     data
@@ -259,6 +433,19 @@ struct KeyroxDevice<S: Sink> {
 }
 
 impl<S: Sink> KeyroxDevice<S> {
+    fn check_colors(&self, colors: &[Rgb]) -> Result<(), Error> {
+        if colors.len() == LED_NAMES.len() {
+            Ok(())
+        } else {
+            Err(Error::config(format!(
+                "{}: expected {} colours, got {}",
+                self.info.name,
+                LED_NAMES.len(),
+                colors.len()
+            )))
+        }
+    }
+
     /// OpenRGB `Send`: one feature report, then 10 ms.
     fn send(&mut self, data: &[u8; PACKET_DATA_LENGTH]) -> io::Result<()> {
         self.sink.send_feature(&report(data))?;
@@ -273,24 +460,56 @@ impl<S: Sink + Send> Device for KeyroxDevice<S> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        if colors.len() != LED_NAMES.len() {
-            return Err(Error::config(format!(
-                "{}: expected {} colours, got {}",
-                self.info.name,
-                LED_NAMES.len(),
-                colors.len()
-            )));
-        }
+        self.check_colors(colors)?;
 
         let context = format!("writing the colours of {}", self.info.name);
 
         if !self.custom_selected {
-            self.send(&mode_data())
+            self.send(&mode_data(MODE_CUSTOM))
                 .map_err(|err| Error::io(context.clone(), err))?;
             self.custom_selected = true;
         }
 
-        self.send(&leds_data(colors))
+        self.send(&leds_data(colors, CUSTOM_BRIGHTNESS))
+            .map_err(|err| Error::io(context, err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        keyrox_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = keyrox_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+        self.check_colors(colors)?;
+
+        let context = format!("setting the mode of {}", self.info.name);
+
+        if mode.value == u32::from(MODE_CUSTOM) {
+            // `SetMode`, then the LED data (`SetModeData` does nothing for
+            // custom mode).
+            self.send(&mode_data(MODE_CUSTOM))
+                .map_err(|err| Error::io(context.clone(), err))?;
+            self.custom_selected = true;
+
+            return self
+                .send(&leds_data(colors, settings.brightness as u8))
+                .map_err(|err| Error::io(context, err));
+        }
+
+        // The keyboard leaves custom mode, so the next `set_colors` has to
+        // select it again.
+        self.custom_selected = false;
+        self.send(&mode_data(mode.value as u8))
+            .map_err(|err| Error::io(context.clone(), err))?;
+        self.send(&effect_data(&mode, settings))
             .map_err(|err| Error::io(context, err))
     }
 }
@@ -435,6 +654,7 @@ mod tests {
     use super::*;
     use crate::dmi::DmiInfo;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
 
@@ -552,7 +772,7 @@ mod tests {
 
     #[test]
     fn mode_and_led_packets() {
-        let framed = report(&mode_data());
+        let framed = report(&mode_data(MODE_CUSTOM));
 
         assert_eq!(framed.len(), 521);
         assert_eq!(framed[0], 0);
@@ -565,7 +785,7 @@ mod tests {
         colors[0] = Rgb::new(1, 2, 3); // Escape, position 0
         colors[46] = Rgb::new(4, 5, 6); // backslash, position 70
         colors[86] = Rgb::new(7, 8, 9); // Right Arrow, position 106
-        let data = leds_data(&colors);
+        let data = leds_data(&colors, CUSTOM_BRIGHTNESS);
 
         assert_eq!(data[4..7], [0xB0, 0x01, 0x07]);
         assert_eq!(data[8..12], [1, 2, 3, 0xFF]);
@@ -586,9 +806,9 @@ mod tests {
         assert_eq!(
             device.sink.sent,
             vec![
-                Sent::Feature(report(&mode_data()).to_vec()),
+                Sent::Feature(report(&mode_data(MODE_CUSTOM)).to_vec()),
                 Sent::Pause(10),
-                Sent::Feature(report(&leds_data(&colors)).to_vec()),
+                Sent::Feature(report(&leds_data(&colors, CUSTOM_BRIGHTNESS)).to_vec()),
                 Sent::Pause(10),
             ]
         );
@@ -598,6 +818,262 @@ mod tests {
         assert_eq!(device.sink.sent.len(), 2);
 
         assert!(device.set_colors(&colors[..5]).is_err());
+    }
+
+    /// Sets the named mode with the initial settings plus the changes
+    /// `tweak` makes and returns the data bytes (without the report id) of
+    /// every report sent.
+    fn send_mode(
+        device: &mut KeyroxDevice<Recorder>,
+        name: &str,
+        tweak: impl FnOnce(&mut ModeChoice),
+    ) -> Vec<Vec<u8>> {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut choice = ModeChoice::new(name);
+        tweak(&mut choice);
+
+        device.sink.sent.clear();
+        device
+            .set_mode(
+                index,
+                &modes[index].settings(&choice),
+                &[Rgb::new(5, 6, 7); 87],
+            )
+            .unwrap();
+
+        device
+            .sink
+            .sent
+            .iter()
+            .filter_map(|sent| match sent {
+                Sent::Feature(report) => {
+                    assert_eq!(report.len(), 521);
+                    assert_eq!(report[0], 0);
+                    Some(report[1..].to_vec())
+                }
+                Sent::Pause(ms) => {
+                    assert_eq!(*ms, 10);
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = keyrox_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(device().modes(), modes);
+        assert_eq!(modes.len(), 13);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Wave",
+                "Const",
+                "Breathe",
+                "Heartrate",
+                "Point",
+                "Winnower",
+                "Stars",
+                "Spectrum",
+                "Plumflower",
+                "Shoot",
+                "Ambilight Rotate",
+                "Ripple"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+        let custom = &modes[0];
+        assert_eq!(
+            custom.flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!((custom.brightness_min, custom.brightness_max), (0, 0xFF));
+        assert_eq!(custom.defaults.brightness, 0xFF);
+        assert_eq!(custom.defaults.color_mode, ColorMode::PerLed);
+
+        let wave = &modes[1];
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (0, 4, 4)
+        );
+        assert_eq!((wave.brightness_min, wave.brightness_max), (0, 0x7F));
+        assert_eq!(wave.defaults.brightness, 0x7F);
+        assert_eq!(
+            wave.directions(),
+            vec![
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert_eq!(wave.defaults.color_mode, ColorMode::None);
+
+        let constant = &modes[2];
+        assert!(!constant.has_speed());
+        assert_eq!(constant.defaults.colors, vec![Rgb::WHITE]);
+        assert_eq!(constant.color_modes(), vec![ColorMode::ModeSpecific]);
+
+        let breathe = &modes[3];
+        assert_eq!(
+            breathe.color_modes(),
+            vec![ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(breathe.defaults.color_mode, ColorMode::ModeSpecific);
+
+        assert_eq!(modes[6].directions(), vec![Direction::Up, Direction::Down]);
+        assert_eq!(modes[11].directions(), vec![Direction::Up, Direction::Down]);
+        assert!(modes[8].directions().is_empty());
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn custom_mode_selects_custom_and_sends_leds_with_brightness() {
+        let mut device = device();
+        let colors = vec![Rgb::new(5, 6, 7); 87];
+
+        let reports = send_mode(&mut device, "Custom", |choice| {
+            choice.brightness = Some(0x40)
+        });
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0], mode_data(MODE_CUSTOM).to_vec());
+        assert_eq!(reports[1], leds_data(&colors, 0x40).to_vec());
+        assert_eq!(reports[1][8..12], [5, 6, 7, 0x40]);
+        assert!(device.custom_selected);
+
+        // The default brightness is what `set_colors` uses.
+        let reports = send_mode(&mut device, "Custom", |_| {});
+        assert_eq!(reports[1], leds_data(&colors, CUSTOM_BRIGHTNESS).to_vec());
+    }
+
+    #[test]
+    fn effect_with_speed_brightness_and_colour() {
+        let mut device = device();
+
+        let reports = send_mode(&mut device, "Breathe", |choice| {
+            choice.speed = Some(2);
+            choice.brightness = Some(0x30);
+            choice.colors = Some(vec![Rgb::new(9, 8, 7)]);
+        });
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0], mode_data(0x02).to_vec());
+        let data = &reports[1];
+        assert_eq!(
+            data[4..14],
+            [0x09, 0x00, 0x05, 0x02, 0x30, 0xFF, 2, 9, 8, 7]
+        );
+        assert!(data[14..].iter().all(|&byte| byte == 0));
+        assert!(!device.custom_selected);
+    }
+
+    #[test]
+    fn random_colours_add_0x80_to_the_speed_byte() {
+        let mut device = device();
+
+        let reports = send_mode(&mut device, "Stars", |choice| {
+            choice.color_mode = Some(ColorMode::Random);
+            choice.speed = Some(3);
+        });
+
+        // The colour bytes stay at their 0xFF/0x00 defaults.
+        assert_eq!(
+            reports[1][4..14],
+            [0x09, 0x00, 0x05, 0x06, 0x7F, 0xFF, 0x83, 0xFF, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn spectrum_adds_0x80_and_const_has_no_speed() {
+        let mut device = device();
+
+        let reports = send_mode(&mut device, "Spectrum", |choice| choice.speed = Some(1));
+        assert_eq!(
+            reports[1][4..13],
+            [0x09, 0x00, 0x05, 0x07, 0x7F, 0xFF, 0x81, 0xFF, 0x00]
+        );
+
+        let reports = send_mode(&mut device, "Const", |choice| {
+            choice.colors = Some(vec![Rgb::new(1, 2, 3)]);
+            choice.brightness = Some(0x10);
+        });
+        assert_eq!(reports[0], mode_data(0x01).to_vec());
+        // No speed: byte 10 stays zero and the colour starts at byte 11.
+        assert_eq!(
+            reports[1][4..14],
+            [0x09, 0x00, 0x05, 0x01, 0x10, 0xFF, 0x00, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn directions_follow_the_two_openrgb_helpers() {
+        let mut device = device();
+
+        // Wave offers left, right, up, down (GetDirectionLRUD).
+        for (direction, added) in [
+            (Direction::Left, 0x10u8),
+            (Direction::Right, 0x00),
+            (Direction::Up, 0x20),
+            (Direction::Down, 0x30),
+        ] {
+            let reports = send_mode(&mut device, "Wave", |choice| {
+                choice.direction = Some(direction);
+                choice.speed = Some(1);
+            });
+            assert_eq!(reports[1][4 + 6], 1 + added, "{direction}");
+        }
+
+        // Initial direction: left.
+        let reports = send_mode(&mut device, "Wave", |_| {});
+        assert_eq!(reports[1][4 + 6], 4 + 0x10);
+
+        // Winnower is up/down only (GetDirectionUD), initially up.
+        let reports = send_mode(&mut device, "Winnower", |_| {});
+        assert_eq!(reports[1][4 + 6], 4 + 0xA0);
+        let reports = send_mode(&mut device, "Winnower", |choice| {
+            choice.direction = Some(Direction::Down);
+        });
+        assert_eq!(reports[1][4 + 6], 4 + 0xB0);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(5, 6, 7); 87];
+
+        let mut fresh = device();
+        fresh.set_colors(&colors).unwrap();
+        let expected = std::mem::take(&mut fresh.sink.sent);
+
+        let mut device = device();
+        device.set_colors(&colors).unwrap();
+        send_mode(&mut device, "Ripple", |_| {});
+        assert!(!device.custom_selected);
+
+        device.sink.sent.clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.sink.sent.len(), 4);
+        assert!(matches!(&device.sink.sent[0], Sent::Feature(data) if data[9] == 0x0C));
+        // The same traffic as the first call on a freshly detected device
+        assert_eq!(device.sink.sent, expected);
+    }
+
+    #[test]
+    fn bad_mode_requests_send_nothing() {
+        let mut device = device();
+        let settings = ModeSettings::default();
+
+        assert!(device.set_mode(13, &settings, &[Rgb::BLACK; 87]).is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::BLACK; 3]).is_err());
+        assert!(device.sink.sent.is_empty());
     }
 
     #[test]

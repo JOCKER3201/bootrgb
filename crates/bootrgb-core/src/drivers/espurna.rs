@@ -34,6 +34,9 @@
 //! percent-encoded, connect/write/read all time out after a few seconds and
 //! a non-2xx status line is reported as an error (OpenRGB ignores the
 //! answer).
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); its `DeviceUpdateMode()` does nothing, so
+//! [`Device::set_mode`] only sends the colours like [`Device::set_colors`].
 
 use std::fmt::Write as _;
 use std::fs;
@@ -46,6 +49,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 /// Top-level key of the configuration section.
@@ -312,6 +316,12 @@ impl Driver for Espurna {
     }
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct Light {
     info: DeviceInfo,
     endpoint: Endpoint,
@@ -333,11 +343,32 @@ impl Device for Light {
 
         send(&self.endpoint, &build_request(&self.endpoint, *color))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::io::BufRead;
     use std::net::TcpListener;
     use std::thread;
@@ -527,5 +558,44 @@ mod tests {
         };
 
         assert!(send(&endpoint, "GET / HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_colour_request() {
+        let (endpoint, server) = serve("HTTP/1.1 200 OK\r\n\r\n");
+        let mut light = Light {
+            info: DeviceInfo {
+                id: endpoint.device_id(),
+                name: NAME.into(),
+                vendor: "Espurna".into(),
+                kind: DeviceKind::LedStrip,
+                location: endpoint.location(),
+                driver: "espurna".into(),
+                zones: vec![ZoneInfo::fixed("RGB Light", 1)],
+            },
+            endpoint,
+        };
+        let modes = light.modes();
+
+        assert!(light
+            .set_mode(1, &modes[0].defaults, &[Rgb::BLACK])
+            .is_err());
+        light
+            .set_mode(0, &modes[0].defaults, &[Rgb::new(1, 2, 3)])
+            .unwrap();
+
+        let head = server.join().unwrap();
+        assert!(head.starts_with("GET /api/rgb?apikey=KEY&value=%23010203 HTTP/1.1\r\n"));
     }
 }

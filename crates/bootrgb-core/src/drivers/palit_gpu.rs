@@ -38,6 +38,27 @@
 //!
 //! Neither controller has a save command and none is sent. Both cards have
 //! one zone with one LED.
+//!
+//! Lighting modes ([`Device::modes`] and [`Device::set_mode`]) are
+//! OpenRGB's `RGBController_PalitGPUv1` (Direct only) and
+//! `RGBController_PalitGPUv2` lists (Off, Direct, Breathing, Spectrum
+//! Cycle, Strobe); neither has zone-specific modes or an automatic-save
+//! mode. A V2 mode sends what `DeviceUpdateMode` sends:
+//!
+//! - Off: registers 0xE0 = 0 and 0x60 = 0.
+//! - Direct: `SetDirect` with the colour and the brightness setting.
+//! - Breathing: the speed (0x62/0x64 low byte, 0x63/0x65 high byte), the
+//!   primary colour (0x6C-0x6E), the secondary colour (0x70-0x72), then
+//!   0xE0 = 0, 0x60 = 0x22, 0xE2 = 2.
+//! - Spectrum Cycle: 0xE0 = 1, 0x60 = 1, 0xE2 = speed, 0xE1 = direction.
+//! - Strobe: the colour in 0xE4-0xE6, then 0xE0 = 2, 0x60 = 1, 0xE2 = speed
+//!   and 0xE1 = direction.
+//!
+//! Deviations from OpenRGB's initial settings, which lie outside the
+//! ranges OpenRGB declares for them: the Direct brightness starts at 100
+//! (OpenRGB: 255 in the range 0-100) and the Breathing speed at 0x000A, the
+//! fastest (OpenRGB: 0 in the range 0x1324-0x000A). [`Device::set_colors`]
+//! keeps its brightness of 255.
 
 use std::io;
 
@@ -45,6 +66,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -75,6 +97,31 @@ const V2_MODE_STATIC: u8 = 0x00;
 /// Software controlled direct mode.
 const V2_CONTROL_SOFTWARE: u8 = 0x01;
 const V2_BRIGHTNESS_FULL: u8 = 255;
+const V2_REG_BREATHE_SPEED_LOW: u8 = 0x62;
+const V2_REG_BREATHE_SPEED_HIGH: u8 = 0x63;
+const V2_REG_BREATHE_SPEED_SECONDARY_LOW: u8 = 0x64;
+const V2_REG_BREATHE_SPEED_SECONDARY_HIGH: u8 = 0x65;
+const V2_REG_SECONDARY: [u8; 3] = [0x70, 0x71, 0x72];
+const V2_REG_TERTIARY: [u8; 3] = [0xE4, 0xE5, 0xE6];
+const V2_REG_PRIMARY: [u8; 3] = [V2_REG_RED, V2_REG_GREEN, V2_REG_BLUE];
+const V2_REG_DIRECTION: u8 = 0xE1;
+const V2_REG_SPEED: u8 = 0xE2;
+const V2_MODE_CYCLE: u8 = 0x01;
+const V2_MODE_STROBE: u8 = 0x02;
+/// Control register value of the GPU-controlled breathing effect.
+const V2_CONTROL_BREATHING: u8 = 0x22;
+/// Speed register value OpenRGB writes with the breathing effect.
+const V2_BREATHING_SPEED_REGISTER: u8 = 0x02;
+const V2_CONTROL_OFF: u8 = 0x00;
+
+// OpenRGB mode values of the V2 modes
+const V2_MODE_ID_OFF: u32 = 0;
+const V2_MODE_ID_DIRECT: u32 = 1;
+const V2_MODE_ID_BREATHING: u32 = 2;
+const V2_MODE_ID_CYCLE: u32 = 3;
+const V2_MODE_ID_STROBE: u32 = 4;
+/// The V1 card's only mode.
+const V1_MODE_ID_DIRECT: u32 = 1;
 
 /// Which protocol a card speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -567,13 +614,133 @@ fn write_v1(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
 }
 
 /// OpenRGB `PalitGPUv2Controller::SetDirect`.
-fn write_v2(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
+fn write_v2_direct(port: &mut dyn Port, color: Rgb, brightness: u8) -> io::Result<()> {
     port.write(V2_REG_MODE, V2_MODE_STATIC)?;
     port.write(V2_REG_CONTROL, V2_CONTROL_SOFTWARE)?;
     port.write(V2_REG_RED, color.r)?;
     port.write(V2_REG_BLUE, color.b)?;
     port.write(V2_REG_GREEN, color.g)?;
-    port.write(V2_REG_BRIGHTNESS, V2_BRIGHTNESS_FULL)
+    port.write(V2_REG_BRIGHTNESS, brightness)
+}
+
+fn write_v2(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
+    write_v2_direct(port, color, V2_BRIGHTNESS_FULL)
+}
+
+/// OpenRGB `PalitGPUv2Controller::SetLEDColors`: red, green and blue to the
+/// given register triple.
+fn write_v2_color(port: &mut dyn Port, registers: [u8; 3], color: Rgb) -> io::Result<()> {
+    port.write(registers[0], color.r)?;
+    port.write(registers[1], color.g)?;
+    port.write(registers[2], color.b)
+}
+
+/// OpenRGB `PalitGPUv2Controller::SetMode`.
+fn write_v2_mode_registers(
+    port: &mut dyn Port,
+    mode: u8,
+    speed: u8,
+    control: u8,
+) -> io::Result<()> {
+    port.write(V2_REG_MODE, mode)?;
+    port.write(V2_REG_CONTROL, control)?;
+    port.write(V2_REG_SPEED, speed)
+}
+
+/// OpenRGB `PalitGPUv2Controller::SetBreathingSpeed`.
+fn write_v2_breathing_speed(port: &mut dyn Port, speed: u32) -> io::Result<()> {
+    let low = (speed & 0xFF) as u8;
+    let high = ((speed >> 8) & 0xFF) as u8;
+
+    port.write(V2_REG_BREATHE_SPEED_LOW, low)?;
+    port.write(V2_REG_BREATHE_SPEED_SECONDARY_LOW, low)?;
+    port.write(V2_REG_BREATHE_SPEED_HIGH, high)?;
+    port.write(V2_REG_BREATHE_SPEED_SECONDARY_HIGH, high)
+}
+
+/// OpenRGB `PalitGPUv2Controller::SetDirection`.
+fn write_v2_direction(port: &mut dyn Port, direction: Direction) -> io::Result<()> {
+    port.write(V2_REG_DIRECTION, direction.openrgb_value() as u8)
+}
+
+/// OpenRGB's `RGBController_PalitGPUv1` mode list.
+fn v1_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", V1_MODE_ID_DIRECT).with_per_led_colors()]
+}
+
+/// OpenRGB's `RGBController_PalitGPUv2` mode list. The initial Direct
+/// brightness and Breathing speed are clamped into their ranges (see the
+/// module header).
+fn v2_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Off", V2_MODE_ID_OFF),
+        ModeInfo::new("Direct", V2_MODE_ID_DIRECT)
+            .with_brightness(0, 100, 100)
+            .with_per_led_colors(),
+        ModeInfo::new("Breathing", V2_MODE_ID_BREATHING)
+            .with_speed(0x1324, 0x000A, 0x000A)
+            .with_mode_colors(2, 2, &[Rgb::BLACK; 2]),
+        ModeInfo::new("Spectrum Cycle", V2_MODE_ID_CYCLE)
+            .with_speed(100, 0, 3)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        ModeInfo::new("Strobe", V2_MODE_ID_STROBE)
+            .with_speed(0xF, 0, 0)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+            .with_mode_colors(1, 1, &[Rgb::BLACK]),
+    ]
+}
+
+/// The mode's own colour number `index`, black when there is none.
+fn mode_color(settings: &ModeSettings, index: usize) -> Rgb {
+    settings.colors.get(index).copied().unwrap_or(Rgb::BLACK)
+}
+
+/// OpenRGB `RGBController_PalitGPUv2::DeviceUpdateMode`. `color` is the
+/// LED colour (`colors[0]`) that the Direct mode shows.
+fn write_v2_mode(
+    port: &mut dyn Port,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    color: Rgb,
+) -> io::Result<()> {
+    match mode.value {
+        V2_MODE_ID_OFF => {
+            port.write(V2_REG_MODE, V2_MODE_STATIC)?;
+            port.write(V2_REG_CONTROL, V2_CONTROL_OFF)
+        }
+        V2_MODE_ID_DIRECT => write_v2_direct(port, color, settings.brightness as u8),
+        V2_MODE_ID_BREATHING => {
+            write_v2_breathing_speed(port, settings.speed)?;
+            write_v2_color(port, V2_REG_PRIMARY, mode_color(settings, 0))?;
+            write_v2_color(port, V2_REG_SECONDARY, mode_color(settings, 1))?;
+            write_v2_mode_registers(
+                port,
+                V2_MODE_STATIC,
+                V2_BREATHING_SPEED_REGISTER,
+                V2_CONTROL_BREATHING,
+            )
+        }
+        V2_MODE_ID_CYCLE => {
+            write_v2_mode_registers(
+                port,
+                V2_MODE_CYCLE,
+                settings.speed as u8,
+                V2_CONTROL_SOFTWARE,
+            )?;
+            write_v2_direction(port, settings.direction)
+        }
+        V2_MODE_ID_STROBE => {
+            write_v2_color(port, V2_REG_TERTIARY, mode_color(settings, 0))?;
+            write_v2_mode_registers(
+                port,
+                V2_MODE_STROBE,
+                settings.speed as u8,
+                V2_CONTROL_SOFTWARE,
+            )?;
+            write_v2_direction(port, settings.direction)
+        }
+        _ => Ok(()),
+    }
 }
 
 struct PalitGpu(Version);
@@ -719,11 +886,63 @@ impl Device for PalitCard {
 
         result.map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        match self.version {
+            Version::V1 => v1_modes(),
+            Version::V2 => v2_modes(),
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes.get(index).ok_or_else(|| {
+            Error::unsupported(format!("{} has no mode number {index}", self.info.name))
+        })?;
+
+        // Only the Direct modes show the LED colour; the card has one LED
+        let color = if settings.color_mode == ColorMode::PerLed {
+            let [color] = colors else {
+                return Err(Error::protocol(format!(
+                    "{} takes one colour, got {}",
+                    self.info.name,
+                    colors.len()
+                )));
+            };
+            *color
+        } else {
+            Rgb::BLACK
+        };
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: self.version.address(),
+        };
+
+        let result = match self.version {
+            Version::V1 => write_v1(&mut port, color),
+            Version::V2 => write_v2_mode(&mut port, mode, settings, color),
+        };
+
+        result.map_err(|err| {
+            Error::io(
+                format!("setting mode {} of {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::collections::HashMap;
 
@@ -997,5 +1216,199 @@ mod tests {
         assert_eq!(devices[0].colors, vec![Rgb::new(0, 255, 0)]);
         assert_eq!(devices[1].id, "i2c-pci:10de:1b80:10b0:1b80:0x08");
         assert_eq!(result.skipped.len(), 1);
+    }
+
+    fn v2_mode_writes(name: &str, choice: impl FnOnce(&mut ModeChoice)) -> Vec<(u8, u8)> {
+        let modes = v2_modes();
+        let mode = &modes[find_mode(&modes, name).unwrap()];
+        let mut mode_choice = ModeChoice::new(name);
+        choice(&mut mode_choice);
+        let settings = mode.settings(&mode_choice);
+
+        let mut fake = Fake::default();
+        write_v2_mode(&mut fake, mode, &settings, Rgb::new(0x11, 0x22, 0x33)).unwrap();
+        fake.writes
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        assert!(check_modes(&v1_modes()).is_empty());
+        assert!(check_modes(&v2_modes()).is_empty());
+
+        let names: Vec<String> = v2_modes().into_iter().map(|mode| mode.name).collect();
+        assert_eq!(
+            names,
+            ["Off", "Direct", "Breathing", "Spectrum Cycle", "Strobe"]
+        );
+        assert_eq!(v1_modes().len(), 1);
+        assert_eq!(v1_modes()[0].name, "Direct");
+
+        // Neither controller stores anything on its own
+        for mode in v1_modes().into_iter().chain(v2_modes()) {
+            assert!(!mode.saves_automatically(), "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn mode_ranges_follow_openrgb() {
+        let modes = v2_modes();
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0, 1, 2, 3, 4]);
+
+        let direct = &modes[1];
+        assert!(direct.has_brightness() && direct.has(ModeFlags::PER_LED_COLOR));
+        assert_eq!((direct.brightness_min, direct.brightness_max), (0, 100));
+
+        let breathing = &modes[2];
+        assert_eq!((breathing.speed_min, breathing.speed_max), (0x1324, 0x0A));
+        assert_eq!((breathing.colors_min, breathing.colors_max), (2, 2));
+        assert_eq!(breathing.defaults.colors.len(), 2);
+        assert_eq!(breathing.defaults.color_mode, ColorMode::ModeSpecific);
+
+        let cycle = &modes[3];
+        assert_eq!(
+            (cycle.speed_min, cycle.speed_max, cycle.defaults.speed),
+            (100, 0, 3)
+        );
+        assert_eq!(cycle.directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(cycle.defaults.color_mode, ColorMode::None);
+
+        let strobe = &modes[4];
+        assert_eq!((strobe.speed_min, strobe.speed_max), (0xF, 0));
+        assert_eq!((strobe.colors_min, strobe.colors_max), (1, 1));
+        assert_eq!(strobe.directions(), [Direction::Left, Direction::Right]);
+    }
+
+    #[test]
+    fn v2_off() {
+        assert_eq!(v2_mode_writes("Off", |_| {}), [(0xE0, 0x00), (0x60, 0x00)]);
+    }
+
+    #[test]
+    fn v2_direct_with_brightness() {
+        assert_eq!(
+            v2_mode_writes("Direct", |choice| choice.brightness = Some(40)),
+            [
+                (0xE0, 0x00),
+                (0x60, 0x01),
+                (0x6C, 0x11),
+                (0x6E, 0x33),
+                (0x6D, 0x22),
+                (0x6F, 40),
+            ]
+        );
+        // Brightness above the range is clamped to 100
+        assert_eq!(
+            v2_mode_writes("Direct", |choice| choice.brightness = Some(255))[5],
+            (0x6F, 100)
+        );
+    }
+
+    #[test]
+    fn v2_breathing_sends_speed_two_colours_and_mode() {
+        let writes = v2_mode_writes("Breathing", |choice| {
+            choice.speed = Some(0x0123);
+            choice.colors = Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]);
+        });
+
+        assert_eq!(
+            writes,
+            [
+                (0x62, 0x23),
+                (0x64, 0x23),
+                (0x63, 0x01),
+                (0x65, 0x01),
+                (0x6C, 1),
+                (0x6D, 2),
+                (0x6E, 3),
+                (0x70, 4),
+                (0x71, 5),
+                (0x72, 6),
+                (0xE0, 0x00),
+                (0x60, 0x22),
+                (0xE2, 0x02),
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_spectrum_cycle_sends_speed_and_direction() {
+        assert_eq!(
+            v2_mode_writes("Spectrum Cycle", |choice| {
+                choice.speed = Some(7);
+                choice.direction = Some(Direction::Right);
+            }),
+            [(0xE0, 0x01), (0x60, 0x01), (0xE2, 7), (0xE1, 1)]
+        );
+        // The initial settings: speed 3, direction left
+        assert_eq!(
+            v2_mode_writes("Spectrum Cycle", |_| {}),
+            [(0xE0, 0x01), (0x60, 0x01), (0xE2, 3), (0xE1, 0)]
+        );
+    }
+
+    #[test]
+    fn v2_strobe_sends_colour_speed_and_direction() {
+        assert_eq!(
+            v2_mode_writes("Strobe", |choice| {
+                choice.speed = Some(9);
+                choice.direction = Some(Direction::Right);
+                choice.colors = Some(vec![Rgb::new(0xAA, 0xBB, 0xCC)]);
+            }),
+            [
+                (0xE4, 0xAA),
+                (0xE5, 0xBB),
+                (0xE6, 0xCC),
+                (0xE0, 0x02),
+                (0x60, 0x01),
+                (0xE2, 9),
+                (0xE1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn v1_direct_mode_is_set_colors() {
+        let mut fake = Fake::default();
+        write_v1(&mut fake, Rgb::new(0x11, 0x22, 0x33)).unwrap();
+        assert_eq!(fake.writes.len(), 4);
+        assert_eq!(fake.writes[3], (0x06, 0xFF));
+    }
+
+    /// `PalitCard` has no mock seam (it owns an I2C bus), so this checks the
+    /// register sequences `set_mode` and `set_colors` are built from. The
+    /// card keeps no host-side state: `set_colors` always re-selects the
+    /// static, software controlled mode.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(0x11, 0x22, 0x33);
+
+        let mut fresh = Fake::default();
+        write_v2(&mut fresh, color).unwrap();
+
+        for mode in v2_modes() {
+            let mut fake = Fake::default();
+            write_v2_mode(&mut fake, &mode, &mode.defaults, color).unwrap();
+            fake.writes.clear();
+            write_v2(&mut fake, color).unwrap();
+
+            assert_eq!(fake.writes, fresh.writes, "{}", mode.name);
+        }
+
+        // Static mode, software control, then the colour
+        assert_eq!(&fresh.writes[..2], [(0xE0, 0x00), (0x60, 0x01)]);
+    }
+
+    #[test]
+    fn a_failed_mode_write_stops_the_sequence() {
+        let modes = v2_modes();
+        let mode = &modes[2];
+        let mut fake = Fake {
+            fail_write_at: Some(5),
+            ..Fake::default()
+        };
+
+        assert!(write_v2_mode(&mut fake, mode, &mode.defaults, Rgb::WHITE).is_err());
+        assert_eq!(fake.writes.len(), 5);
     }
 }

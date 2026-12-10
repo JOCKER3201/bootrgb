@@ -23,12 +23,19 @@
 //! odd/even-flipped (`x + 1` when `x` is even, `x - 1` when odd). The seven
 //! LEDs are the three on the left, the three on the right and the wheel.
 //! The mouse only has a direct mode in OpenRGB; nothing is saved to flash.
+//!
+//! # Modes
+//!
+//! One mode, "Direct" (value 1, per-LED colours), as in OpenRGB. Its
+//! `DeviceUpdateMode()` calls `SetRGB`, which is `set_colors`. There are no
+//! hardware effects and no zone modes.
 
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "patriot_viper_mouse";
@@ -41,6 +48,9 @@ const INTERFACE: u8 = 2;
 const USAGE_PAGE: u16 = 0xFF18;
 const USAGE: u16 = 0x01;
 
+/// Value of OpenRGB's "Direct" mode.
+const MODE_DIRECT: u32 = 1;
+
 const PACKET_SIZE: usize = 64;
 const LED_COUNT: usize = 7;
 
@@ -52,6 +62,11 @@ const INIT_PACKET: [u8; PACKET_SIZE] = [
     0x00, 0x00, 0x00, 0x00, 0x30, 0x58, 0x7C, 0x77, 0x78, 0x81, 0x43, 0x00, 0x30, 0x58, 0x7C, 0x77,
     0x8C, 0x5D, 0x9B, 0x77, 0x00, 0x00, 0x3D, 0x00, 0x98, 0xF5, 0x19, 0x08, 0x00, 0x00, 0x00, 0xEE,
 ];
+
+/// The mode list of OpenRGB's `RGBController_PatriotViperMouse`.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+}
 
 fn is_candidate(info: &HidDeviceInfo) -> bool {
     info.matches(PATRIOT_VID, VIPER_V550_PID)
@@ -138,6 +153,23 @@ impl Device for PatriotViperMouse {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match mode_list().get(index).map(|mode| mode.value) {
+            // DeviceUpdateMode(): SetRGB
+            Some(MODE_DIRECT) => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("no mode {index}"))),
+        }
     }
 }
 
@@ -277,6 +309,19 @@ mod tests {
         assert_eq!(info.led_count(), LED_COUNT);
         assert_eq!(info.id, "hid:0c45:7e18:usb-0000:0d:00.0-6");
         assert_eq!(info.kind, DeviceKind::Mouse);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        use crate::mode::{check_modes, ColorMode};
+
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 1);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 
     #[test]

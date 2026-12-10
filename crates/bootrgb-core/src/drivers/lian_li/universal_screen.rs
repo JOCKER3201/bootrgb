@@ -4,6 +4,9 @@
 //! `LianLiUniversalScreenController`: 60 LEDs around the screen (the screen
 //! itself is not touched), sent as 64-byte bulk packets
 //! `11 <first LED> 00 00 <20 x R G B>` to OUT endpoint 1 of interface 0.
+//!
+//! OpenRGB offers a single "Direct" mode; [`Device::set_mode`] sends the
+//! colours like [`Device::set_colors`].
 
 use std::io;
 use std::time::Duration;
@@ -13,6 +16,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::usb::{self, UsbDevice};
 
@@ -26,6 +30,11 @@ const PACKET_SIZE: usize = 64;
 const INTERFACE: u32 = 0;
 const ENDPOINT_OUT: u8 = 0x01;
 const BULK_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// The RGBController's only mode.
+fn screen_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
 
 /// `SetLedColors()`: packets of 20 LEDs.
 pub(super) fn packets(colors: &[Rgb]) -> Vec<[u8; PACKET_SIZE]> {
@@ -88,6 +97,27 @@ impl Device for UniversalScreen {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        screen_modes()
+    }
+
+    /// `DeviceUpdateMode()` is `DeviceUpdateLEDs()`.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= screen_modes().len() {
+            return Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        }
+
+        self.set_colors(colors)
     }
 }
 
@@ -157,6 +187,16 @@ impl Driver for UniversalScreenDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
+
+    #[test]
+    fn direct_mode_only() {
+        let modes = screen_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].color_modes(), [crate::mode::ColorMode::PerLed]);
+    }
 
     #[test]
     fn bulk_packets() {

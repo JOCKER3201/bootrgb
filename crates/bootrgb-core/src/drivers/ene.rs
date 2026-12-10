@@ -15,6 +15,33 @@
 //! - No remapping at all in a dry run.
 //! - Controllers with an unknown version string are skipped instead of
 //!   being driven with guessed registers.
+//!
+//! Lighting modes are the shared ENE table of `ene_smbus` (OpenRGB
+//! `RGBController_ENESMBus`): ten modes, plus "Double Fade" on
+//! AUDA0-E6K5-0101 modules whose configuration table lists the DRAM 3
+//! channel. Modes end with the apply value 0x01, never with the EEPROM save
+//! value 0xAA.
+//!
+//! Detection traffic per scanned address after the remap: the signature
+//! reads (0xA0-0xAF), then ENE register reads, each a register-pointer word
+//! write (command 0x00) followed by a byte read (command 0x81): the Micron
+//! check (0x1030, 16 bytes), the version string (0x1000, 16 bytes) and the
+//! LED count (configuration table byte 2, or 3 on AUMA0-E6K5-0107 and
+//! newer). AUDA0-E6K5-0101 modules (the G.Skill DDR5 modules on 0x71 and
+//! 0x73) also get the eight channel bytes of the configuration table
+//! (0x1C13-0x1C1A) that OpenRGB's Mode 14 check searches for the DRAM 3
+//! channel: eight more pointer writes and byte reads than commit 68c85f2
+//! (0.3.6) made. OpenRGB 1.1 reads the whole 64-byte table (0x1C00-0x1C3F)
+//! of every controller; bootrgb reads only these bytes. A failed read
+//! counts as no Mode 14.
+//!
+//! Colours end effects without any cached state: every
+//! [`Device::set_colors`] writes the direct colours, the direct flag
+//! (0x8020 = 1) and apply, which is what OpenRGB's "Direct" mode
+//! (`SetDirect(true)`) sends after an effect. A mode set by this process or
+//! left running by an earlier one (another `bootrgb` command, the boot
+//! service) is covered the same way; the mode register keeps the effect
+//! underneath the direct colours, as in OpenRGB.
 
 use std::io;
 
@@ -23,9 +50,12 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
 use crate::spd;
+
+use super::ene_smbus::{self, BusPort, EffectColors, Port};
 
 const REG_DEVICE_NAME: u16 = 0x1000;
 const REG_MICRON_CHECK: u16 = 0x1030;
@@ -97,21 +127,6 @@ fn write_register(bus: &mut Bus, address: u8, register: u16, value: u8) -> io::R
     bus.write_byte_data(address, 0x01, value)
 }
 
-fn write_register_block(bus: &mut Bus, address: u8, register: u16, bytes: &[u8]) -> io::Result<()> {
-    set_register(bus, address, register)?;
-
-    if bus.write_block_data(address, 0x03, bytes).is_ok() {
-        return Ok(());
-    }
-
-    // Same fallback as OpenRGB: byte by byte through the data register
-    for &byte in bytes {
-        bus.write_byte_data(address, 0x01, byte)?;
-    }
-
-    Ok(())
-}
-
 fn read_string(bus: &mut Bus, address: u8, register: u16, length: u16) -> io::Result<String> {
     let mut bytes = Vec::with_capacity(usize::from(length));
 
@@ -142,6 +157,8 @@ pub struct Module {
     pub version: String,
     pub led_count: usize,
     direct_register: Option<u16>,
+    /// Whether the module runs "Double Fade" (mode 14).
+    pub supports_mode_14: bool,
 }
 
 /// Identifies the ENE controller at `address`, if there is one (OpenRGB
@@ -160,13 +177,34 @@ pub fn probe(bus: &mut Bus, address: u8) -> Option<Module> {
     let layout = version_layout(&version);
     let count_offset = layout.map_or(CONFIG_LED_COUNT, |(_, offset)| offset);
     let led_count = usize::from(read_register(bus, address, REG_CONFIG_TABLE + count_offset).ok()?);
+    let supports_mode_14 = supports_mode_14(bus, address, &version);
 
     Some(Module {
         address,
         version,
         led_count,
         direct_register: layout.map(|(register, _)| register),
+        supports_mode_14,
     })
+}
+
+/// OpenRGB's Mode 14 check: only AUDA0-E6K5-0101 controllers, and only when
+/// a zone of the configuration table is on the DRAM 3 channel. Reads the
+/// eight channel bytes for those controllers alone; a failed read counts as
+/// no support.
+fn supports_mode_14(bus: &mut Bus, address: u8, version: &str) -> bool {
+    let Some(offsets) = ene_smbus::mode_14_channels(version) else {
+        return false;
+    };
+
+    let channels: io::Result<Vec<u8>> = offsets
+        .map(|offset| {
+            let offset = u16::try_from(offset).unwrap_or(u16::MAX);
+            read_register(bus, address, REG_CONFIG_TABLE + offset)
+        })
+        .collect();
+
+    channels.is_ok_and(|channels| ene_smbus::has_dram_3_channel(&channels))
 }
 
 /// Result of [`remap`].
@@ -228,6 +266,13 @@ pub fn remap(bus: &mut Bus, dry_run: bool) -> io::Result<Remap> {
 /// Switches the module to direct mode with one colour per LED. Missing
 /// colours repeat the last one given.
 pub fn set_direct_colors(bus: &mut Bus, module: &Module, colors: &[Rgb]) -> io::Result<()> {
+    write_direct_colors(&mut BusPort::new(bus, module.address), module, colors)
+}
+
+/// [`set_direct_colors`] through `port`: the colour blocks, then the
+/// direct flag and apply (OpenRGB `SetAllColorsDirect` and
+/// `SetDirect(true)`).
+fn write_direct_colors(port: &mut dyn Port, module: &Module, colors: &[Rgb]) -> io::Result<()> {
     let register = module.direct_register.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -250,14 +295,15 @@ pub fn set_direct_colors(bus: &mut Bus, module: &Module, colors: &[Rgb]) -> io::
         buffer.extend_from_slice(&[color.r, color.b, color.g]);
     }
 
-    // Colours first, so switching to direct mode shows them at once
+    // Colours first, so switching to direct mode shows them at once; the
+    // port writes a block or, like OpenRGB, falls back to single bytes
     for (chunk_index, chunk) in buffer.chunks(MAX_BLOCK).enumerate() {
         let offset = u16::try_from(chunk_index * MAX_BLOCK).unwrap_or(u16::MAX);
-        write_register_block(bus, module.address, register + offset, chunk)?;
+        port.write_block(register + offset, chunk)?;
     }
 
-    write_register(bus, module.address, REG_DIRECT, 1)?;
-    write_register(bus, module.address, REG_APPLY, APPLY_VALUE)
+    port.write_register(REG_DIRECT, 1)?;
+    port.write_register(REG_APPLY, APPLY_VALUE)
 }
 
 /// The most LEDs whose direct colours fit below the next register block.
@@ -280,6 +326,32 @@ fn max_direct_leds(register: u16) -> usize {
     documented.min(usize::from(room) / 3)
 }
 
+/// Where the effect colours of `module` go; `None` for an unknown
+/// version, which detection never reports.
+fn effect_colors(module: &Module) -> Option<EffectColors> {
+    module.direct_register.map(|register| {
+        EffectColors::new(register, module.led_count.min(max_direct_leds(register)))
+    })
+}
+
+/// Runs a mode other than "Direct" on `module` through `port`.
+fn write_mode(
+    port: &mut dyn Port,
+    module: &Module,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    let effect = effect_colors(module).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported ENE controller version",
+        )
+    })?;
+
+    ene_smbus::write_mode(port, mode, settings, effect, colors)
+}
+
 struct EneDram;
 
 struct EneDramDevice {
@@ -298,6 +370,39 @@ impl Device for EneDramDevice {
         set_direct_colors(&mut bus, &self.module, colors).map_err(|err| {
             Error::io(
                 format!("writing the colours to 0x{:02x}", self.module.address),
+                err,
+            )
+        })
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        ene_smbus::mode_list(self.module.supports_mode_14)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().into_iter().nth(index).ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        if ene_smbus::is_direct_mode(&mode) {
+            return self.set_colors(colors);
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort::new(&mut bus, self.module.address);
+
+        write_mode(&mut port, &self.module, &mode, settings, colors).map_err(|err| {
+            Error::io(
+                format!(
+                    "setting mode `{}` on 0x{:02x}",
+                    mode.name, self.module.address
+                ),
                 err,
             )
         })
@@ -482,6 +587,7 @@ impl Driver for EneDram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use crate::openrgb;
 
     #[test]
@@ -547,5 +653,211 @@ mod tests {
             result.skipped,
             ["X870 AORUS ELITE WIFI7 (HID: /dev/hidraw10)"]
         );
+    }
+
+    /// Records what a mode sends to the module.
+    #[derive(Default)]
+    struct Recorder {
+        ops: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl Port for Recorder {
+        fn read_register(&mut self, _register: u16) -> io::Result<u8> {
+            Ok(0)
+        }
+
+        fn write_register(&mut self, register: u16, value: u8) -> io::Result<()> {
+            self.ops.push((register, vec![value]));
+            Ok(())
+        }
+
+        fn write_block(&mut self, register: u16, bytes: &[u8]) -> io::Result<()> {
+            assert!(bytes.len() <= MAX_BLOCK);
+            self.ops.push((register, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn max_block(&self) -> usize {
+            MAX_BLOCK
+        }
+    }
+
+    fn module(version: &str, led_count: usize, supports_mode_14: bool) -> Module {
+        Module {
+            address: 0x71,
+            version: version.to_string(),
+            led_count,
+            direct_register: version_layout(version).map(|(register, _)| register),
+            supports_mode_14,
+        }
+    }
+
+    fn one(register: u16, value: u8) -> (u16, Vec<u8>) {
+        (register, vec![value])
+    }
+
+    #[test]
+    fn dram_mode_lists() {
+        let plain = ene_smbus::mode_list(module("AUDA0-E6K5-0101", 8, false).supports_mode_14);
+        let with_14 = ene_smbus::mode_list(module("AUDA0-E6K5-0101", 8, true).supports_mode_14);
+
+        assert!(check_modes(&plain).is_empty());
+        assert!(check_modes(&with_14).is_empty());
+        assert_eq!(plain.len(), 10);
+        assert_eq!(with_14.len(), 11);
+        assert_eq!(with_14[10].name, "Double Fade");
+    }
+
+    #[test]
+    fn breathing_on_the_owners_ddr5_modules() {
+        // AUDA0-E6K5-0101 with eight LEDs: version 2 effect colours
+        let module = module("AUDA0-E6K5-0101", 8, true);
+        let modes = ene_smbus::mode_list(module.supports_mode_14);
+        let breathing = &modes[3];
+        let mut choice = ModeChoice::new("Breathing");
+        choice.speed = Some(4);
+        let settings = breathing.settings(&choice);
+        let colors: Vec<Rgb> = (0..8u8).map(|n| Rgb::new(n, n + 10, n + 20)).collect();
+        let mut port = Recorder::default();
+
+        write_mode(&mut port, &module, breathing, &settings, &colors).unwrap();
+
+        let mut expected = vec![
+            one(0x8021, 0x02),
+            one(0x8022, 0x04),
+            one(0x8023, 0x00),
+            one(0x80A0, 0x01),
+            one(0x8020, 0x00),
+            one(0x80A0, 0x01),
+        ];
+        let bytes: Vec<u8> = colors
+            .iter()
+            .flat_map(|color| [color.r, color.b, color.g])
+            .collect();
+        for (index, chunk) in bytes.chunks(MAX_BLOCK).enumerate() {
+            expected.push((0x8160 + (index * MAX_BLOCK) as u16, chunk.to_vec()));
+        }
+        expected.push(one(0x80A0, 0x01));
+
+        assert_eq!(port.ops, expected);
+        assert!(port
+            .ops
+            .iter()
+            .all(|(register, bytes)| *register != REG_APPLY || bytes == &[APPLY_VALUE]));
+    }
+
+    #[test]
+    fn random_double_fade_and_version_1_modules() {
+        let module_v2 = module("AUDA0-E6K5-0101", 8, true);
+        let modes = ene_smbus::mode_list(true);
+
+        let mut choice = ModeChoice::new("Chase");
+        choice.color_mode = Some(ColorMode::Random);
+        let mut port = Recorder::default();
+        write_mode(
+            &mut port,
+            &module_v2,
+            &modes[8],
+            &modes[8].settings(&choice),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(port.ops[0], one(0x8021, 10));
+        assert_eq!(port.ops.len(), 6);
+
+        let mut port = Recorder::default();
+        write_mode(&mut port, &module_v2, &modes[10], &modes[10].defaults, &[]).unwrap();
+        assert_eq!(
+            port.ops[..3],
+            [one(0x8021, 14), one(0x8022, 2), one(0x8023, 0)]
+        );
+
+        // Trident Z RGB: version 1, effect colours at 0x8010
+        let module_v1 = module("DIMM_LED-0102", 5, false);
+        let mut port = Recorder::default();
+        write_mode(
+            &mut port,
+            &module_v1,
+            &modes[4],
+            &modes[4].defaults,
+            &[Rgb::new(9, 8, 7)],
+        )
+        .unwrap();
+        assert_eq!(
+            port.ops[..6],
+            [
+                one(0x8021, 3),
+                one(0x8022, 2),
+                one(0x8023, 0),
+                one(0x80A0, 1),
+                one(0x8020, 0),
+                one(0x80A0, 1),
+            ]
+        );
+        assert_eq!(port.ops[6], (0x8010, vec![9, 7, 8]));
+        assert_eq!(port.ops[10], (0x801C, vec![9, 7, 8]));
+        assert_eq!(port.ops[11], one(0x80A0, 1));
+        assert_eq!(port.ops.len(), 12);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The owner's AUDA0-E6K5-0101 modules: eight LEDs, version 2
+        let ddr5 = module("AUDA0-E6K5-0101", 8, true);
+        let modes = ene_smbus::mode_list(ddr5.supports_mode_14);
+        let colors: Vec<Rgb> = (0..8u8).map(|n| Rgb::new(n, 0x80 + n, 0xF0 - n)).collect();
+
+        let mut fresh = Recorder::default();
+        write_direct_colors(&mut fresh, &ddr5, &colors).unwrap();
+
+        for (index, mode) in modes.iter().enumerate().skip(1) {
+            for color_mode in mode.color_modes() {
+                let mut choice = ModeChoice::new(mode.name.clone());
+                choice.color_mode = Some(color_mode);
+                let settings = mode.settings(&choice);
+                let mut port = Recorder::default();
+
+                write_mode(&mut port, &ddr5, mode, &settings, &colors).unwrap();
+                port.ops.clear();
+                write_direct_colors(&mut port, &ddr5, &colors).unwrap();
+
+                assert_eq!(port.ops, fresh.ops, "mode {index} ({})", mode.name);
+            }
+        }
+
+        // The direct colours, then the direct flag and apply
+        let bytes: Vec<u8> = colors
+            .iter()
+            .flat_map(|color| [color.r, color.b, color.g])
+            .collect();
+        let mut expected: Vec<(u16, Vec<u8>)> = bytes
+            .chunks(MAX_BLOCK)
+            .enumerate()
+            .map(|(index, chunk)| (0x8100 + (index * MAX_BLOCK) as u16, chunk.to_vec()))
+            .collect();
+        expected.extend([one(0x8020, 0x01), one(0x80A0, 0x01)]);
+        assert_eq!(fresh.ops, expected);
+
+        // Version 1 modules: direct colours at 0x8000
+        let module_v1 = module("DIMM_LED-0102", 5, false);
+        let mut port = Recorder::default();
+        write_mode(&mut port, &module_v1, &modes[5], &modes[5].defaults, &[]).unwrap();
+        port.ops.clear();
+        write_direct_colors(&mut port, &module_v1, &[Rgb::new(1, 2, 3)]).unwrap();
+        let mut expected: Vec<(u16, Vec<u8>)> = (0..5u16)
+            .map(|led| (0x8000 + led * 3, vec![1, 3, 2]))
+            .collect();
+        expected.extend([one(0x8020, 0x01), one(0x80A0, 0x01)]);
+        assert_eq!(port.ops, expected);
+    }
+
+    #[test]
+    fn unknown_versions_refuse_modes() {
+        let module = module("SOMETHING", 4, false);
+        let modes = ene_smbus::mode_list(false);
+        let mut port = Recorder::default();
+
+        assert!(write_mode(&mut port, &module, &modes[2], &modes[2].defaults, &[]).is_err());
+        assert!(port.ops.is_empty());
     }
 }

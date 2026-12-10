@@ -3,11 +3,12 @@
 
 mod all_page;
 mod device_page;
+mod effect;
 mod network_page;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
@@ -18,7 +19,7 @@ use gtk::{gio, glib};
 
 use crate::catalog;
 use crate::endpoints::{registered_network_drivers, NetworkDriver};
-use crate::model::{short_location, ApplyRequest, DeviceState, LiveOptions, Model};
+use crate::model::{short_location, ApplyRequest, DeviceModes, DeviceState, LiveOptions, Model};
 use crate::strings;
 use crate::worker::{Detection, Event, Request};
 
@@ -104,10 +105,15 @@ pub struct Window {
     led_names: RefCell<Vec<Vec<Vec<String>>>>,
     /// Per device, its options and whether another controller drives it.
     live: RefCell<Vec<LiveOptions>>,
+    /// Per device, the lighting modes of the device and its zones.
+    modes: RefCell<Vec<DeviceModes>>,
     dynamic_children: RefCell<Vec<gtk::Widget>>,
     permission_problems: RefCell<Vec<String>>,
     /// Devices whose last colour change failed (one toast per failure run).
     failed: RefCell<HashSet<String>>,
+    /// Per device, the effect warnings last shown (one toast until they
+    /// change).
+    warned: RefCell<HashMap<String, Vec<String>>>,
     close_after_save: Cell<bool>,
     close_confirmed: Cell<bool>,
     profiles_dialog: RefCell<Option<ProfilesDialog>>,
@@ -297,9 +303,11 @@ impl Window {
             network_page: RefCell::new(None),
             led_names: RefCell::new(Vec::new()),
             live: RefCell::new(Vec::new()),
+            modes: RefCell::new(Vec::new()),
             dynamic_children: RefCell::new(Vec::new()),
             permission_problems: RefCell::new(Vec::new()),
             failed: RefCell::new(HashSet::new()),
+            warned: RefCell::new(HashMap::new()),
             close_after_save: Cell::new(false),
             close_confirmed: Cell::new(false),
             profiles_dialog: RefCell::new(None),
@@ -449,8 +457,16 @@ impl Window {
                 self.sidebar.set_sensitive(false);
             }
             Event::Detected(detection) => self.detected(detection),
-            Event::Applied { id } => {
+            Event::Applied { id, name, warnings } => {
                 self.failed.borrow_mut().remove(&id);
+                // Shown where failures are, once per set of warnings.
+                let changed = self.warned.borrow().get(&id) != Some(&warnings);
+                if changed {
+                    if !warnings.is_empty() {
+                        self.toast(&strings::apply_warnings(&name, &warnings));
+                    }
+                    self.warned.borrow_mut().insert(id, warnings);
+                }
             }
             Event::ApplyFailed { id, name, message } => {
                 if self.failed.borrow_mut().insert(id) {
@@ -530,6 +546,7 @@ impl Window {
         self.model.borrow_mut().set_devices(detection.devices);
         *self.led_names.borrow_mut() = detection.led_names;
         *self.live.borrow_mut() = detection.live;
+        *self.modes.borrow_mut() = detection.modes;
         self.permission_banner
             .set_revealed(!detection.permission_problems.is_empty());
         *self.permission_problems.borrow_mut() = detection.permission_problems;
@@ -570,6 +587,7 @@ impl Window {
 
         let led_names = self.led_names.borrow();
         let live = self.live.borrow();
+        let modes = self.modes.borrow();
         let pages: Vec<Rc<DevicePage>> = model
             .devices()
             .iter()
@@ -580,6 +598,7 @@ impl Window {
                     device,
                     led_names.get(index).cloned().unwrap_or_default(),
                     live.get(index).cloned().unwrap_or_default(),
+                    modes.get(index).cloned().unwrap_or_default(),
                     Rc::new(move |action| {
                         upgrade(&weak, |this| this.on_device_action(index, action))
                     }),
@@ -592,6 +611,7 @@ impl Window {
 
         drop(led_names);
         drop(live);
+        drop(modes);
 
         // Sidebar: "All devices" and "Network devices", then one section per
         // kind.
@@ -783,6 +803,7 @@ impl Window {
             return;
         }
 
+        let modes = self.modes.borrow().get(index).cloned().unwrap_or_default();
         let request = self.model.borrow_mut().edit(index, |device| match action {
             DeviceAction::Enabled(enabled) => device.set_enabled(enabled),
             DeviceAction::On(on) => device.set_on(on),
@@ -792,6 +813,9 @@ impl Window {
             DeviceAction::Led(led, color) => device.set_led(led, color),
             DeviceAction::Resize(zone, leds) => {
                 device.resize_zone(zone, leds);
+            }
+            DeviceAction::Mode(target, edit) => {
+                device.edit_mode(&modes, target, edit);
             }
             DeviceAction::Option { .. } | DeviceAction::DetectLeds => {}
         });

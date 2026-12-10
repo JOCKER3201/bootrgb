@@ -36,9 +36,28 @@
 //! followed by the 10 ms pause OpenRGB documents as necessary. Nothing is
 //! saved: OpenRGB has no save command for this board.
 //!
+//! # Modes
+//!
+//! The 14 modes of OpenRGB's `RGBController_WitmodKeyboard` (Static, Direct,
+//! Wave, Breathing, Radar, Star, Line, Ripple, Stars, Cross, Horizontal bars,
+//! Ripple random, Running line, Fireworks; every one with a brightness of 0
+//! to 4, most with a speed of 0 to 4). `set_mode` sends `SetMode()`: one mode
+//! report `01 07 00 00 00 00 <mode> <brightness> <speed> <front R G B> <back
+//! R G B> <direction> <random>` and the 10 ms pause. "Direct" is the custom
+//! mode, so it also sends the LED reports like `set_colors`, with the
+//! chosen brightness. The effects take a front and a background colour (the
+//! background is not sent in random colour mode), Static only the front
+//! colour. Radar and Running line turn clockwise (`Right`) or anticlockwise
+//! (`Left`); the other effects use OpenRGB's direction numbers, and the
+//! diagonals send 0 as in OpenRGB. The keyboard has no save command here.
+//! `set_colors` keeps no state: it always sends the custom-mode report at
+//! full brightness first, which replaces an effect (also one started by an
+//! earlier process) and restores the brightness.
+//!
 //! Wired layouts other than ANSI are not covered by OpenRGB (the regional
 //! overlay table is empty), so ISO keys are not exposed.
 
+use std::io;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -47,6 +66,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const WITMOD_VID: u16 = 0x0416;
@@ -63,7 +83,24 @@ const COMMAND_MODE: u8 = 0x07;
 const COMMAND_LEDS: u8 = 0x0F;
 
 const MODE_CUSTOM: u8 = 0x0A;
-const BRIGHTNESS_MAX: u8 = 0x04;
+const MODE_CONST: u32 = 0x00;
+const MODE_WAVE: u32 = 0x02;
+const MODE_FADE: u32 = 0x03;
+const MODE_RADAR: u32 = 0x04;
+const MODE_STAR: u32 = 0x06;
+const MODE_LINE: u32 = 0x07;
+const MODE_RIPPLE: u32 = 0x08;
+const MODE_STARS: u32 = 0x09;
+const MODE_CROSS: u32 = 0x0B;
+const MODE_WTF: u32 = 0x0C;
+const MODE_RIPPLE_RANDOM: u32 = 0x0E;
+const MODE_RUNNING_LINE: u32 = 0x0F;
+const MODE_FIREWORK: u32 = 0x10;
+
+const BRIGHTNESS_MIN: u32 = 0x00;
+const BRIGHTNESS_MAX: u32 = 0x04;
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0x04;
 
 const INFO_RETRIES: usize = 10;
 const INFO_TIMEOUT: Duration = Duration::from_millis(150);
@@ -301,16 +338,128 @@ fn parse_info_reply(reply: &[u8]) -> Option<BoardInfo> {
     })
 }
 
-/// The mode report of "Direct": custom mode, full brightness, no colours,
+/// The mode report of "Direct": custom mode, no colours, speed 0,
 /// direction 0, not random.
-fn mode_report() -> [u8; PACKET_LEN] {
+fn direct_report(brightness: u32) -> [u8; PACKET_LEN] {
     let mut packet = [0u8; PACKET_LEN];
     packet[0] = REPORT_ID;
     packet[1] = COMMAND_MODE;
     packet[6] = MODE_CUSTOM;
-    packet[7] = BRIGHTNESS_MAX;
+    packet[7] = brightness as u8;
     packet[8] = 0;
     packet
+}
+
+/// OpenRGB `GetDirection()`.
+fn direction_code(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left => 0x00,
+        Direction::Right => 0x01,
+        Direction::Up => 0x02,
+        Direction::Down => 0x03,
+        // "Out" and "in".
+        Direction::Horizontal => 0x04,
+        Direction::Vertical => 0x05,
+        _ => 0x00,
+    }
+}
+
+/// OpenRGB `GetDirectionRound()`: anticlockwise and clockwise.
+fn round_direction_code(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left => 0x07,
+        Direction::Right => 0x06,
+        _ => 0x00,
+    }
+}
+
+/// OpenRGB `SetMode()`: the mode report of `mode` with `settings`.
+fn mode_packet(mode: &ModeInfo, settings: &ModeSettings) -> [u8; PACKET_LEN] {
+    let mut packet = [0u8; PACKET_LEN];
+    packet[0] = REPORT_ID;
+    packet[1] = COMMAND_MODE;
+    packet[6] = mode.value as u8;
+    packet[7] = settings.brightness as u8;
+    packet[8] = settings.speed as u8;
+
+    // The colours are the mode's own list, whatever the colour mode is.
+    if matches!(mode.colors_max, 1 | 2) {
+        if let Some(front) = settings.colors.first() {
+            packet[9..12].copy_from_slice(&[front.r, front.g, front.b]);
+        }
+    }
+
+    if mode.colors_max == 2 && settings.color_mode != ColorMode::Random {
+        if let Some(back) = settings.colors.get(1) {
+            packet[12..15].copy_from_slice(&[back.r, back.g, back.b]);
+        }
+    }
+
+    packet[15] = if matches!(mode.value, MODE_RADAR | MODE_RUNNING_LINE) {
+        round_direction_code(settings.direction)
+    } else {
+        direction_code(settings.direction)
+    };
+    packet[16] = u8::from(settings.color_mode == ColorMode::Random);
+    packet
+}
+
+/// OpenRGB `RGBController_WitmodKeyboard` constructor.
+fn witmod_modes() -> Vec<ModeInfo> {
+    const LR: ModeFlags = ModeFlags::DIRECTION_LR;
+    const UD: ModeFlags = ModeFlags::DIRECTION_UD;
+    const HV: ModeFlags = ModeFlags::DIRECTION_HV;
+
+    // Name, value, speed, directions: the effects of OpenRGB's table. All of
+    // them but Static and Direct have the base flags mode-specific and
+    // random colours.
+    let effects: [(&str, u32, bool, ModeFlags); 12] = [
+        ("Wave", MODE_WAVE, true, LR.union(UD).union(HV)),
+        ("Breathing", MODE_FADE, true, ModeFlags::NONE),
+        ("Radar", MODE_RADAR, true, LR),
+        ("Star (Interactive)", MODE_STAR, true, ModeFlags::NONE),
+        ("Line (Interactive)", MODE_LINE, true, HV),
+        ("Ripple (Interactive)", MODE_RIPPLE, true, ModeFlags::NONE),
+        ("Stars", MODE_STARS, true, ModeFlags::NONE),
+        ("Cross (Interactive)", MODE_CROSS, true, ModeFlags::NONE),
+        ("Horizontal bars (Interactive)", MODE_WTF, false, UD),
+        ("Ripple random", MODE_RIPPLE_RANDOM, true, ModeFlags::NONE),
+        ("Running line", MODE_RUNNING_LINE, true, LR),
+        (
+            "Fireworks (Interactive)",
+            MODE_FIREWORK,
+            true,
+            ModeFlags::NONE,
+        ),
+    ];
+
+    let with_brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    let mut modes = vec![
+        // Foreground colour only.
+        with_brightness(ModeInfo::new("Static", MODE_CONST)).with_mode_colors(1, 1, &[Rgb::WHITE]),
+        with_brightness(ModeInfo::new("Direct", u32::from(MODE_CUSTOM))).with_per_led_colors(),
+    ];
+
+    for (name, value, speed, directions) in effects {
+        let mut mode = with_brightness(ModeInfo::new(name, value));
+
+        if speed {
+            mode = mode.with_speed(SPEED_MIN, SPEED_MAX, (SPEED_MAX - SPEED_MIN) / 2);
+        }
+
+        if directions != ModeFlags::NONE {
+            mode = mode.with_directions(directions, Direction::Left);
+        }
+
+        // Foreground and background colours.
+        modes.push(
+            mode.with_mode_colors(2, 2, &[Rgb::WHITE, Rgb::BLACK])
+                .with_random_colors(),
+        );
+    }
+
+    modes
 }
 
 /// OpenRGB `SetLEDsData()`: the 512-byte colour buffer, key `i` at its
@@ -461,18 +610,27 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     ))
 }
 
-struct WitmodDevice {
+/// What the lighting commands need from the node, so that tests can record
+/// the reports.
+trait Output: Send {
+    fn write_report(&mut self, report: &[u8]) -> io::Result<usize>;
+}
+
+impl Output for HidDevice {
+    fn write_report(&mut self, report: &[u8]) -> io::Result<usize> {
+        self.write(report)
+    }
+}
+
+struct WitmodDevice<T: Output> {
     info: DeviceInfo,
-    hid: HidDevice,
+    hid: T,
     size: Size,
 }
 
-impl Device for WitmodDevice {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+impl<T: Output> WitmodDevice<T> {
+    /// "Direct": the custom-mode report, then the LED reports.
+    fn write_direct(&mut self, brightness: u32, colors: &[Rgb]) -> Result<(), Error> {
         let expected = self.info.led_count();
 
         if colors.len() != expected {
@@ -484,7 +642,7 @@ impl Device for WitmodDevice {
         }
 
         self.hid
-            .write(&mode_report())
+            .write_report(&direct_report(brightness))
             .map_err(|err| Error::io("Witmod mode report", err))?;
         sleep(WRITE_PAUSE);
 
@@ -492,7 +650,7 @@ impl Device for WitmodDevice {
 
         for report in led_reports(&buffer) {
             self.hid
-                .write(&report)
+                .write_report(&report)
                 .map_err(|err| Error::io("Witmod LED report", err))?;
         }
 
@@ -501,10 +659,105 @@ impl Device for WitmodDevice {
     }
 }
 
+impl<T: Output> Device for WitmodDevice<T> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.write_direct(BRIGHTNESS_MAX, colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        witmod_modes()
+    }
+
+    /// OpenRGB `SetMode()`; "Direct" also sends the LED colours.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = witmod_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+
+        if mode.value == u32::from(MODE_CUSTOM) {
+            return self.write_direct(settings.brightness, colors);
+        }
+
+        self.hid
+            .write_report(&mode_packet(&mode, settings))
+            .map_err(|err| Error::io("Witmod mode report", err))?;
+        sleep(WRITE_PAUSE);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
     use std::collections::HashSet;
+
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// Records the reports a device writes.
+    struct Recorder(Log);
+
+    impl Output for Recorder {
+        fn write_report(&mut self, report: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().push(report.to_vec());
+            Ok(report.len())
+        }
+    }
+
+    fn recorded_device() -> (WitmodDevice<Recorder>, Log) {
+        let log = Arc::default();
+        let info = DeviceInfo {
+            id: "witmod".into(),
+            name: DEFAULT_NAME.into(),
+            vendor: "Witmod".into(),
+            kind: DeviceKind::Keyboard,
+            location: String::new(),
+            driver: "witmod_keyboard".into(),
+            zones: vec![ZoneInfo::fixed("Keyboard", keys(Size::Tkl).count())],
+        };
+        let device = WitmodDevice {
+            info,
+            hid: Recorder(Arc::clone(&log)),
+            size: Size::Tkl,
+        };
+        (device, log)
+    }
+
+    #[test]
+    fn set_colors_after_mode_sends_the_custom_mode_at_full_brightness() {
+        let colors: Vec<Rgb> = (0..87).map(|i| Rgb::new(i as u8, 2, 3)).collect();
+
+        let (mut fresh, fresh_log) = recorded_device();
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_log.lock().unwrap().clone();
+        assert_eq!(expected.len(), 1 + LED_PACKETS);
+        assert_eq!(expected[0], direct_report(BRIGHTNESS_MAX).to_vec());
+
+        let (mut device, log) = recorded_device();
+        let modes = device.modes();
+
+        for (index, mode) in modes.iter().enumerate() {
+            let mut settings = mode.settings(&ModeChoice::new(&mode.name));
+            settings.brightness = BRIGHTNESS_MIN;
+            device.set_mode(index, &settings, &colors).unwrap();
+            log.lock().unwrap().clear();
+
+            device.set_colors(&colors).unwrap();
+            assert_eq!(*log.lock().unwrap(), expected, "{}", mode.name);
+        }
+    }
 
     #[test]
     fn layouts_have_openrgb_key_counts() {
@@ -548,7 +801,7 @@ mod tests {
         assert_eq!(&request[..3], &[0x01, 0x0D, 0x00]);
         assert_eq!(request.len(), 64);
 
-        let mode = mode_report();
+        let mode = direct_report(BRIGHTNESS_MAX);
         assert_eq!(
             &mode[..10],
             &[0x01, 0x07, 0, 0, 0, 0, 0x0A, 0x04, 0x00, 0x00]
@@ -622,6 +875,191 @@ mod tests {
             assert_eq!(report[6], buffer[64 * index + 6]);
             assert_eq!(report[63], buffer[64 * index + 63]);
         }
+    }
+
+    fn choose(modes: &[ModeInfo], name: &str, mut choice: ModeChoice) -> (usize, ModeSettings) {
+        let index = crate::mode::find_mode(modes, name).unwrap();
+        choice.name = name.to_string();
+        (index, modes[index].settings(&choice))
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = witmod_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 14);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Direct",
+                "Wave",
+                "Breathing",
+                "Radar",
+                "Star (Interactive)",
+                "Line (Interactive)",
+                "Ripple (Interactive)",
+                "Stars",
+                "Cross (Interactive)",
+                "Horizontal bars (Interactive)",
+                "Ripple random",
+                "Running line",
+                "Fireworks (Interactive)"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [0x00, 0x0A, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0E, 0x0F, 0x10]
+        );
+
+        // Static: foreground colour only, no speed, brightness 0 to 4.
+        let static_mode = &modes[0];
+        assert_eq!(
+            static_mode.flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::MODE_SPECIFIC_COLOR
+        );
+        assert_eq!((static_mode.colors_min, static_mode.colors_max), (1, 1));
+        assert_eq!(static_mode.defaults.colors, [Rgb::WHITE]);
+        assert_eq!(static_mode.defaults.brightness, 4);
+
+        // Direct: per-LED colours only.
+        assert_eq!(
+            modes[1].flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::PER_LED_COLOR
+        );
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::PerLed);
+
+        // Wave: all three direction pairs, speed 2 by default.
+        let wave = &modes[2];
+        assert_eq!(wave.defaults.speed, 2);
+        assert_eq!((wave.speed_min, wave.speed_max), (0, 4));
+        assert_eq!(wave.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(wave.defaults.colors, [Rgb::WHITE, Rgb::BLACK]);
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+                Direction::Horizontal,
+                Direction::Vertical
+            ]
+        );
+        assert!(wave.has(ModeFlags::RANDOM_COLOR));
+
+        // Horizontal bars has no speed.
+        assert!(!modes[10].has_speed());
+        assert_eq!(modes[10].directions(), [Direction::Up, Direction::Down]);
+    }
+
+    #[test]
+    fn static_mode_sends_the_front_colour_only() {
+        let modes = witmod_modes();
+        let (index, settings) = choose(
+            &modes,
+            "Static",
+            ModeChoice {
+                brightness: Some(3),
+                colors: Some(vec![Rgb::new(10, 20, 30)]),
+                ..ModeChoice::default()
+            },
+        );
+        let packet = mode_packet(&modes[index], &settings);
+
+        assert_eq!(&packet[..6], &[0x01, 0x07, 0, 0, 0, 0]);
+        assert_eq!(&packet[6..9], &[0x00, 3, 0]);
+        assert_eq!(&packet[9..12], &[10, 20, 30]);
+        assert_eq!(&packet[12..], &[0u8; 52][..]);
+    }
+
+    #[test]
+    fn effects_send_speed_both_colours_and_direction() {
+        let modes = witmod_modes();
+
+        // Wave, speed 4, direction down, white on blue.
+        let (index, settings) = choose(
+            &modes,
+            "Wave",
+            ModeChoice {
+                speed: Some(4),
+                direction: Some(Direction::Down),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::default()
+            },
+        );
+        let packet = mode_packet(&modes[index], &settings);
+        assert_eq!(&packet[6..9], &[0x02, 4, 4]);
+        assert_eq!(&packet[9..15], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(packet[15], 0x03);
+        assert_eq!(packet[16], 0);
+
+        // Radar turns clockwise (right) as 6, anticlockwise (left) as 7.
+        let (index, settings) = choose(
+            &modes,
+            "Radar",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                ..ModeChoice::default()
+            },
+        );
+        assert_eq!(mode_packet(&modes[index], &settings)[15], 0x06);
+        let (index, settings) = choose(
+            &modes,
+            "Running line",
+            ModeChoice {
+                direction: Some(Direction::Left),
+                ..ModeChoice::default()
+            },
+        );
+        let packet = mode_packet(&modes[index], &settings);
+        assert_eq!(packet[6], 0x0F);
+        assert_eq!(packet[15], 0x07);
+
+        // Defaults: speed 2, brightness 4, white front, black back.
+        let (index, settings) = choose(&modes, "Stars", ModeChoice::default());
+        let packet = mode_packet(&modes[index], &settings);
+        assert_eq!(&packet[6..15], &[0x09, 4, 2, 255, 255, 255, 0, 0, 0]);
+        assert_eq!(packet[15], 0);
+    }
+
+    #[test]
+    fn random_colours_drop_the_background() {
+        let modes = witmod_modes();
+        let (index, settings) = choose(
+            &modes,
+            "Breathing",
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                colors: Some(vec![Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)]),
+                ..ModeChoice::default()
+            },
+        );
+        let packet = mode_packet(&modes[index], &settings);
+        assert_eq!(&packet[9..12], &[9, 8, 7]);
+        assert_eq!(&packet[12..15], &[0, 0, 0]);
+        assert_eq!(packet[16], 1);
+    }
+
+    #[test]
+    fn direct_mode_report_is_the_custom_mode() {
+        let modes = witmod_modes();
+        let (index, settings) = choose(&modes, "Direct", ModeChoice::default());
+        assert_eq!(settings.brightness, 4);
+        assert_eq!(
+            direct_report(settings.brightness),
+            direct_report(BRIGHTNESS_MAX)
+        );
+        assert_eq!(
+            mode_packet(&modes[index], &settings),
+            direct_report(BRIGHTNESS_MAX)
+        );
+
+        let dim = direct_report(1);
+        assert_eq!(&dim[6..9], &[0x0A, 1, 0]);
     }
 
     #[test]

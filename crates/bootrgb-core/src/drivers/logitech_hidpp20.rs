@@ -12,10 +12,23 @@
 //!
 //! Matching, as OpenRGB's `DetectLogitechHIDPP20` registrations for USB:
 //! Logitech vendor id 0x046D, USB bus, and either usage page 0xFF00 usage 2,
-//! any usage on page 0xFF43, or any usage on page 0xFF00 on interface 1
-//! (this covers `REGISTER_HID_DETECTOR_IPU(..., 0xC08B, 1, 0xFF00, 2)` for
-//! the G502 HERO). hid-logitech-dj virtual nodes (product id 0x40xx) are
-//! skipped like in OpenRGB.
+//! any usage on page 0xFF43, or any usage on page 0xFF00 on interface 1.
+//! hid-logitech-dj virtual nodes (product id 0x40xx) are skipped like in
+//! OpenRGB.
+//!
+//! The G502 HERO (046d:c08b) and the other wired mice and headsets of
+//! OpenRGB's `DetectLogitechWired` list
+//! (`logitech::WIRED_PIDS_LEFT_TO_HIDPP20`) are registered in OpenRGB 1.1
+//! `LogitechControllerDetect.cpp` with `DetectLogitechWired`
+//! (`REGISTER_HID_DETECTOR_IPU(..., 0xC08B, 1, 0xFF00, 2)`), which builds
+//! the legacy `RGBController_LogitechLightspeed` on `logitech_device`. The
+//! unified `DetectLogitechHIDPP20` detectors are registered last, so in
+//! OpenRGB they only get such a device when its legacy detector is
+//! disabled. bootrgb does not port the legacy controller for them: it
+//! drives these devices with the unified HID++ 2.0 controller
+//! (`LogitechHIDPP20Controller`, `RGBController_LogitechHIDPP20`), for
+//! colours and for modes alike. Both speak the same 0x8070/0x8071
+//! protocol.
 //!
 //! Detection only sends HID++ requests that read: IRoot.GetFeature
 //! (feature 0x0000 function 0) for 0x0001, 0x0005, 0x8071, 0x8070, 0x8080
@@ -35,9 +48,35 @@
 //!    `[cluster, effect index, R, G, B, 0x02 (0x00 for black), 0 x6,
 //!    persistence 0x00, 0 x3]`.
 //!
+//! The device keeps no state between calls, so `set_colors` sends the same
+//! claim and Static effects after `set_mode` in this process, after an
+//! effect another process left running, and on a fresh device: the Static
+//! effect replaces any running effect on every cluster that has one.
+//!
+//! Lighting modes (`modes`/`set_mode`) port `RGBController_LogitechHIDPP20`
+//! for zone devices: "Direct" and "Off", then one mode per effect of the
+//! first cluster in effect order ("Static", "Spectrum Cycle", "Breathing",
+//! "Audio Visualizer", "Color Wave", "Ripple", "Decomposition", "Signature
+//! 1", "Signature 2"), decided from the effect ids read during detection.
+//! Devices with more than one cluster take per-LED colours (one per
+//! cluster) on Static, Breathing and Audio Visualizer, single-cluster
+//! devices one mode colour. 0x8070 keyboards get no brightness slider on
+//! Spectrum Cycle, Breathing and Color Wave. `set_mode` sends what
+//! `DeviceUpdateMode()` sends: the software-control claim of `set_colors`,
+//! then `SetEffectByIndex` with the effect's parameter layout (OpenRGB
+//! `SetZoneEffect`) on every cluster ("Off": Static black on the clusters
+//! that have Static). The `DeviceUpdateLEDs()` pass OpenRGB runs for per-LED
+//! modes repeats the same reports and is not sent twice. OpenRGB's
+//! `MODE_FLAG_MANUAL_SAVE` on 0x8070 modes ("Save to device", which sets
+//! the persistence byte) is not ported. When the first cluster lists two variants of one effect
+//! (0x0003 and 0x0015, 0x0004 and 0x0016, 0x000B and 0x0017), OpenRGB shows
+//! two modes of the same name; only the first is listed here, because mode
+//! names are configuration keys.
+//!
 //! Differences from OpenRGB, all on the safe side:
 //! - The persistence byte of `SetEffectByIndex` is always 0 (volatile).
-//!   OpenRGB writes 1 on 0x8071 effect modes and on 0x8070 "Save to device".
+//!   OpenRGB writes 1 on 0x8071 effect modes (every mode change) and on
+//!   0x8070 "Save to device".
 //! - No onboard-profile host-mode switch (features 0x8100/0x8101), no power
 //!   management writes (0x8071 functions 7/8) and no 0x4522 handshake,
 //!   which OpenRGB's two-phase 0x8071 claim sends.
@@ -60,6 +99,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo, BUS_USB};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const LOGITECH_VID: u16 = 0x046D;
@@ -108,8 +148,35 @@ const FN_8071_GET_INFO: u8 = 0x00;
 const FN_8071_SET_EFFECT: u8 = 0x10;
 const FN_8071_SW_CONTROL: u8 = 0x50;
 
-/// Effect type id of the Static (fixed colour) effect.
+/// Effect type ids (OpenRGB `SetZoneEffect`, Solaar `LEDEffects`).
 const EFFECT_STATIC: u16 = 0x0001;
+const EFFECT_CYCLE: u16 = 0x0003;
+const EFFECT_WAVE: u16 = 0x0004;
+const EFFECT_VISUALIZER: u16 = 0x0007;
+const EFFECT_BREATHING: u16 = 0x000A;
+const EFFECT_RIPPLE: u16 = 0x000B;
+const EFFECT_DECOMPOSITION: u16 = 0x000E;
+const EFFECT_SIGNATURE_1: u16 = 0x000F;
+const EFFECT_SIGNATURE_2: u16 = 0x0010;
+const EFFECT_CYCLE_SATURATION: u16 = 0x0015;
+const EFFECT_WAVE_SATURATION: u16 = 0x0016;
+const EFFECT_RIPPLE_SATURATION: u16 = 0x0017;
+
+/// Mode values of "Direct" and "Off" (effect modes carry the effect index).
+const MODE_DIRECT: u32 = 0x00;
+const MODE_OFF: u32 = 0xFF;
+
+/// OpenRGB `HIDPP20_SPEED_SLIDER_MIN`/`MAX`: higher is faster.
+const SPEED_MIN: u32 = 1;
+const SPEED_MAX: u32 = 100;
+/// Effect period range of the speed slider, in milliseconds.
+const PERIOD_MIN_MS: u16 = 1000;
+const PERIOD_MAX_MS: u16 = 20000;
+/// Ripple's much faster period range.
+const RIPPLE_PERIOD_MIN_MS: u16 = 2;
+const RIPPLE_PERIOD_MAX_MS: u16 = 200;
+const BRIGHTNESS_MIN: u32 = 1;
+const BRIGHTNESS_MAX: u32 = 100;
 
 /// Sanity limits for the GetInfo answers.
 const MAX_CLUSTERS: usize = 32;
@@ -475,6 +542,295 @@ pub fn static_effect_params(cluster: u8, effect_index: u8, color: Rgb) -> [u8; P
 
     // params[12]: persistence bits 1-0, power bits 3-2; 0 = volatile
     params
+}
+
+/// Parameters of `SetEffectByIndex` for any effect, volatile (OpenRGB
+/// `SetZoneEffect` with `persist = false`). `period` is in milliseconds,
+/// `brightness` 0..100, `direction` a Logitech wire direction.
+pub fn effect_params(
+    cluster: u8,
+    effect_index: u8,
+    effect_id: u16,
+    color: Rgb,
+    period: u16,
+    brightness: u8,
+    direction: u8,
+) -> [u8; PAYLOAD_LEN] {
+    if effect_id == EFFECT_STATIC {
+        return static_effect_params(cluster, effect_index, color);
+    }
+
+    let mut params = [0u8; PAYLOAD_LEN];
+    params[0] = cluster;
+    params[1] = effect_index;
+    let [period_hi, period_lo] = period.to_be_bytes();
+    let rgb = [color.r, color.g, color.b];
+
+    match effect_id {
+        EFFECT_BREATHING => {
+            params[2..5].copy_from_slice(&rgb);
+            params[5] = period_hi;
+            params[6] = period_lo;
+            params[8] = brightness;
+        }
+        EFFECT_CYCLE | EFFECT_SIGNATURE_1 | EFFECT_SIGNATURE_2 => {
+            params[7] = period_hi;
+            params[8] = period_lo;
+            params[9] = brightness;
+        }
+        EFFECT_VISUALIZER => {
+            // Control byte: 0 = pulse the given colour, 1 = cycle colours
+            if color != Rgb::BLACK {
+                params[3..6].copy_from_slice(&rgb);
+            } else {
+                params[2] = 0x01;
+            }
+            params[7] = period_hi;
+            params[8] = period_lo;
+        }
+        EFFECT_WAVE => {
+            // The period is split around direction and brightness
+            params[8] = period_lo;
+            params[9] = direction;
+            params[10] = brightness.max(1);
+            params[11] = period_hi;
+        }
+        EFFECT_RIPPLE => {
+            params[2..5].copy_from_slice(&rgb);
+            params[6] = period_hi;
+            params[7] = period_lo;
+        }
+        EFFECT_DECOMPOSITION => {
+            params[8] = period_hi;
+            params[9] = period_lo;
+            params[10] = brightness;
+        }
+        EFFECT_CYCLE_SATURATION => {
+            params[3] = 0xFF;
+            params[8] = period_hi;
+            params[9] = period_lo;
+            params[10] = brightness;
+        }
+        EFFECT_WAVE_SATURATION => {
+            params[3] = 0xFF;
+            params[8] = period_hi;
+            params[9] = period_lo;
+            params[10] = brightness;
+            params[11] = direction;
+        }
+        EFFECT_RIPPLE_SATURATION => {
+            params[2..5].copy_from_slice(&rgb);
+            params[5] = 0xFF;
+            params[8] = period_hi;
+            params[9] = period_lo;
+        }
+        // Unknown effect: OpenRGB's best effort
+        _ => {
+            params[2..5].copy_from_slice(&rgb);
+            params[5] = period_hi;
+            params[6] = period_lo;
+        }
+    }
+
+    params
+}
+
+/// OpenRGB `SliderToPeriodMs`: speed 1..100 to a period between
+/// `max_ms` (slowest) and `min_ms` (fastest).
+fn speed_to_period(speed: u32, min_ms: u16, max_ms: u16) -> u16 {
+    if speed <= SPEED_MIN {
+        return max_ms;
+    }
+    if speed >= SPEED_MAX {
+        return min_ms;
+    }
+
+    let period_range = u32::from(max_ms - min_ms);
+    let step = (speed - SPEED_MIN) * period_range / (SPEED_MAX - SPEED_MIN);
+    max_ms - step as u16
+}
+
+/// OpenRGB `WaveDirectionToWire` (Solaar `LedDirectionChoices`).
+fn wave_direction(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left => 6,
+        Direction::Right => 1,
+        Direction::Up => 7,
+        Direction::Down => 2,
+        Direction::Horizontal => 3,
+        Direction::Vertical => 8,
+        _ => 1,
+    }
+}
+
+/// Speed parameter shared by every animated effect.
+fn with_effect_speed(mode: ModeInfo, default: u32) -> ModeInfo {
+    mode.with_speed(SPEED_MIN, SPEED_MAX, default)
+}
+
+/// Brightness 1..100 starting at 100; without the flag when the firmware
+/// ignores it (OpenRGB still fills in the range).
+fn with_effect_brightness(mode: ModeInfo, offered: bool) -> ModeInfo {
+    if offered {
+        return mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    }
+
+    let mut mode = mode;
+    mode.brightness_min = BRIGHTNESS_MIN;
+    mode.brightness_max = BRIGHTNESS_MAX;
+    mode.defaults.brightness = BRIGHTNESS_MAX;
+    mode
+}
+
+/// One colour per cluster on multi-cluster devices, else one mode colour
+/// (black, like OpenRGB's `colors.resize(1)`).
+fn with_effect_colors(mode: ModeInfo, per_led: bool) -> ModeInfo {
+    if per_led {
+        mode.with_per_led_colors()
+    } else {
+        mode.with_mode_colors(1, 1, &[Rgb::BLACK])
+    }
+}
+
+/// The modes of the `RGBController_LogitechHIDPP20` constructor for a zone
+/// device with these capabilities.
+fn build_modes(caps: &Capabilities) -> Vec<ModeInfo> {
+    let mut modes = vec![
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+        ModeInfo::new("Off", MODE_OFF),
+    ];
+
+    let Some(first) = caps.clusters.first() else {
+        return modes;
+    };
+
+    let per_led = caps.clusters.len() > 1;
+    let brightness =
+        !(caps.feature == RgbFeature::ColorLedEffects && caps.device_type == Some(TYPE_KEYBOARD));
+
+    for (index, &effect_id) in first.effects.iter().enumerate() {
+        let value = index as u32;
+        let mode = match effect_id {
+            EFFECT_STATIC => with_effect_colors(ModeInfo::new("Static", value), per_led),
+            EFFECT_CYCLE => with_effect_brightness(
+                with_effect_speed(ModeInfo::new("Spectrum Cycle", value), 80),
+                brightness,
+            ),
+            EFFECT_BREATHING => with_effect_brightness(
+                with_effect_colors(
+                    with_effect_speed(ModeInfo::new("Breathing", value), 70),
+                    per_led,
+                ),
+                brightness,
+            ),
+            EFFECT_VISUALIZER => with_effect_colors(
+                with_effect_speed(ModeInfo::new("Audio Visualizer", value), 80),
+                per_led,
+            ),
+            EFFECT_WAVE => with_effect_brightness(
+                with_effect_speed(ModeInfo::new("Color Wave", value), 80),
+                brightness,
+            ),
+            EFFECT_RIPPLE => {
+                with_effect_brightness(with_effect_speed(ModeInfo::new("Ripple", value), 70), true)
+                    .with_mode_colors(1, 1, &[Rgb::BLACK])
+            }
+            EFFECT_CYCLE_SATURATION => with_effect_brightness(
+                with_effect_speed(ModeInfo::new("Spectrum Cycle", value), 80),
+                true,
+            ),
+            EFFECT_WAVE_SATURATION => with_effect_brightness(
+                with_effect_speed(ModeInfo::new("Color Wave", value), 80),
+                true,
+            )
+            .with_directions(
+                ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD | ModeFlags::DIRECTION_HV,
+                Direction::Right,
+            ),
+            EFFECT_RIPPLE_SATURATION => with_effect_speed(ModeInfo::new("Ripple", value), 70)
+                .with_mode_colors(1, 1, &[Rgb::BLACK]),
+            EFFECT_DECOMPOSITION | EFFECT_SIGNATURE_1 | EFFECT_SIGNATURE_2 => {
+                let name = match effect_id {
+                    EFFECT_DECOMPOSITION => "Decomposition",
+                    EFFECT_SIGNATURE_1 => "Signature 1",
+                    _ => "Signature 2",
+                };
+                with_effect_brightness(with_effect_speed(ModeInfo::new(name, value), 80), true)
+            }
+            _ => continue,
+        };
+
+        // A second variant of the same effect would repeat a name
+        if modes.iter().any(|known| known.name == mode.name) {
+            continue;
+        }
+
+        modes.push(mode);
+    }
+
+    modes
+}
+
+/// The `SetEffectByIndex` parameters `DeviceUpdateMode()` sends for an
+/// effect mode or "Off", one per cluster written, in cluster order.
+fn mode_effect_params(
+    clusters: &[Cluster],
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Vec<[u8; PAYLOAD_LEN]> {
+    if mode.value == MODE_OFF {
+        return clusters
+            .iter()
+            .filter_map(|cluster| {
+                let effect = cluster.static_effect()?;
+                Some(static_effect_params(cluster.index, effect, Rgb::BLACK))
+            })
+            .collect();
+    }
+
+    let effect_index = mode.value as u8;
+    let period = speed_to_period(settings.speed, PERIOD_MIN_MS, PERIOD_MAX_MS);
+    let brightness = if mode.has_brightness() {
+        settings.brightness.min(u32::from(u8::MAX)) as u8
+    } else {
+        100
+    };
+    let direction = wave_direction(settings.direction);
+
+    clusters
+        .iter()
+        .enumerate()
+        .map(|(position, cluster)| {
+            // OpenRGB sends the first cluster's effect index everywhere and
+            // picks the layout by what that index is on this cluster
+            let effect_id = cluster
+                .effects
+                .get(usize::from(effect_index))
+                .copied()
+                .unwrap_or(0);
+            let color = match settings.color_mode {
+                ColorMode::PerLed => colors.get(position).copied().unwrap_or(Rgb::BLACK),
+                ColorMode::ModeSpecific => settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+                ColorMode::None | ColorMode::Random => Rgb::BLACK,
+            };
+            let period = if matches!(effect_id, EFFECT_RIPPLE | EFFECT_RIPPLE_SATURATION) {
+                speed_to_period(settings.speed, RIPPLE_PERIOD_MIN_MS, RIPPLE_PERIOD_MAX_MS)
+            } else {
+                period
+            };
+
+            effect_params(
+                cluster.index,
+                effect_index,
+                effect_id,
+                color,
+                period,
+                brightness,
+                direction,
+            )
+        })
+        .collect()
 }
 
 /// One lighting cluster (a zone with one colour).
@@ -891,6 +1247,10 @@ struct LogitechDevice<T: Transport> {
     feature: RgbFeature,
     feature_index: u8,
     zones: Vec<ZoneTarget>,
+    /// The clusters as detected, for the effect modes.
+    clusters: Vec<Cluster>,
+    /// Built once from `clusters`, so `modes` never changes.
+    modes: Vec<ModeInfo>,
 }
 
 impl<T: Transport> LogitechDevice<T> {
@@ -908,7 +1268,35 @@ impl<T: Transport> LogitechDevice<T> {
                     static_effect: cluster.static_effect(),
                 })
                 .collect(),
+            clusters: caps.clusters.clone(),
+            modes: build_modes(caps),
         }
+    }
+
+    /// The software-control claim, sent before every write: another program
+    /// may have released control.
+    fn claim(&mut self) -> Result<(), Error> {
+        self.send(
+            self.feature.sw_control_function(),
+            self.feature.sw_control_params(),
+            "claiming software control",
+        )
+    }
+
+    /// Sends `SetEffectByIndex` for every parameter block, going on after a
+    /// failure; returns the first error.
+    fn set_effects(&mut self, blocks: &[[u8; PAYLOAD_LEN]]) -> Result<(), Error> {
+        let mut first_error = None;
+
+        for params in blocks {
+            let what = format!("setting cluster {}", params[0]);
+
+            if let Err(err) = self.send(self.feature.set_effect_function(), params, &what) {
+                first_error.get_or_insert(err);
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
     }
 
     fn send(&mut self, function: u8, params: &[u8], what: &str) -> Result<(), Error> {
@@ -941,35 +1329,51 @@ impl<T: Transport> Device for LogitechDevice<T> {
             )));
         }
 
-        // Claimed every time: another program may have released control
-        self.send(
-            self.feature.sw_control_function(),
-            self.feature.sw_control_params(),
-            "claiming software control",
-        )?;
+        self.claim()?;
 
-        let mut first_error = None;
+        let blocks: Vec<[u8; PAYLOAD_LEN]> = self
+            .zones
+            .iter()
+            .zip(colors)
+            .filter_map(|(zone, &color)| {
+                let effect = zone.static_effect?;
+                Some(static_effect_params(zone.cluster, effect, color))
+            })
+            .collect();
 
-        for (zone, &color) in self.zones.clone().iter().zip(colors) {
-            let Some(effect) = zone.static_effect else {
-                continue;
-            };
+        self.set_effects(&blocks)
+    }
 
-            let params = static_effect_params(zone.cluster, effect, color);
-            let what = format!("setting cluster {}", zone.cluster);
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
 
-            if let Err(err) = self.send(self.feature.set_effect_function(), &params, &what) {
-                first_error.get_or_insert(err);
-            }
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes.get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        // Direct rides each cluster's Static effect, like set_colors
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
         }
 
-        first_error.map_or(Ok(()), Err)
+        let blocks = mode_effect_params(&self.clusters, &mode, settings, colors);
+        self.claim()?;
+        self.set_effects(&blocks)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -1315,5 +1719,487 @@ mod tests {
         let mut other = controllers[0].clone();
         other.description = "ENE SMBus Device".to_string();
         assert!(import_with(&other, &nodes).is_none());
+    }
+
+    fn ack(request: &[u8]) -> Option<Vec<u8>> {
+        Some(answer(request, &[]))
+    }
+
+    fn caps(
+        feature: RgbFeature,
+        device_type: u8,
+        clusters: usize,
+        effects: &[u16],
+    ) -> Capabilities {
+        Capabilities {
+            name: Some("Test Device".to_string()),
+            device_type: Some(device_type),
+            feature,
+            feature_index: 0x0B,
+            clusters: (0..clusters as u8)
+                .map(|index| Cluster {
+                    index,
+                    location: u16::from(index) + 1,
+                    effects: effects.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Every effect the mode list knows, after an unknown slot 0.
+    const ALL_EFFECTS: [u16; 13] = [
+        0x0000,
+        EFFECT_STATIC,
+        EFFECT_CYCLE,
+        EFFECT_BREATHING,
+        EFFECT_VISUALIZER,
+        EFFECT_WAVE,
+        EFFECT_RIPPLE,
+        EFFECT_DECOMPOSITION,
+        EFFECT_SIGNATURE_1,
+        EFFECT_SIGNATURE_2,
+        EFFECT_CYCLE_SATURATION,
+        EFFECT_WAVE_SATURATION,
+        EFFECT_RIPPLE_SATURATION,
+    ];
+
+    fn device(caps: &Capabilities) -> (LogitechDevice<FakeNode>, Written) {
+        let (hidpp, written) = fake(ack);
+        let info = build_info(&g502_node(), caps);
+        (LogitechDevice::new(info, hidpp, caps), written)
+    }
+
+    fn names(modes: &[ModeInfo]) -> Vec<&str> {
+        modes.iter().map(|mode| mode.name.as_str()).collect()
+    }
+
+    /// Runs mode `name` with `choice` and returns the reports written.
+    fn run_mode(
+        device: &mut LogitechDevice<FakeNode>,
+        written: &Written,
+        choice: ModeChoice,
+        colors: &[Rgb],
+    ) -> Vec<Vec<u8>> {
+        let modes = device.modes();
+        let index = find_mode(&modes, &choice.name).expect("mode exists");
+        let settings = modes[index].settings(&choice);
+        written.lock().unwrap().clear();
+        device.set_mode(index, &settings, colors).unwrap();
+        written.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn mode_lists_follow_the_effects() {
+        // Multi-cluster mouse: per-LED colours, brightness everywhere
+        let mouse = build_modes(&caps(
+            RgbFeature::ColorLedEffects,
+            TYPE_MOUSE,
+            2,
+            &ALL_EFFECTS,
+        ));
+        assert!(check_modes(&mouse).is_empty(), "{:?}", check_modes(&mouse));
+        assert_eq!(
+            names(&mouse),
+            [
+                "Direct",
+                "Off",
+                "Static",
+                "Spectrum Cycle",
+                "Breathing",
+                "Audio Visualizer",
+                "Color Wave",
+                "Ripple",
+                "Decomposition",
+                "Signature 1",
+                "Signature 2",
+            ]
+        );
+        assert_eq!(mouse[0].value, MODE_DIRECT);
+        assert_eq!(mouse[1].value, MODE_OFF);
+        assert_eq!(mouse[2].value, 1);
+        assert_eq!(mouse[2].defaults.color_mode, ColorMode::PerLed);
+        assert!(!mouse[2].has_mode_colors());
+        let breathing = &mouse[4];
+        assert_eq!(breathing.value, 3);
+        assert_eq!(
+            breathing.flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::SPEED | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!((breathing.speed_min, breathing.speed_max), (1, 100));
+        assert_eq!(breathing.defaults.speed, 70);
+        assert_eq!(breathing.defaults.brightness, 100);
+        assert_eq!(mouse[5].flags, ModeFlags::PER_LED_COLOR | ModeFlags::SPEED);
+        assert_eq!(
+            mouse[7].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::SPEED | ModeFlags::BRIGHTNESS
+        );
+        assert!(mouse.iter().all(|mode| mode.directions().is_empty()));
+
+        // Single cluster: one mode colour
+        let single = build_modes(&caps(
+            RgbFeature::ColorLedEffects,
+            TYPE_MOUSE,
+            1,
+            &ALL_EFFECTS,
+        ));
+        assert!(
+            check_modes(&single).is_empty(),
+            "{:?}",
+            check_modes(&single)
+        );
+        assert_eq!(single[2].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((single[2].colors_min, single[2].colors_max), (1, 1));
+        assert_eq!(single[2].defaults.colors, [Rgb::BLACK]);
+        assert_eq!(
+            single[4].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::SPEED | ModeFlags::BRIGHTNESS
+        );
+
+        // 0x8070 keyboard: no brightness on Cycle, Breathing and Wave
+        let keyboard = build_modes(&caps(
+            RgbFeature::ColorLedEffects,
+            TYPE_KEYBOARD,
+            2,
+            &ALL_EFFECTS,
+        ));
+        assert!(
+            check_modes(&keyboard).is_empty(),
+            "{:?}",
+            check_modes(&keyboard)
+        );
+        for name in ["Spectrum Cycle", "Breathing", "Color Wave"] {
+            let mode = &keyboard[find_mode(&keyboard, name).unwrap()];
+            assert!(!mode.has_brightness(), "{name}");
+            assert_eq!(mode.brightness_max, 100);
+        }
+        assert!(keyboard[find_mode(&keyboard, "Ripple").unwrap()].has_brightness());
+
+        // 0x8071 with only the saturation variants
+        let saturation = build_modes(&caps(
+            RgbFeature::RgbEffects,
+            TYPE_KEYBOARD,
+            1,
+            &[
+                EFFECT_STATIC,
+                EFFECT_CYCLE_SATURATION,
+                EFFECT_WAVE_SATURATION,
+                EFFECT_RIPPLE_SATURATION,
+            ],
+        ));
+        assert!(
+            check_modes(&saturation).is_empty(),
+            "{:?}",
+            check_modes(&saturation)
+        );
+        assert_eq!(
+            names(&saturation),
+            [
+                "Direct",
+                "Off",
+                "Static",
+                "Spectrum Cycle",
+                "Color Wave",
+                "Ripple"
+            ]
+        );
+        let wave = &saturation[4];
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+                Direction::Horizontal,
+                Direction::Vertical,
+            ]
+        );
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert!(wave.has_brightness());
+        assert!(!saturation[5].has_brightness());
+
+        // The G502 of the probe test and a device without effects
+        let (mut hidpp, _) = fake(g502);
+        let Probe::Lighting(g502_caps) = hidpp.probe().unwrap() else {
+            panic!("not detected");
+        };
+        let g502_modes = build_modes(&g502_caps);
+        assert!(check_modes(&g502_modes).is_empty());
+        assert_eq!(
+            names(&g502_modes),
+            ["Direct", "Off", "Static", "Spectrum Cycle"]
+        );
+        let bare = build_modes(&caps(RgbFeature::RgbEffects, TYPE_MOUSE, 1, &[0x0000]));
+        assert!(check_modes(&bare).is_empty());
+        assert_eq!(names(&bare), ["Direct", "Off"]);
+    }
+
+    #[test]
+    fn converts_speed_to_period_like_openrgb() {
+        assert_eq!(speed_to_period(0, PERIOD_MIN_MS, PERIOD_MAX_MS), 20000);
+        assert_eq!(speed_to_period(1, PERIOD_MIN_MS, PERIOD_MAX_MS), 20000);
+        assert_eq!(speed_to_period(70, PERIOD_MIN_MS, PERIOD_MAX_MS), 6758);
+        assert_eq!(speed_to_period(80, PERIOD_MIN_MS, PERIOD_MAX_MS), 4839);
+        assert_eq!(speed_to_period(100, PERIOD_MIN_MS, PERIOD_MAX_MS), 1000);
+        assert_eq!(
+            speed_to_period(70, RIPPLE_PERIOD_MIN_MS, RIPPLE_PERIOD_MAX_MS),
+            62
+        );
+        assert_eq!(wave_direction(Direction::Left), 6);
+        assert_eq!(wave_direction(Direction::Vertical), 8);
+        assert_eq!(wave_direction(Direction::UpLeft), 1);
+    }
+
+    #[test]
+    fn sends_off_and_direct_like_openrgb() {
+        let caps = caps(RgbFeature::ColorLedEffects, TYPE_MOUSE, 2, &ALL_EFFECTS);
+        let (mut device, written) = device(&caps);
+
+        let off = run_mode(&mut device, &written, ModeChoice::new("Off"), &[]);
+        assert_eq!(off.len(), 3);
+        assert_eq!(&off[0][..6], &[0x11, 0xFF, 0x0B, 0x8B, 0x01, 0x01]);
+        for (cluster, report) in off[1..].iter().enumerate() {
+            let mut expected = vec![0x11, 0xFF, 0x0B, 0x3B, cluster as u8, 1];
+            expected.resize(LONG_REPORT_LEN, 0);
+            assert_eq!(report, &expected);
+        }
+
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let direct = run_mode(&mut device, &written, ModeChoice::new("Direct"), &colors);
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(direct, *written.lock().unwrap());
+    }
+
+    /// The probed G502 of `g502`, with the probe traffic cleared.
+    fn probed_g502() -> (LogitechDevice<FakeNode>, Written) {
+        let (mut hidpp, written) = fake(g502);
+        let Probe::Lighting(caps) = hidpp.probe().unwrap() else {
+            panic!("not detected");
+        };
+        let info = build_info(&g502_node(), &caps);
+        let device = LogitechDevice::new(info, hidpp, &caps);
+        written.lock().unwrap().clear();
+        (device, written)
+    }
+
+    /// The reports `set_colors(colors)` writes right after mode `name`.
+    fn colors_after(
+        device: &mut LogitechDevice<FakeNode>,
+        written: &Written,
+        name: &str,
+        colors: &[Rgb],
+    ) -> Vec<Vec<u8>> {
+        run_mode(device, written, ModeChoice::new(name), colors);
+        written.lock().unwrap().clear();
+        device.set_colors(colors).unwrap();
+        written.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(0xFF, 0x00, 0x00), Rgb::new(0x00, 0x00, 0xFF)];
+
+        // The G502 HERO: claim, then Static (effect 1) on both clusters
+        let (mut fresh, written) = probed_g502();
+        fresh.set_colors(&colors).unwrap();
+        let expected = written.lock().unwrap().clone();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(&expected[0][..6], &[0x11, 0xFF, 0x0B, 0x8B, 0x01, 0x01]);
+        assert_eq!(
+            &expected[1][..10],
+            &[0x11, 0xFF, 0x0B, 0x3B, 0, 1, 0xFF, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(
+            &expected[2][..10],
+            &[0x11, 0xFF, 0x0B, 0x3B, 1, 1, 0x00, 0x00, 0xFF, 0x02]
+        );
+
+        for name in ["Spectrum Cycle", "Off", "Static"] {
+            let (mut device, written) = probed_g502();
+            let after = colors_after(&mut device, &written, name, &colors);
+            assert_eq!(after, expected, "{name}");
+        }
+
+        // Every effect a 0x8070 mouse can list, Breathing among them
+        let caps = caps(RgbFeature::ColorLedEffects, TYPE_MOUSE, 2, &ALL_EFFECTS);
+        let (mut fresh, written) = device(&caps);
+        fresh.set_colors(&colors).unwrap();
+        let expected = written.lock().unwrap().clone();
+
+        for mode in build_modes(&caps)
+            .iter()
+            .filter(|mode| mode.name != "Direct")
+        {
+            let (mut effect_device, written) = device(&caps);
+            let after = colors_after(&mut effect_device, &written, &mode.name, &colors);
+            assert_eq!(after, expected, "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn sends_effect_parameters_like_openrgb() {
+        let caps = caps(RgbFeature::ColorLedEffects, TYPE_MOUSE, 2, &ALL_EFFECTS);
+        let (mut device, written) = device(&caps);
+        let colors = [Rgb::new(0x10, 0x20, 0x30), Rgb::new(0x40, 0x50, 0x60)];
+
+        // Per-LED Breathing: one colour per cluster, period BE at 5..6,
+        // brightness at 8
+        let choice = ModeChoice {
+            brightness: Some(50),
+            ..ModeChoice::new("Breathing")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(&reports[0][..6], &[0x11, 0xFF, 0x0B, 0x8B, 0x01, 0x01]);
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 3, 0x10, 0x20, 0x30, 0x1A, 0x66, 0, 50, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &reports[2][4..],
+            &[1, 3, 0x40, 0x50, 0x60, 0x1A, 0x66, 0, 50, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Spectrum Cycle at full speed: period at 7..8, brightness at 9
+        let choice = ModeChoice {
+            speed: Some(100),
+            ..ModeChoice::new("Spectrum Cycle")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 2, 0, 0, 0, 0, 0, 0x03, 0xE8, 100, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Color Wave 0x0004: split period, direction (Left without
+        // direction flags), brightness
+        let reports = run_mode(
+            &mut device,
+            &written,
+            ModeChoice::new("Color Wave"),
+            &colors,
+        );
+        let [hi, lo] = 4839u16.to_be_bytes();
+        assert_eq!(
+            &reports[2][4..],
+            &[1, 5, 0, 0, 0, 0, 0, 0, lo, 6, 100, hi, 0, 0, 0, 0]
+        );
+
+        // Ripple: mode colour, fast period range, no brightness byte
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(0xAA, 0xBB, 0xCC)]),
+            ..ModeChoice::new("Ripple")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 6, 0xAA, 0xBB, 0xCC, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Audio Visualizer: a black cluster cycles colours by itself
+        let reports = run_mode(
+            &mut device,
+            &written,
+            ModeChoice::new("Audio Visualizer"),
+            &[Rgb::new(9, 8, 7), Rgb::BLACK],
+        );
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 4, 0, 9, 8, 7, 0, hi, lo, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &reports[2][4..],
+            &[1, 4, 1, 0, 0, 0, 0, hi, lo, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Decomposition: period at 8..9, brightness at 10
+        let reports = run_mode(
+            &mut device,
+            &written,
+            ModeChoice::new("Decomposition"),
+            &colors,
+        );
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 7, 0, 0, 0, 0, 0, 0, hi, lo, 100, 0, 0, 0, 0, 0]
+        );
+
+        // Never persistent
+        assert!(written.lock().unwrap().iter().all(|report| report[16] == 0));
+    }
+
+    #[test]
+    fn sends_saturation_variants_like_openrgb() {
+        let caps = caps(
+            RgbFeature::RgbEffects,
+            TYPE_KEYBOARD,
+            1,
+            &[
+                EFFECT_STATIC,
+                EFFECT_CYCLE_SATURATION,
+                EFFECT_WAVE_SATURATION,
+                EFFECT_RIPPLE_SATURATION,
+            ],
+        );
+        let (mut device, written) = device(&caps);
+        let colors = [Rgb::new(1, 2, 3)];
+
+        // 0x8071: claim [1, 3, 5] on function 5, SetEffectByIndex function 1
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(0x11, 0x22, 0x33)]),
+            ..ModeChoice::new("Static")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(
+            &reports[0][..7],
+            &[0x11, 0xFF, 0x0B, 0x5B, 0x01, 0x03, 0x05]
+        );
+        assert_eq!(
+            &reports[1][..10],
+            &[0x11, 0xFF, 0x0B, 0x1B, 0, 0, 0x11, 0x22, 0x33, 0x02]
+        );
+
+        // Saturation wave: direction byte at 11
+        let choice = ModeChoice {
+            speed: Some(1),
+            brightness: Some(42),
+            direction: Some(Direction::Up),
+            ..ModeChoice::new("Color Wave")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 2, 0, 0xFF, 0, 0, 0, 0, 0x4E, 0x20, 42, 7, 0, 0, 0, 0]
+        );
+
+        let reports = run_mode(
+            &mut device,
+            &written,
+            ModeChoice::new("Spectrum Cycle"),
+            &colors,
+        );
+        let [hi, lo] = 4839u16.to_be_bytes();
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 1, 0, 0xFF, 0, 0, 0, 0, hi, lo, 100, 0, 0, 0, 0, 0]
+        );
+
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(7, 8, 9)]),
+            ..ModeChoice::new("Ripple")
+        };
+        let reports = run_mode(&mut device, &written, choice, &colors);
+        assert_eq!(
+            &reports[1][4..],
+            &[0, 3, 7, 8, 9, 0xFF, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Volatile on 0x8071 too, unlike OpenRGB
+        assert!(written.lock().unwrap().iter().all(|report| report[16] == 0));
+        assert!(device
+            .set_mode(99, &ModeSettings::default(), &colors)
+            .is_err());
     }
 }

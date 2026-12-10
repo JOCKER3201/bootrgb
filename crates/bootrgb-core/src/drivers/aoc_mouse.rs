@@ -18,6 +18,17 @@
 //! static single colour mode ("Direct") at the highest brightness: the
 //! logo colour at offset 0x33 and the scroll wheel colour at 0x36, both
 //! `R G B`. The mouse has no save command in OpenRGB and none is sent here.
+//!
+//! # Modes
+//!
+//! The seven modes of OpenRGB's `RGBController_AOCMouse` (Direct, Spectrum
+//! Cycle, Breathing, Flashing, Wave, Rainbow Wave, DPI). Every mode except
+//! Direct is the same 60-byte packet with another mode byte, speed
+//! (3 = slowest, 1 = fastest), brightness (0-3) and direction (OpenRGB maps
+//! left to counter-clockwise, everything else to clockwise); the two zone
+//! colours go in as they are. Breathing and Flashing switch to their
+//! random-colour firmware modes (0x81, 0x82) in the random colour mode. The
+//! mouse has no zone modes and no save command, and `set_mode` sends none.
 
 use std::path::Path;
 
@@ -26,6 +37,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "aoc_mouse";
@@ -41,11 +53,26 @@ const USAGE: u16 = 0xFF19;
 const PACKET_LEN: usize = 60;
 
 /// Effect modes (OpenRGB `AOC_MOUSE_MODE_*`). The 0x80 bit is the random
-/// colour flag. Only the static mode is used.
+/// colour flag.
 pub const MODE_STATIC_SINGLE_COLOR: u8 = 0x00;
-pub const BRIGHTNESS_HIGH: u8 = 0x03;
+pub const MODE_STATIC_RANDOM: u8 = 0x80;
+pub const MODE_BREATHING_SINGLE_COLOR: u8 = 0x01;
+pub const MODE_BREATHING_RANDOM: u8 = 0x81;
+pub const MODE_BLINK_SINGLE_COLOR: u8 = 0x02;
+pub const MODE_BLINK_RANDOM: u8 = 0x82;
+pub const MODE_WAVE_SINGLE_COLOR: u8 = 0x03;
+pub const MODE_WAVE_RANDOM: u8 = 0x83;
+pub const MODE_DPI: u8 = 0x04;
+
+pub const SPEED_SLOW: u8 = 0x03;
 pub const SPEED_MEDIUM: u8 = 0x02;
+pub const SPEED_FAST: u8 = 0x01;
+
+pub const BRIGHTNESS_OFF: u8 = 0x00;
+pub const BRIGHTNESS_HIGH: u8 = 0x03;
+
 pub const DIRECTION_CLOCKWISE: u8 = 0x00;
+pub const DIRECTION_COUNTERCLOCKWISE: u8 = 0x01;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(AocMouse)]
@@ -106,6 +133,103 @@ pub fn build_packet(
     buf[0x38] = wheel.b;
 
     buf
+}
+
+/// The packet `set_colors` sends (OpenRGB `SendDirect`): the static single
+/// colour mode at the highest brightness. Every packet carries its mode
+/// byte, so it ends whatever effect the mouse was running.
+fn colors_packet(logo: Rgb, wheel: Rgb) -> [u8; PACKET_LEN] {
+    build_packet(
+        MODE_STATIC_SINGLE_COLOR,
+        BRIGHTNESS_HIGH,
+        SPEED_MEDIUM,
+        DIRECTION_CLOCKWISE,
+        logo,
+        wheel,
+    )
+}
+
+/// The lighting modes, in the order of OpenRGB's `RGBController_AOCMouse`.
+fn mode_list() -> Vec<ModeInfo> {
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            u32::from(BRIGHTNESS_OFF),
+            u32::from(BRIGHTNESS_HIGH),
+            u32::from(BRIGHTNESS_HIGH),
+        )
+    };
+    let speed = |mode: ModeInfo| {
+        mode.with_speed(
+            u32::from(SPEED_SLOW),
+            u32::from(SPEED_FAST),
+            u32::from(SPEED_MEDIUM),
+        )
+    };
+
+    vec![
+        brightness(
+            ModeInfo::new("Direct", u32::from(MODE_STATIC_SINGLE_COLOR)).with_per_led_colors(),
+        ),
+        speed(brightness(
+            ModeInfo::new("Spectrum Cycle", u32::from(MODE_STATIC_RANDOM)).with_random_colors(),
+        )),
+        speed(brightness(
+            ModeInfo::new("Breathing", u32::from(MODE_BREATHING_SINGLE_COLOR))
+                .with_per_led_colors()
+                .with_random_colors(),
+        )),
+        speed(brightness(
+            ModeInfo::new("Flashing", u32::from(MODE_BLINK_SINGLE_COLOR))
+                .with_per_led_colors()
+                .with_random_colors(),
+        )),
+        speed(brightness(
+            ModeInfo::new("Wave", u32::from(MODE_WAVE_SINGLE_COLOR))
+                .with_per_led_colors()
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        )),
+        speed(brightness(
+            ModeInfo::new("Rainbow Wave", u32::from(MODE_WAVE_RANDOM))
+                .with_random_colors()
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        )),
+        brightness(ModeInfo::new("DPI", u32::from(MODE_DPI)).with_random_colors()),
+    ]
+}
+
+/// The packet OpenRGB's `DeviceUpdateMode()` sends for a mode other than
+/// Direct: the firmware mode is the random variant for Breathing and
+/// Flashing in the random colour mode, and left means counter-clockwise.
+fn mode_packet(
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    logo: Rgb,
+    wheel: Rgb,
+) -> [u8; PACKET_LEN] {
+    let mut value = mode.value as u8;
+
+    if settings.color_mode == ColorMode::Random {
+        value = match value {
+            MODE_BREATHING_SINGLE_COLOR => MODE_BREATHING_RANDOM,
+            MODE_BLINK_SINGLE_COLOR => MODE_BLINK_RANDOM,
+            other => other,
+        };
+    }
+
+    let direction = if settings.direction == Direction::Left {
+        DIRECTION_COUNTERCLOCKWISE
+    } else {
+        DIRECTION_CLOCKWISE
+    };
+
+    build_packet(
+        value,
+        settings.brightness as u8,
+        settings.speed as u8,
+        direction,
+        logo,
+        wheel,
+    )
 }
 
 fn is_supported(info: &HidDeviceInfo) -> bool {
@@ -224,19 +348,42 @@ impl Device for AocMouseDevice {
             )));
         };
 
-        let packet = build_packet(
-            MODE_STATIC_SINGLE_COLOR,
-            BRIGHTNESS_HIGH,
-            SPEED_MEDIUM,
-            DIRECTION_CLOCKWISE,
-            *logo,
-            *wheel,
-        );
-
         self.handle
-            .send_feature_report(&packet)
+            .send_feature_report(&colors_packet(*logo, *wheel))
             .map(|_| ())
             .map_err(|err| Error::io("AOC mouse: sending the colour packet", err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = mode_list();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported("AOC mouse: no such mode"))?;
+
+        if mode.value == u32::from(MODE_STATIC_SINGLE_COLOR) {
+            return self.set_colors(colors);
+        }
+
+        let [logo, wheel] = colors else {
+            return Err(Error::config(format!(
+                "{MODEL_NAME} takes 2 colours, got {}",
+                colors.len()
+            )));
+        };
+
+        self.handle
+            .send_feature_report(&mode_packet(mode, settings, *logo, *wheel))
+            .map(|_| ())
+            .map_err(|err| Error::io("AOC mouse: sending the mode packet", err))
     }
 }
 
@@ -244,6 +391,7 @@ impl Device for AocMouseDevice {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ModeChoice};
     use std::path::PathBuf;
 
     fn node(interface: Option<u8>, page: u16, usage: u16) -> HidDeviceInfo {
@@ -293,6 +441,125 @@ mod tests {
         assert_eq!(&packet[0x3A..], &[0x32, 0x32]);
         // Nothing but the documented offsets is set
         assert_eq!(packet.iter().filter(|byte| **byte != 0).count(), 38);
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(
+            modes
+                .iter()
+                .map(|mode| mode.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Direct",
+                "Spectrum Cycle",
+                "Breathing",
+                "Flashing",
+                "Wave",
+                "Rainbow Wave",
+                "DPI"
+            ]
+        );
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::Random);
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[2].speed_min, modes[2].speed_max), (3, 1));
+        assert_eq!(modes[2].defaults.speed, 2);
+        assert_eq!(modes[2].defaults.brightness, 3);
+        assert!(modes[4].has(ModeFlags::DIRECTION_LR));
+        assert!(!modes[6].has_speed());
+    }
+
+    #[test]
+    fn mode_packets_follow_openrgb() {
+        let modes = mode_list();
+        let logo = Rgb::new(1, 2, 3);
+        let wheel = Rgb::new(4, 5, 6);
+
+        // Spectrum Cycle: random colours, default speed and brightness,
+        // direction left (OpenRGB's zero) = counter-clockwise
+        let settings = modes[1].settings(&ModeChoice::new("Spectrum Cycle"));
+        let packet = mode_packet(&modes[1], &settings, logo, wheel);
+        assert_eq!(&packet[..7], &[0x20, 0x03, 0x01, 0x80, 0x02, 0x03, 0x01]);
+        assert_eq!(&packet[0x33..0x39], &[1, 2, 3, 4, 5, 6]);
+
+        // Breathing, per-LED colours: speed, brightness, mode byte 0x01
+        let choice = ModeChoice {
+            speed: Some(3),
+            brightness: Some(1),
+            ..ModeChoice::new("Breathing")
+        };
+        let settings = modes[2].settings(&choice);
+        let packet = mode_packet(&modes[2], &settings, logo, wheel);
+        assert_eq!(&packet[..7], &[0x20, 0x03, 0x01, 0x01, 0x03, 0x01, 0x01]);
+
+        // Breathing and Flashing in random colours use 0x81 and 0x82
+        let choice = ModeChoice {
+            color_mode: Some(ColorMode::Random),
+            ..ModeChoice::new("Breathing")
+        };
+        let settings = modes[2].settings(&choice);
+        assert_eq!(mode_packet(&modes[2], &settings, logo, wheel)[3], 0x81);
+        let choice = ModeChoice {
+            color_mode: Some(ColorMode::Random),
+            ..ModeChoice::new("Flashing")
+        };
+        let settings = modes[3].settings(&choice);
+        assert_eq!(mode_packet(&modes[3], &settings, logo, wheel)[3], 0x82);
+
+        // Wave to the right is clockwise
+        let choice = ModeChoice {
+            direction: Some(Direction::Right),
+            ..ModeChoice::new("Wave")
+        };
+        let settings = modes[4].settings(&choice);
+        let packet = mode_packet(&modes[4], &settings, logo, wheel);
+        assert_eq!(&packet[..7], &[0x20, 0x03, 0x01, 0x03, 0x02, 0x03, 0x00]);
+
+        // Rainbow Wave and DPI keep their values in the random colour mode
+        let settings = modes[5].settings(&ModeChoice::new("Rainbow Wave"));
+        assert_eq!(mode_packet(&modes[5], &settings, logo, wheel)[3], 0x83);
+        let settings = modes[6].settings(&ModeChoice::new("DPI"));
+        let packet = mode_packet(&modes[6], &settings, logo, wheel);
+        assert_eq!(&packet[3..7], &[0x04, 0x00, 0x03, 0x01]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The device keeps no state: every packet carries its own mode byte,
+        // so set_colors after any effect sends what a fresh instance sends
+        // (the static single colour mode) and the effect stops
+        let modes = mode_list();
+        let logo = Rgb::new(1, 2, 3);
+        let wheel = Rgb::new(4, 5, 6);
+        let colors = colors_packet(logo, wheel);
+
+        assert_eq!(
+            colors,
+            build_packet(
+                MODE_STATIC_SINGLE_COLOR,
+                BRIGHTNESS_HIGH,
+                SPEED_MEDIUM,
+                DIRECTION_CLOCKWISE,
+                logo,
+                wheel
+            )
+        );
+        assert_eq!(&colors[0x33..0x39], &[1, 2, 3, 4, 5, 6]);
+
+        for mode in modes.iter().skip(1) {
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+            let packet = mode_packet(mode, &settings, logo, wheel);
+
+            assert_ne!(packet[3], MODE_STATIC_SINGLE_COLOR, "{}", mode.name);
+            assert_ne!(packet, colors, "{}", mode.name);
+        }
+
+        // Direct goes through set_colors, which is this packet
+        assert_eq!(colors[3], modes[0].value as u8);
     }
 
     #[test]

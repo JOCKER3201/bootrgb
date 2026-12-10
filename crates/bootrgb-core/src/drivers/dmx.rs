@@ -58,6 +58,11 @@
 //! fixture's colour goes to its R, G, B channels; a configured brightness
 //! channel is set to 255 (OpenRGB's Direct mode at full brightness).
 //!
+//! Modes: OpenRGB has one, "Direct" (per-LED colours, brightness 0 to 255,
+//! initially 255); its `DeviceUpdateMode` does nothing. The brightness is
+//! only the value written to the brightness channels of the frame, so
+//! [`Device::set_mode`] sends the colour frame with that value.
+//!
 //! Nothing is stored anywhere. bootrgb exits after applying the
 //! configuration, so there is no keepalive: fixtures that fall dark without
 //! a continuous refresh (many do after a second or so) need a resident
@@ -74,6 +79,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::arctic::serial::SerialPort;
@@ -87,7 +93,9 @@ const BAUD_RATE: u32 = 250_000;
 /// Start code plus 512 channels.
 const FRAME_LEN: usize = 513;
 const MAX_CHANNEL: usize = 512;
-/// OpenRGB's Direct mode brightness.
+/// OpenRGB's Direct mode brightness range and initial value.
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 255;
 const BRIGHTNESS: u8 = 255;
 /// Time for the interface to put the break on the wire and settle.
 const OPEN_SETTLE: Duration = Duration::from_millis(10);
@@ -236,13 +244,14 @@ fn group_by_port(fixtures: Vec<Fixture>) -> Vec<Vec<Fixture>> {
 // ---------------------------------------------------------------------------
 
 /// The 513-byte frame (start code, 512 channels) for the fixtures of one
-/// port and one colour per fixture.
-fn dmx_frame(fixtures: &[Fixture], colors: &[Rgb]) -> [u8; FRAME_LEN] {
+/// port and one colour per fixture; `brightness` goes to the fixtures'
+/// brightness channels.
+fn dmx_frame(fixtures: &[Fixture], colors: &[Rgb], brightness: u8) -> [u8; FRAME_LEN] {
     let mut frame = [0u8; FRAME_LEN];
 
     for (fixture, color) in fixtures.iter().zip(colors) {
         for (channel, value) in [
-            (fixture.brightness, BRIGHTNESS),
+            (fixture.brightness, brightness),
             (fixture.red, color.r),
             (fixture.green, color.g),
             (fixture.blue, color.b),
@@ -378,12 +387,9 @@ impl DmxDevice {
     }
 }
 
-impl Device for DmxDevice {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+impl DmxDevice {
+    /// Sends one frame (break, start code, 512 channels).
+    fn send_frame(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         if colors.len() != self.fixtures.len() {
             return Err(Error::protocol(format!(
                 "{} takes {} colours, got {}",
@@ -393,7 +399,7 @@ impl Device for DmxDevice {
             )));
         }
 
-        let frame = dmx_frame(&self.fixtures, colors);
+        let frame = dmx_frame(&self.fixtures, colors, brightness);
         let name = self.info.name.clone();
         let port = self.open_port()?;
 
@@ -401,6 +407,43 @@ impl Device for DmxDevice {
             .map_err(|err| Error::io(format!("{name}: cannot send the break"), err))?;
         port.write_all(&frame)
             .map_err(|err| Error::io(format!("{name}: cannot write the frame"), err))
+    }
+}
+
+/// `RGBController_DMX`: "Direct" (value 0) with per-LED colours and a
+/// brightness from 0 to 255, initially 255.
+fn dmx_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0)
+        .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+        .with_per_led_colors()]
+}
+
+impl Device for DmxDevice {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.send_frame(colors, BRIGHTNESS)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        dmx_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.send_frame(colors, settings.brightness.min(BRIGHTNESS_MAX) as u8),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
     }
 }
 
@@ -501,7 +544,11 @@ mod tests {
             fixture("a", "p", [1, 2, 3, 4]),
             fixture("b", "p", [512, 0, 7, 0]),
         ];
-        let frame = dmx_frame(&fixtures, &[Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]);
+        let frame = dmx_frame(
+            &fixtures,
+            &[Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)],
+            255,
+        );
 
         assert_eq!(frame.len(), 513);
         assert_eq!(frame[0], 0, "start code");
@@ -510,6 +557,55 @@ mod tests {
         assert_eq!(frame[512], 40);
         assert_eq!(frame[6], 0, "unused channels stay 0");
         assert_eq!(frame.iter().filter(|&&byte| byte != 0).count(), 6);
+    }
+
+    #[test]
+    fn brightness_goes_to_the_brightness_channel() {
+        let fixtures = vec![fixture("a", "p", [1, 2, 3, 4])];
+        let frame = dmx_frame(&fixtures, &[Rgb::new(10, 20, 30)], 100);
+        assert_eq!(&frame[1..5], [10, 20, 30, 100]);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = dmx_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(
+            (
+                modes[0].brightness_min,
+                modes[0].brightness_max,
+                modes[0].defaults.brightness
+            ),
+            (0, 255, 255)
+        );
+        assert_eq!(modes[0].defaults.color_mode, crate::ColorMode::PerLed);
+        assert!(modes[0].has_brightness());
+    }
+
+    #[test]
+    fn mode_rejects_unknown_index_and_wrong_colour_count() {
+        let mut device = DmxDevice {
+            info: DeviceInfo {
+                id: device_id("/nonexistent/tty"),
+                name: "Par".into(),
+                vendor: VENDOR.into(),
+                kind: DeviceKind::LedStrip,
+                location: "DMX: /nonexistent/tty".into(),
+                driver: "dmx".into(),
+                zones: vec![ZoneInfo::fixed("Par", 1)],
+            },
+            port: PathBuf::from("/nonexistent/tty"),
+            fixtures: vec![fixture("Par", "/nonexistent/tty", [1, 2, 3, 4])],
+            open: None,
+        };
+        let settings = dmx_modes()[0].defaults.clone();
+
+        assert!(device.set_mode(1, &settings, &[Rgb::BLACK]).is_err());
+        // Checked before the port is opened
+        assert!(device.set_mode(0, &settings, &[]).is_err());
     }
 
     #[test]

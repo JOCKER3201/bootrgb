@@ -39,6 +39,22 @@
 //! After a one-shot `bootrgb apply` has exited, per-LED colours therefore
 //! last only until the hub times out.
 //!
+//! # Modes
+//!
+//! The twelve modes of OpenRGB's RGB controller: Direct (dummy id 0xFFFF,
+//! needs the entire device) and the hub's eleven hardware effects (Rainbow
+//! Wave, Color Shift, Color Pulse, Color Wave, Static, Temperature, Visor,
+//! Marquee, Blink, Sequential, Rainbow), which every channel also offers as
+//! a zone mode (`zone_modes`, the same eleven). Speed 2 is slow, 1 medium
+//! and 0 fast. An effect is OpenRGB's `SetChannelEffect` (reset, begin,
+//! port state 1, effect config, commit) with the speed, the direction
+//! (1 = right), the random flag and the mode colours (only in the
+//! mode-specific colour mode; they start black as in OpenRGB); the
+//! temperature thresholds stay 0. Like the colour path, channels with 0
+//! LEDs are not touched, which OpenRGB would configure with an LED count of
+//! 0. Hardware effects need no keepalive, so none is started for them. No
+//! mode has an automatic-save flag and nothing is stored in the hub.
+//!
 //! Detection sends the firmware request (as OpenRGB's constructor does),
 //! which does not change any state, also in a dry run.
 
@@ -53,6 +69,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VID: u16 = 0x1C57;
@@ -73,7 +90,23 @@ const PACKET_PORT_STATE: u8 = 0x38;
 const PORT_STATE_HARDWARE: u8 = 0x01;
 const PORT_STATE_SOFTWARE: u8 = 0x02;
 
+const MODE_RAINBOW_WAVE: u8 = 0x00;
+const MODE_COLOR_SHIFT: u8 = 0x01;
+const MODE_COLOR_PULSE: u8 = 0x02;
+const MODE_COLOR_WAVE: u8 = 0x03;
 const MODE_STATIC: u8 = 0x04;
+const MODE_TEMPERATURE: u8 = 0x05;
+const MODE_VISOR: u8 = 0x06;
+const MODE_MARQUEE: u8 = 0x07;
+const MODE_BLINK: u8 = 0x08;
+const MODE_SEQUENTIAL: u8 = 0x09;
+const MODE_RAINBOW: u8 = 0x0A;
+/// Dummy mode id of Direct (`ZALMAN_Z_SYNC_MODE_DIRECT`).
+const MODE_DIRECT: u32 = 0xFFFF;
+
+const SPEED_FAST: u32 = 0x00;
+const SPEED_MEDIUM: u32 = 0x01;
+const SPEED_SLOW: u32 = 0x02;
 
 const CHANNELS: usize = 8;
 const MAX_LEDS: usize = 40;
@@ -135,6 +168,54 @@ fn firmware_version(reply: &[u8; REPLY_LEN]) -> String {
     }
 }
 
+/// The hub's effects as `SetupModes` pushes them to the device and to every
+/// zone (everything but Direct).
+fn effect_modes() -> Vec<ModeInfo> {
+    let black = Rgb::BLACK;
+    let timed = |name: &str, id: u8| {
+        ModeInfo::new(name, u32::from(id)).with_speed(SPEED_SLOW, SPEED_FAST, SPEED_MEDIUM)
+    };
+    let sided = |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Right);
+
+    vec![
+        sided(timed("Rainbow Wave", MODE_RAINBOW_WAVE)),
+        timed("Color Shift", MODE_COLOR_SHIFT)
+            .with_mode_colors(2, 2, &[black; 2])
+            .with_random_colors(),
+        timed("Color Pulse", MODE_COLOR_PULSE)
+            .with_mode_colors(2, 2, &[black; 2])
+            .with_random_colors(),
+        sided(
+            timed("Color Wave", MODE_COLOR_WAVE)
+                .with_mode_colors(2, 2, &[black; 2])
+                .with_random_colors(),
+        ),
+        ModeInfo::new("Static", u32::from(MODE_STATIC)).with_mode_colors(1, 1, &[black]),
+        ModeInfo::new("Temperature", u32::from(MODE_TEMPERATURE)).with_mode_colors(
+            3,
+            3,
+            &[black; 3],
+        ),
+        timed("Visor", MODE_VISOR)
+            .with_mode_colors(2, 2, &[black; 2])
+            .with_random_colors(),
+        sided(
+            timed("Marquee", MODE_MARQUEE)
+                .with_mode_colors(1, 1, &[black])
+                .with_random_colors(),
+        ),
+        timed("Blink", MODE_BLINK)
+            .with_mode_colors(2, 2, &[black; 2])
+            .with_random_colors(),
+        sided(
+            timed("Sequential", MODE_SEQUENTIAL)
+                .with_mode_colors(1, 1, &[black])
+                .with_random_colors(),
+        ),
+        timed("Rainbow", MODE_RAINBOW),
+    ]
+}
+
 fn direct_packet(channel: u8, start: u8, plane: u8, values: &[u8]) -> [u8; PACKET_LEN] {
     let mut buffer = packet(PACKET_DIRECT, &[channel, start, values.len() as u8, plane]);
     buffer[6..6 + values.len()].copy_from_slice(values);
@@ -178,13 +259,18 @@ fn effect_packet(
     buffer
 }
 
-/// `SetChannelEffect` with the Static mode and one colour.
-fn send_static(
+/// `SetChannelEffect`.
+#[allow(clippy::too_many_arguments)]
+fn send_effect(
     io: &mut dyn Transport,
     shared: &Shared,
     channel: u8,
     num_leds: u8,
-    color: Rgb,
+    mode: u8,
+    speed: u8,
+    direction: u8,
+    random: bool,
+    colors: [Rgb; 3],
 ) -> Result<(), Error> {
     exchange(io, &packet(PACKET_RESET, &[channel]))?;
     exchange(io, &packet(PACKET_BEGIN, &[channel]))?;
@@ -194,17 +280,30 @@ fn send_static(
     )?;
     exchange(
         io,
-        &effect_packet(
-            channel,
-            num_leds,
-            MODE_STATIC,
-            0,
-            0,
-            false,
-            [color, Rgb::BLACK, Rgb::BLACK],
-        ),
+        &effect_packet(channel, num_leds, mode, speed, direction, random, colors),
     )?;
     send_commit(io, shared)
+}
+
+/// `SetChannelEffect` with the Static mode and one colour.
+fn send_static(
+    io: &mut dyn Transport,
+    shared: &Shared,
+    channel: u8,
+    num_leds: u8,
+    color: Rgb,
+) -> Result<(), Error> {
+    send_effect(
+        io,
+        shared,
+        channel,
+        num_leds,
+        MODE_STATIC,
+        0,
+        0,
+        false,
+        [color, Rgb::BLACK, Rgb::BLACK],
+    )
 }
 
 /// `SetChannelLEDs`.
@@ -315,6 +414,42 @@ impl ZalmanDevice {
         }
     }
 
+    /// `DeviceUpdateZoneMode` for one channel: the effect of `mode` with
+    /// `settings`. Channels without LEDs are left alone.
+    fn show_effect(
+        &self,
+        io: &mut dyn Transport,
+        channel: usize,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+    ) -> Result<(), Error> {
+        let leds = self.info.zones[channel].led_count;
+
+        if leds == 0 {
+            return Ok(());
+        }
+
+        let mut colors = [Rgb::BLACK; 3];
+
+        if settings.color_mode == ColorMode::ModeSpecific {
+            for (slot, color) in colors.iter_mut().zip(&settings.colors) {
+                *slot = *color;
+            }
+        }
+
+        send_effect(
+            io,
+            &self.shared,
+            channel as u8,
+            leds as u8,
+            mode.value as u8,
+            settings.speed as u8,
+            u8::from(settings.direction == Direction::Right),
+            settings.color_mode == ColorMode::Random,
+            colors,
+        )
+    }
+
     fn zones_info() -> Vec<ZoneInfo> {
         (1..=CHANNELS)
             .map(|channel| {
@@ -360,6 +495,73 @@ impl Device for ZalmanDevice {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        let mut modes = vec![ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_flags(ModeFlags::REQUIRES_ENTIRE_DEVICE)];
+        modes.extend(effect_modes());
+        modes
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index == 0 {
+            return self.set_colors(colors);
+        }
+
+        let mode = effect_modes()
+            .into_iter()
+            .nth(index - 1)
+            .ok_or_else(|| Error::unsupported(format!("Zalman Z Sync: no mode {index}")))?;
+        let shared = self.shared.clone();
+        let mut io = shared
+            .io
+            .lock()
+            .map_err(|_| Error::protocol("Zalman Z Sync: the device lock is poisoned"))?;
+
+        for channel in 0..self.info.zones.len() {
+            self.show_effect(&mut **io, channel, &mode, settings)?;
+        }
+
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone < self.info.zones.len() {
+            effect_modes()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if zone >= self.info.zones.len() {
+            return Err(Error::unsupported(format!("Zalman Z Sync: no zone {zone}")));
+        }
+
+        let mode = effect_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("Zalman Z Sync: no zone mode {index}")))?;
+        let shared = self.shared.clone();
+        let mut io = shared
+            .io
+            .lock()
+            .map_err(|_| Error::protocol("Zalman Z Sync: the device lock is poisoned"))?;
+
+        self.show_effect(&mut **io, zone, &mode, settings)
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -480,6 +682,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use std::path::PathBuf;
 
     type Written = Arc<Mutex<Vec<[u8; PACKET_LEN]>>>;
@@ -568,6 +771,94 @@ mod tests {
         assert_eq!(firmware_version(&reply), "1.9.3");
     }
 
+    fn colour_traffic(
+        device: &mut ZalmanDevice,
+        written: &Written,
+        colors: &[Rgb],
+    ) -> Vec<[u8; PACKET_LEN]> {
+        written.lock().unwrap().clear();
+        device.set_colors(colors).unwrap();
+        std::mem::take(&mut *written.lock().unwrap())
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // Channel 1: one colour (the static effect), channel 2: per-LED
+        // colours (software control)
+        let colors = [
+            Rgb::new(1, 2, 3),
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+        ];
+        let resize = |device: &mut ZalmanDevice| {
+            device.resize_zone(0, 2).unwrap();
+            device.resize_zone(1, 2).unwrap();
+        };
+
+        let (mut fresh, fresh_written) = device();
+        resize(&mut fresh);
+        let expected = colour_traffic(&mut fresh, &fresh_written, &colors);
+        assert!(!expected.is_empty());
+
+        let (mut device, written) = device();
+        resize(&mut device);
+        let effects = effect_modes();
+
+        // A device-wide effect (mode 0 is Direct, so the effects start at 1)
+        let index = 1 + find_mode(&effects, "Rainbow Wave").unwrap();
+        let settings = effects[index - 1].settings(&ModeChoice::new("Rainbow Wave"));
+        device.set_mode(index, &settings, &colors).unwrap();
+        assert_eq!(colour_traffic(&mut device, &written, &colors), expected);
+
+        // A zone effect on each of the channels
+        for zone in 0..2 {
+            let index = find_mode(&effects, "Blink").unwrap();
+            let settings = effects[index].settings(&ModeChoice::new("Blink"));
+            device.set_zone_mode(zone, index, &settings, &[]).unwrap();
+            assert_eq!(colour_traffic(&mut device, &written, &colors), expected);
+        }
+
+        // The colour path of channel 1 is the static effect, channel 2's is
+        // software control (port state 2)
+        let port_states: Vec<(u8, u8)> = expected
+            .iter()
+            .filter(|packet| packet[1] == PACKET_PORT_STATE)
+            .map(|packet| (packet[2], packet[3]))
+            .collect();
+        assert_eq!(
+            port_states,
+            [(0, PORT_STATE_HARDWARE), (1, PORT_STATE_SOFTWARE)]
+        );
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_ends_the_effect() {
+        // Every zone effect on one channel, each followed by colours: the
+        // colour traffic must be that of a fresh instance
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+
+        let (mut fresh, fresh_written) = device();
+        fresh.resize_zone(0, 2).unwrap();
+        let expected = colour_traffic(&mut fresh, &fresh_written, &colors);
+        assert!(!expected.is_empty());
+
+        let (mut device, written) = device();
+        device.resize_zone(0, 2).unwrap();
+        let effects = device.zone_modes(0);
+        assert!(!effects.is_empty());
+        for (index, mode) in effects.iter().enumerate() {
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+            device.set_zone_mode(0, index, &settings, &colors).unwrap();
+            assert_eq!(
+                colour_traffic(&mut device, &written, &colors),
+                expected,
+                "after zone mode {}",
+                mode.name
+            );
+        }
+    }
+
     #[test]
     fn zones_start_empty_and_resize() {
         let (mut device, _) = device();
@@ -646,6 +937,216 @@ mod tests {
         assert_eq!(&direct[3][2..6], &[5, 50, 50, 0]);
         assert_eq!(&direct[6][2..6], &[5, 100, 20, 0]);
         assert_eq!(direct[6][6 + 19], 119);
+    }
+
+    fn choose(modes: &[ModeInfo], choice: ModeChoice) -> (usize, ModeSettings) {
+        let index = find_mode(modes, &choice.name).unwrap();
+        (index, modes[index].settings(&choice))
+    }
+
+    #[test]
+    fn modes_follow_openrgb() {
+        let (device, _) = device();
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert!(check_modes(&device.zone_modes(0)).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Rainbow Wave",
+                "Color Shift",
+                "Color Pulse",
+                "Color Wave",
+                "Static",
+                "Temperature",
+                "Visor",
+                "Marquee",
+                "Blink",
+                "Sequential",
+                "Rainbow",
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0xFFFF, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        let direct = &modes[0];
+        assert!(direct.requires_entire_device());
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+
+        let wave = &modes[1];
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (2, 0, 1)
+        );
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert_eq!(wave.defaults.color_mode, ColorMode::None);
+
+        let shift = &modes[2];
+        assert_eq!((shift.colors_min, shift.colors_max), (2, 2));
+        assert_eq!(shift.defaults.colors, vec![Rgb::BLACK; 2]);
+        assert!(shift.color_modes().contains(&ColorMode::Random));
+        assert_eq!(shift.defaults.color_mode, ColorMode::ModeSpecific);
+
+        let temperature = &modes[6];
+        assert_eq!((temperature.colors_min, temperature.colors_max), (3, 3));
+        assert!(!temperature.has_speed());
+        assert!(modes[11].color_modes() == [ColorMode::None]);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+
+        // Every channel has the effects, without Direct
+        let zone_modes = device.zone_modes(7);
+        assert_eq!(zone_modes, modes[1..]);
+        assert!(device.zone_modes(8).is_empty());
+    }
+
+    #[test]
+    fn effect_sends_openrgb_sequence_to_every_channel_with_leds() {
+        let (mut device, written) = device();
+        device.resize_zone(1, 10).unwrap();
+        device.resize_zone(3, 4).unwrap();
+
+        let modes = device.modes();
+        let (index, settings) = choose(
+            &modes,
+            ModeChoice {
+                speed: Some(SPEED_FAST),
+                direction: Some(Direction::Right),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::new("Color Wave")
+            },
+        );
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        let ids: Vec<u8> = written.iter().map(|packet| packet[1]).collect();
+        assert_eq!(
+            ids,
+            [0x37, 0x34, 0x38, 0x35, 0x33, 0x37, 0x34, 0x38, 0x35, 0x33]
+        );
+        assert_eq!(&written[2][2..4], &[1, PORT_STATE_HARDWARE]);
+        // channel, count 0, LED count, mode, speed, direction, random, 0
+        assert_eq!(&written[3][2..10], &[1, 0, 10, 3, 0, 1, 0, 0]);
+        assert_eq!(&written[3][0x0A..0x13], &[1, 2, 3, 4, 5, 6, 0, 0, 0]);
+        assert_eq!(&written[8][2..10], &[3, 0, 4, 3, 0, 1, 0, 0]);
+        // No keepalive for hardware effects
+        assert!(device.keepalive.is_none());
+    }
+
+    #[test]
+    fn random_colors_zero_the_mode_colors() {
+        let (mut device, written) = device();
+        device.resize_zone(0, 5).unwrap();
+
+        let modes = device.modes();
+        let (index, settings) = choose(
+            &modes,
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                colors: Some(vec![Rgb::new(9, 9, 9)]),
+                ..ModeChoice::new("Sequential")
+            },
+        );
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        // Medium speed, direction right (the default), random
+        assert_eq!(&written[3][2..10], &[0, 0, 5, 9, 1, 1, 1, 0]);
+        assert!(written[3][0x0A..0x13].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn colorless_and_directionless_effects() {
+        let (mut device, written) = device();
+        device.resize_zone(2, 8).unwrap();
+
+        let modes = device.modes();
+        let (index, settings) = choose(&modes, ModeChoice::new("Rainbow"));
+        device.set_mode(index, &settings, &[]).unwrap();
+        assert_eq!(
+            &written.lock().unwrap()[3][2..10],
+            &[2, 0, 8, 10, 1, 0, 0, 0]
+        );
+
+        written.lock().unwrap().clear();
+        let (index, settings) = choose(
+            &modes,
+            ModeChoice {
+                colors: Some(vec![
+                    Rgb::new(1, 1, 1),
+                    Rgb::new(2, 2, 2),
+                    Rgb::new(3, 3, 3),
+                ]),
+                ..ModeChoice::new("Temperature")
+            },
+        );
+        device.set_mode(index, &settings, &[]).unwrap();
+        let written = written.lock().unwrap();
+        // No speed: 0; the three colours; the temperatures stay zero
+        assert_eq!(&written[3][2..10], &[2, 0, 8, 5, 0, 0, 0, 0]);
+        assert_eq!(&written[3][0x0A..0x13], &[1, 1, 1, 2, 2, 2, 3, 3, 3]);
+        assert!(written[3][0x13..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn zone_mode_touches_only_its_channel() {
+        let (mut device, written) = device();
+        device.resize_zone(0, 6).unwrap();
+        device.resize_zone(4, 12).unwrap();
+
+        let zone_modes = device.zone_modes(4);
+        let (index, settings) = choose(
+            &zone_modes,
+            ModeChoice {
+                colors: Some(vec![Rgb::new(200, 100, 50)]),
+                ..ModeChoice::new("Static")
+            },
+        );
+        device.set_zone_mode(4, index, &settings, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        let ids: Vec<u8> = written.iter().map(|packet| packet[1]).collect();
+        assert_eq!(ids, [0x37, 0x34, 0x38, 0x35, 0x33]);
+        assert_eq!(&written[3][2..10], &[4, 0, 12, 4, 0, 0, 0, 0]);
+        assert_eq!(&written[3][0x0A..0x0D], &[200, 100, 50]);
+        drop(written);
+
+        assert!(device
+            .set_zone_mode(8, 0, &ModeSettings::default(), &[])
+            .is_err());
+        assert!(device
+            .set_zone_mode(0, 11, &ModeSettings::default(), &[])
+            .is_err());
+    }
+
+    #[test]
+    fn empty_channels_get_no_effect() {
+        let (mut device, written) = device();
+        let modes = device.modes();
+        let (index, settings) = choose(&modes, ModeChoice::new("Rainbow"));
+
+        device.set_mode(index, &settings, &[]).unwrap();
+        device.set_zone_mode(0, 10, &settings, &[]).unwrap();
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_mode_follows_set_colors() {
+        let (mut device, written) = device();
+        device.resize_zone(0, 3).unwrap();
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+        let modes = device.modes();
+        let (index, settings) = choose(&modes, ModeChoice::new("Direct"));
+        device.set_mode(index, &settings, &colors).unwrap();
+
+        let ids: Vec<u8> = written.lock().unwrap().iter().map(|p| p[1]).collect();
+        assert_eq!(ids, [0x38, 0x32, 0x32, 0x32, 0x33]);
+        assert!(device.keepalive.is_some());
+        assert!(device.set_mode(modes.len(), &settings, &colors).is_err());
     }
 
     #[test]

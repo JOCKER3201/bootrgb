@@ -23,6 +23,9 @@
 //!
 //! Deviation from OpenRGB: the LED count is limited to 20, the number of
 //! colours that fit the 65-byte report (OpenRGB would overflow its buffer).
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); `DeviceUpdateMode()` sends the LED colours, so
+//! [`Device::set_mode`] does what [`Device::set_colors`] does.
 
 use std::io;
 use std::time::Duration;
@@ -32,6 +35,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x0B05;
@@ -256,6 +260,12 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), model.name, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct Monitor<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -300,11 +310,32 @@ impl<T: Transport> Device for Monitor<T> {
             .write(&direct_packet(colors))
             .map_err(|err| Error::io(format!("writing the colours to {name}"), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -477,5 +508,33 @@ mod tests {
         controller.name = "Other".into();
         controller.location = "HID: /dev/hidraw3".into();
         assert!(import_with(&controller, &nodes).is_none());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_direct_packet() {
+        let mut device = Monitor::new(info(2), Fake::default());
+        let modes = device.modes();
+        let colors = [Rgb::new(9, 8, 7), Rgb::BLACK];
+
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        let writes = &device.io.writes;
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], init_packet().to_vec());
+        assert_eq!(writes[1], direct_packet(&colors).to_vec());
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
+        assert_eq!(device.io.writes.len(), 2);
     }
 }

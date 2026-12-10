@@ -35,6 +35,11 @@
 //! device is dropped. A process that exits right after `bootrgb apply`
 //! therefore cannot hold the colours; a long-running front end can.
 //!
+//! Modes: OpenRGB's `RGBController_DRGB` has the single mode "Direct"
+//! (value 0xFFFF, per-LED colours) and its `DeviceUpdateMode()` resends the
+//! LEDs, so `set_mode` does what `set_colors` does. The boxes have no
+//! effects of their own to select, and nothing is saved.
+//!
 //! Differences from OpenRGB:
 //! - zone LED counts are not truncated to 8 bits (OpenRGB casts the count
 //!   to `unsigned char` although it writes a high and a low count byte, so
@@ -56,6 +61,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRGB_V2_VID: u16 = 0x2023;
@@ -472,9 +478,31 @@ impl<T: Output> DrgbDevice<T> {
     }
 }
 
+/// Value of OpenRGB's "Direct" mode.
+const MODE_DIRECT: u32 = 0xFFFF;
+
 impl<T: Output> Device for DrgbDevice<T> {
     fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            ))),
+        }
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
@@ -636,6 +664,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Clone, Default)]
@@ -663,6 +692,36 @@ mod tests {
             physical_path: "usb-0000:0d:00.0-6/input0".to_string(),
             usages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mode_is_direct_only() {
+        let io = Recorder::default();
+        let model = model_for(&node(0x2486, 0x3616, "/dev/hidraw0")).unwrap();
+        let mut device = DrgbDevice::new(
+            build_info(&node(0x2486, 0x3616, "/dev/hidraw0"), model),
+            model,
+            io.clone(),
+        );
+        let modes = device.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+
+        device.resize_zone(0, 2).unwrap();
+        let settings = modes[0].defaults.clone();
+        let colors = colors(2);
+        device.set_mode(0, &settings, &colors).unwrap();
+        let by_mode = io.0.lock().unwrap().clone();
+        assert!(!by_mode.is_empty());
+
+        io.0.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(*io.0.lock().unwrap(), by_mode);
+
+        assert!(device.set_mode(1, &settings, &colors).is_err());
     }
 
     fn colors(count: usize) -> Vec<Rgb> {

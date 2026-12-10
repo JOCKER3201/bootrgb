@@ -67,6 +67,14 @@
 //! `set_music [1, "<host ip>", <port>]`, and colour flows go over that
 //! connection, which has no rate limit. The server waits at most 5 s for
 //! the bulb. Nothing is saved on the bulb.
+//!
+//! # Modes
+//!
+//! One mode with value 0 and per-LED colours, as in OpenRGB's
+//! `RGBController_Yeelight`: "Direct" with music mode (which takes fast
+//! updates) and "Static" without it (so that effect engines leave the slow
+//! interface alone). Its `DeviceUpdateMode()` does nothing; the colour goes
+//! out as in `set_colors`. No zone modes, no effects.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -78,6 +86,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "yeelight";
@@ -498,11 +507,37 @@ impl Device for YeelightDevice {
         self.powered = true;
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.endpoint.music_mode)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // Direct or Static: the colour, as set_colors sends it
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("Yeelight: no such mode")),
+        }
+    }
+}
+
+/// OpenRGB's mode list: one per-LED colour mode with value 0, named
+/// "Direct" in music mode and "Static" otherwise.
+fn mode_list(music_mode: bool) -> Vec<ModeInfo> {
+    let name = if music_mode { "Direct" } else { "Static" };
+
+    vec![ModeInfo::new(name, 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::io::{BufRead, BufReader};
     use std::net::Ipv4Addr;
     use std::sync::mpsc;
@@ -569,6 +604,41 @@ mod tests {
             .device_id(),
             "net:yeelight:10.0.0.7"
         );
+    }
+
+    #[test]
+    fn mode_name_follows_music_mode() {
+        for (music_mode, name) in [(true, "Direct"), (false, "Static")] {
+            let device = test_device(1, music_mode);
+            let modes = device.modes();
+
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, name);
+            assert_eq!(modes[0].value, 0);
+            assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        }
+    }
+
+    #[test]
+    fn static_mode_sends_the_colour() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = fake_bulb(listener);
+        let mut device = test_device(port, false);
+        let modes = device.modes();
+        let settings = modes[0].settings(&ModeChoice::new("Static"));
+
+        device
+            .set_mode(0, &settings, &[Rgb::new(255, 128, 0)])
+            .unwrap();
+        assert!(device.set_mode(1, &settings, &[Rgb::BLACK]).is_err());
+
+        let lines = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("set_power") && lines[0].contains("\"on\""));
+        assert!(lines[1].contains("start_cf") && lines[1].contains("50,1,16744448,100"));
     }
 
     #[test]

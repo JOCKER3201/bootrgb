@@ -39,6 +39,10 @@
 //! (`06 00` for the first chunk, `07 00` for the following), close. Colour
 //! byte order is RGB. Nothing is stored in flash.
 //!
+//! Lighting modes: OpenRGB offers the single mode `Direct` (per-LED colours,
+//! value 0) for this controller; `set_mode` is `set_colors`, which also
+//! hands the colours to the keepalive thread.
+//!
 //! The hub falls back to its own lighting when it is not refreshed, so like
 //! OpenRGB a background thread resends the last colours after 5 s without a
 //! write, until the device is dropped. The device does not return the hub to
@@ -58,6 +62,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const CORSAIR_VID: u16 = 0x1B1C;
@@ -89,6 +94,9 @@ const CMD_HARDWARE_MODE: [u8; 4] = [0x01, 0x03, 0x00, 0x01];
 const CMD_WRITE_COLOR: [u8; 2] = [0x06, 0x00];
 const CMD_WRITE_COLOR_NEXT: [u8; 2] = [0x07, 0x00];
 const CMD_READ: [u8; 2] = [0x08, 0x01];
+
+/// The only mode of `RGBController_CorsairICueLink`: `Direct`, value 0.
+const MODE_DIRECT: u32 = 0;
 
 const ENDPOINT_GET_DEVICES: [u8; 1] = [0x36];
 const ENDPOINT_SET_COLOR: [u8; 1] = [0x22];
@@ -512,6 +520,22 @@ impl<T: Transport + 'static> Device for IcueLinkDevice<T> {
         self.start_keepalive();
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("no such mode")),
+        }
+    }
 }
 
 impl<T: Transport + 'static> Drop for IcueLinkDevice<T> {
@@ -707,6 +731,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode};
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
@@ -1039,6 +1064,39 @@ mod tests {
         // Dropping joins the keepalive thread without hanging
         drop(device);
         assert_eq!(writes.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let script = Script::default();
+        let writes = Arc::clone(&script.writes);
+        let info = make_info("id".into(), &node("/dev/hidraw5", Some(0), 0xFF42), &[]);
+        let mut device = IcueLinkDevice::new(info, Hub { io: script });
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
+
+        let colors = [Rgb::new(1, 2, 3)];
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        // Same sequence as set_colors: close, open, one data chunk, close
+        let sent = writes.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(&sent[1][3..6], &[0x0D, 0x00, 0x22]);
+        assert_eq!(&sent[2][3..5], &CMD_WRITE_COLOR);
+        assert_eq!(&sent[2][5..], {
+            let mut expected = color_payload(&colors);
+            expected.resize(WRITE_LEN - 5, 0);
+            expected
+        });
+        assert_eq!(device.shared.state.lock().unwrap().colors, colors);
+        assert!(device.keepalive.is_some());
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
     }
 
     #[test]

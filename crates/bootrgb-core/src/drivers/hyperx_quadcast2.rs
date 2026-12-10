@@ -29,6 +29,14 @@
 //! device" sequence (`44 03 01 06`, `44 04 ...`, `42 02 ...`, `40 01 ...`)
 //! writes the image to the microphone's memory and is never sent.
 //!
+//! # Modes
+//!
+//! OpenRGB has a single "Direct" mode (value 0, per-LED colours, 108
+//! colours; its `MODE_FLAG_MANUAL_SAVE` is not ported because bootrgb never
+//! saves). [`Device::set_mode`] does what `DeviceUpdateMode` does: send the
+//! direct image like [`Device::set_colors`]. There are no hardware effects
+//! and no zone modes.
+//!
 //! Differences from OpenRGB: a missing answer aborts [`Device::set_colors`]
 //! with an error instead of waiting 2 s for each of the remaining packets,
 //! and a wrong echo is reported after the sequence has been sent. Stale
@@ -43,6 +51,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x03F0;
@@ -282,12 +291,39 @@ impl<L: Link + Send> Device for Microphone<L> {
 
         send_direct(&mut self.link, colors)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB `DeviceUpdateMode` is `DeviceUpdateLEDs`
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
+    }
+}
+
+/// OpenRGB's constructor list: "Direct" only, with `colors_min` and
+/// `colors_max` set to the LED count.
+fn mode_list() -> Vec<ModeInfo> {
+    let mut direct = ModeInfo::new("Direct", 0).with_per_led_colors();
+    direct.colors_min = TOTAL_LEDS;
+    direct.colors_max = TOTAL_LEDS;
+    vec![direct]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
@@ -393,6 +429,32 @@ mod tests {
         assert_eq!(&last[4..7], &[100, 100, 200]);
         assert_eq!(&last[25..28], &[107, 107, 200]);
         assert!(last[28..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[0].colors_min, modes[0].colors_max), (108, 108));
+    }
+
+    #[test]
+    fn direct_mode_sends_the_direct_image() {
+        let colors = vec![Rgb::new(1, 2, 3); TOTAL_LEDS];
+        let mut mic = Microphone {
+            info: build_info(&node(Some(1), Vec::new()), "hyperx_quadcast2"),
+            link: Fake::default(),
+        };
+        let settings = mode_list()[0].settings(&ModeChoice::new("Direct"));
+        mic.set_mode(0, &settings, &colors).unwrap();
+
+        assert_eq!(mic.link.written.len(), 7);
+        assert_eq!(mic.link.written[0][1], 0x01);
+        assert!(mic.set_mode(1, &settings, &colors).is_err());
     }
 
     #[test]

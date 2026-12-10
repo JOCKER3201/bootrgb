@@ -25,11 +25,13 @@
 //! the generic 0x1866 detector of the older driver does not open the same
 //! node a second time (OpenRGB would create two controllers for it).
 //!
+//! Lighting modes (hardware effects) are ported for both drivers: three
+//! modes on the four-zone keyboards, nine on the GA15DH and fifteen on the
+//! laptops (see `legacy.rs` and `laptop.rs`). None of them sends a save
+//! command; OpenRGB has none for these controllers either.
+//!
 //! What is not ported, on purpose:
 //!
-//! - Hardware effects (breathing, spectrum cycle, rainbow, strobe, comet,
-//!   flash and dash, irradiation, the laptop's reactive modes): bootrgb
-//!   only sets colours.
 //! - The laptop's power-state configuration (`SendPowerConfig`, report
 //!   `5D BD`): it changes what the lights do while booting, sleeping and
 //!   off, which the firmware keeps; bootrgb never writes such settings.
@@ -40,10 +42,13 @@
 //! # What may persist
 //!
 //! The laptop protocol and the GA15DH are written in their direct (stream)
-//! modes, which store nothing. The laptop path does set the keyboard
-//! brightness to its maximum (OpenRGB's Direct mode does the same). The
-//! four-zone keyboards have no direct mode: their zones are set through the
-//! static-mode reports `B3`, `B5` (set) and `B4` (apply) like OpenRGB does.
+//! modes, which store nothing; the hardware effects use the same update and
+//! apply reports as OpenRGB (and, on the laptop, a brightness report), and
+//! no save report exists in OpenRGB's code for them. The laptop path does
+//! set the keyboard brightness to its maximum (OpenRGB's Direct mode does
+//! the same). The four-zone keyboards have no direct mode: their zones are
+//! set through the static-mode reports `B3`, `B5` (set) and `B4` (apply)
+//! like OpenRGB does.
 //! The `asusctl` project says these keyboards keep a colour only once the
 //! apply report arrived, so for this one device class the colour set by
 //! bootrgb may also survive a power cycle; no separate save report is sent.

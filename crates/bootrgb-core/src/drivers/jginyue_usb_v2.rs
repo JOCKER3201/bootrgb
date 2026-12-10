@@ -60,9 +60,38 @@
 //! settings download; OpenRGB does not mark it as a save, but the board may
 //! keep it across power cycles, so it is only a fallback.
 //!
-//! Never sent: any other mode, speed, brightness or direction setting, the
-//! global (sync) zone commands (`0x02`, `0x23`, `0x24`) and anything else
-//! OpenRGB's `Off`/effect modes write.
+//! Never sent by `set_colors`: any other mode, speed, brightness or
+//! direction setting, the global (sync) zone commands (`0x02`, `0x23`,
+//! `0x24`).
+//!
+//! The driver keeps no state between calls, so `set_colors` after a mode (in
+//! the same process or a later one) sends exactly what a fresh instance
+//! sends. Like OpenRGB's Direct mode, the serial frame comes without a HID
+//! mode switch in front of it: whether the board's firmware drops an effect
+//! that was downloaded earlier when it receives such a frame is not
+//! documented and has not been checked on hardware. Adding the Static
+//! download in front would store a setting the board may keep across power
+//! cycles, so it is deliberately not done. Without a serial port the Static
+//! download is the colour path and does replace the effect.
+//!
+//! # Modes
+//!
+//! The 17 modes of OpenRGB's `RGBController_JGINYUEInternalUSBV2` (its
+//! commented-out `Spring` and `Hourglass` are not listed either). `Direct`
+//! does what [`Device::set_colors`] does. Every other mode is the same HID
+//! settings download as the Static fallback above (`01 01 <area> <mode>
+//! <leds> <colours | direction << 4> <speed> <brightness> R G B ...`, up
+//! to eight colours), sent for every header in zone order, 10 ms apart,
+//! with the header's current LED count (OpenRGB's `WriteZoneMode`, also for
+//! headers at 0 LEDs). The board may keep a downloaded setting across power
+//! cycles, like the Static fallback; OpenRGB does not flag these modes and
+//! neither does this port.
+//!
+//! OpenRGB gives `Meteor` and `Raining` eight initial mode colours although
+//! they take one; the initial list here has one. (Modes with eight colours
+//! start with eight black ones, like OpenRGB.) The initial directions are
+//! those of OpenRGB's numeric values (`JGINYUE_DIRECTION_RIGHT` is 0, which
+//! is `MODE_DIRECTION_LEFT`): left for `Cycling`, right for the rest.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -74,6 +103,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::serial::SerialPort;
 use crate::sysfs;
@@ -91,9 +121,31 @@ const CMD_DOWNLOAD_ARGB_SETTING: u8 = 0x01;
 const CMD_STATUS: u8 = 0x0F;
 const CMD_REQUEST_ARGB_SETTING: u8 = 0x11;
 
+const MODE_OFF: u8 = 0x10;
 const MODE_STATIC: u8 = 0x11;
+const MODE_BREATHING: u8 = 0x12;
+const MODE_CYCLING: u8 = 0x14;
+const MODE_RANDOM: u8 = 0x15;
+const MODE_WAVE: u8 = 0x17;
+const MODE_WATER: u8 = 0x19;
+const MODE_RAINBOW: u8 = 0x1A;
+const MODE_MULTICOLOR_CYCLING: u8 = 0x1C;
+const MODE_SUNRISE: u8 = 0x1D;
+const MODE_ROTATE_STAR: u8 = 0x1E;
+const MODE_METEOR: u8 = 0x1F;
 const MODE_DIRECT: u8 = 0x20;
+const MODE_CYCLING_BREATHING: u8 = 0x21;
+const MODE_CYCLING_RAINING: u8 = 0x22;
+const MODE_MULTICOLOR_WATER_2: u8 = 0x23;
+const MODE_MULTICOLOR_WATER_1: u8 = 0x24;
+
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0xFF;
+const SPEED_DEFAULT: u32 = 0x80;
+const BRIGHTNESS_MIN: u32 = 0x00;
 const BRIGHTNESS_MAX: u8 = 0xFF;
+/// Colours a settings download can carry.
+const MAX_MODE_COLORS: usize = 8;
 
 const CDC_HEADER: u8 = 0x10;
 const CDC_FUNCTION_ARGB: u8 = 0x01;
@@ -206,22 +258,117 @@ fn direct_frame(area: u8, colors: &[Rgb]) -> Vec<u8> {
     frame
 }
 
-/// The HID settings download of OpenRGB `WriteZoneMode` for the Static mode
-/// (one colour, no speed, full brightness, direction right).
-fn static_report(area: u8, leds: u8, color: Rgb) -> [u8; REPORT_LEN] {
+/// The HID settings download of OpenRGB `WriteZoneMode`: `colors` (at most
+/// eight) and the direction bit share byte 5.
+fn mode_report(
+    area: u8,
+    mode: u8,
+    leds: u8,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> [u8; REPORT_LEN] {
+    let colors = &colors[..colors.len().min(MAX_MODE_COLORS)];
+    let direction = (settings.direction.openrgb_value() & 0x01) as u8;
     let mut report = [0u8; REPORT_LEN];
     report[0] = HID_HEADER;
     report[1] = CMD_DOWNLOAD_ARGB_SETTING;
     report[2] = area;
-    report[3] = MODE_STATIC;
+    report[3] = mode;
     report[4] = leds;
-    report[5] = 1; // one colour, direction bit 0
-    report[6] = 0; // speed
-    report[7] = BRIGHTNESS_MAX;
-    report[8] = color.r;
-    report[9] = color.g;
-    report[10] = color.b;
+    report[5] = (colors.len() as u8 & 0x0F) | (direction << 4);
+    report[6] = settings.speed as u8;
+    report[7] = settings.brightness as u8;
+
+    for (index, color) in colors.iter().enumerate() {
+        report[8 + 3 * index] = color.r;
+        report[9 + 3 * index] = color.g;
+        report[10 + 3 * index] = color.b;
+    }
+
     report
+}
+
+/// The Static mode with one colour, no speed, full brightness, direction
+/// left (the fallback of `set_colors`).
+fn static_report(area: u8, leds: u8, color: Rgb) -> [u8; REPORT_LEN] {
+    let settings = ModeSettings {
+        brightness: u32::from(BRIGHTNESS_MAX),
+        ..ModeSettings::default()
+    };
+    mode_report(area, MODE_STATIC, leds, &settings, &[color])
+}
+
+/// The modes of OpenRGB's `RGBController_JGINYUEInternalUSBV2`, in its
+/// order.
+fn mode_list() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u8| {
+        ModeInfo::new(name, u32::from(value))
+            .with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT)
+            .with_brightness(
+                BRIGHTNESS_MIN,
+                u32::from(BRIGHTNESS_MAX),
+                u32::from(BRIGHTNESS_MAX),
+            )
+    };
+    // OpenRGB starts a mode with `max` black colours
+    let colored = |mode: ModeInfo, min: usize, max: usize| {
+        mode.with_mode_colors(min, max, &vec![Rgb::BLACK; max])
+    };
+    let moving = |mode: ModeInfo, direction: Direction| {
+        mode.with_directions(ModeFlags::DIRECTION_LR, direction)
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        colored(
+            ModeInfo::new("Static", u32::from(MODE_STATIC)).with_brightness(
+                BRIGHTNESS_MIN,
+                u32::from(BRIGHTNESS_MAX),
+                u32::from(BRIGHTNESS_MAX),
+            ),
+            1,
+            1,
+        ),
+        colored(effect("Breathing", MODE_BREATHING), 1, 1),
+        moving(effect("Cycling", MODE_CYCLING), Direction::Left),
+        effect("Random", MODE_RANDOM),
+        moving(colored(effect("Wave", MODE_WAVE), 1, 1), Direction::Right),
+        moving(colored(effect("Water", MODE_WATER), 1, 1), Direction::Right),
+        moving(effect("Rainbow", MODE_RAINBOW), Direction::Right),
+        moving(
+            colored(effect("Multicolor CYCLING", MODE_MULTICOLOR_CYCLING), 1, 8),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Sunrise", MODE_SUNRISE), 1, 8),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Rotate Star", MODE_ROTATE_STAR), 1, 8),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Meteor", MODE_METEOR), 1, 1),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Cycling Breathing", MODE_CYCLING_BREATHING), 1, 8),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Raining", MODE_CYCLING_RAINING), 1, 1),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Multicolor Water 1", MODE_MULTICOLOR_WATER_1), 1, 8),
+            Direction::Right,
+        ),
+        moving(
+            colored(effect("Multicolor Water 2", MODE_MULTICOLOR_WATER_2), 1, 8),
+            Direction::Right,
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +613,47 @@ impl<H: Hid> Device for JginyueDevice<H> {
         first_error.map_or(Ok(()), Err)
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        if mode.value == u32::from(MODE_DIRECT) {
+            return self.set_colors(colors);
+        }
+
+        let mode_colors: &[Rgb] = if settings.color_mode == ColorMode::ModeSpecific {
+            &settings.colors
+        } else {
+            &[]
+        };
+        let mut first_error = None;
+
+        // OpenRGB's DeviceUpdateMode: every header, also those at 0 LEDs
+        for (zone, area) in self.areas.iter().enumerate() {
+            let leds = self.info.zones[zone].led_count as u8;
+            let report = mode_report(area.id, mode.value as u8, leds, settings, mode_colors);
+            let written = self.hid.write_report(&report).map(|_| ());
+            thread::sleep(DOWNLOAD_PAUSE);
+
+            if let Err(err) = written {
+                first_error.get_or_insert(Error::io(format!("writing to {}", self.info.name), err));
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         let Some(area) = self.areas.get(zone) else {
             return Err(Error::NotFound(format!(
@@ -635,6 +823,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode};
     use crate::openrgb;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -1052,6 +1241,225 @@ mod tests {
         assert_eq!(hid_writes.len(), 2);
         assert_eq!(hid_writes[0], static_report(AREA_STRIP_2, 2, RED).to_vec());
         assert_eq!(hid_writes[1], static_report(AREA_FAN_3, 3, GREEN).to_vec());
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Off",
+                "Static",
+                "Breathing",
+                "Cycling",
+                "Random",
+                "Wave",
+                "Water",
+                "Rainbow",
+                "Multicolor CYCLING",
+                "Sunrise",
+                "Rotate Star",
+                "Meteor",
+                "Cycling Breathing",
+                "Raining",
+                "Multicolor Water 1",
+                "Multicolor Water 2",
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [
+                0x20, 0x10, 0x11, 0x12, 0x14, 0x15, 0x17, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x21,
+                0x22, 0x24, 0x23
+            ]
+        );
+
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[1].flags, ModeFlags::NONE);
+        assert_eq!(
+            modes[2].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(
+            modes[4].flags,
+            ModeFlags::SPEED | ModeFlags::BRIGHTNESS | ModeFlags::DIRECTION_LR
+        );
+        assert_eq!(modes[4].defaults.direction, Direction::Left);
+        assert_eq!(modes[5].flags, ModeFlags::SPEED | ModeFlags::BRIGHTNESS);
+        assert_eq!(modes[6].defaults.direction, Direction::Right);
+        assert_eq!((modes[3].speed_min, modes[3].speed_max), (0, 0xFF));
+        assert_eq!(modes[3].defaults.speed, 0x80);
+        assert_eq!(modes[3].defaults.brightness, 0xFF);
+        assert_eq!((modes[9].colors_min, modes[9].colors_max), (1, 8));
+        assert_eq!(modes[9].defaults.colors.len(), 8);
+        assert_eq!((modes[12].colors_min, modes[12].colors_max), (1, 1));
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn mode_report_layout() {
+        let modes = mode_list();
+        let find = |name: &str| find_mode(&modes, name).unwrap();
+
+        // Breathing: one colour, speed, brightness, direction bit clear
+        let (mut device, written) = device(None);
+        device.resize_zone(0, 5).unwrap();
+        device.resize_zone(1, 7).unwrap();
+        let mut settings = modes[find("Breathing")].defaults.clone();
+        settings.speed = 0x20;
+        settings.brightness = 0x40;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        device
+            .set_mode(find("Breathing"), &settings, &[RED; 12])
+            .unwrap();
+        {
+            let written = written.lock().unwrap();
+            assert_eq!(written.len(), 2);
+            assert_eq!(
+                &written[0][..11],
+                [0x01, 0x01, AREA_STRIP_2, 0x12, 5, 0x01, 0x20, 0x40, 1, 2, 3]
+            );
+            assert_eq!(
+                &written[1][..11],
+                [0x01, 0x01, AREA_FAN_3, 0x12, 7, 0x01, 0x20, 0x40, 1, 2, 3]
+            );
+            assert!(written[0][11..].iter().all(|&byte| byte == 0));
+            assert!(written.iter().all(|report| report.len() == 64));
+        }
+
+        // Multicolor Water 1: three colours, direction right (bit 4)
+        written.lock().unwrap().clear();
+        let mut settings = modes[find("Multicolor Water 1")].defaults.clone();
+        settings.direction = Direction::Right;
+        settings.colors = vec![RED, GREEN, Rgb::new(9, 8, 7)];
+        device
+            .set_mode(find("Multicolor Water 1"), &settings, &[])
+            .unwrap();
+        let first = written.lock().unwrap()[0].clone();
+        assert_eq!(
+            &first[..17],
+            [
+                0x01,
+                0x01,
+                AREA_STRIP_2,
+                0x24,
+                5,
+                0x13,
+                0x80,
+                0xFF,
+                0xFF,
+                0,
+                0,
+                0,
+                0xFF,
+                0,
+                9,
+                8,
+                7
+            ]
+        );
+
+        // Cycling: direction left, no colours
+        written.lock().unwrap().clear();
+        let settings = modes[find("Cycling")].defaults.clone();
+        device.set_mode(find("Cycling"), &settings, &[]).unwrap();
+        let first = written.lock().unwrap()[0].clone();
+        assert_eq!(
+            &first[..9],
+            [0x01, 0x01, AREA_STRIP_2, 0x14, 5, 0x00, 0x80, 0xFF, 0]
+        );
+
+        // Off: no speed, no brightness
+        written.lock().unwrap().clear();
+        let settings = modes[find("Off")].defaults.clone();
+        device.set_mode(find("Off"), &settings, &[]).unwrap();
+        let first = written.lock().unwrap()[0].clone();
+        assert_eq!(
+            &first[..9],
+            [0x01, 0x01, AREA_STRIP_2, 0x10, 5, 0x00, 0x00, 0x00, 0]
+        );
+    }
+
+    #[test]
+    fn mode_colours_are_capped_at_eight() {
+        let settings = ModeSettings::default();
+        let report = mode_report(AREA_FAN_1, 0x1C, 3, &settings, &[RED; 12]);
+        assert_eq!(report[5] & 0x0F, 8);
+        assert_eq!(&report[8 + 21..8 + 24], [0xFF, 0, 0]);
+        assert_eq!(report[8 + 24], 0);
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors() {
+        let writes = PortWrites::default();
+        let (mut device, hid_writes) = device(Some(writes.clone()));
+        device.resize_zone(0, 1).unwrap();
+        device.resize_zone(1, 1).unwrap();
+        let direct = mode_list()[0].defaults.clone();
+        device.set_mode(0, &direct, &[RED, GREEN]).unwrap();
+
+        let mut expected = direct_frame(AREA_STRIP_2, &[RED]);
+        expected.extend(direct_frame(AREA_FAN_3, &[GREEN]));
+        assert_eq!(*writes.lock().unwrap(), expected);
+        assert!(hid_writes.lock().unwrap().is_empty());
+        assert!(device.set_mode(99, &direct, &[RED, GREEN]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The effects are HID settings downloads; set_colors then sends what
+        // a fresh instance sends (serial direct frames, or the static
+        // download when the port is missing), whatever mode ran before
+        let modes = mode_list();
+        let colors = [RED, GREEN, Rgb::new(1, 2, 3)];
+
+        let fresh_port = PortWrites::default();
+        let (mut fresh, fresh_hid) = device(Some(fresh_port.clone()));
+        fresh.resize_zone(0, 2).unwrap();
+        fresh.resize_zone(1, 1).unwrap();
+        fresh.set_colors(&colors).unwrap();
+        let expected_port = fresh_port.lock().unwrap().clone();
+
+        let (mut fresh_static, fresh_static_hid) = device(None);
+        fresh_static.resize_zone(0, 2).unwrap();
+        fresh_static.resize_zone(1, 1).unwrap();
+        fresh_static.set_colors(&colors).unwrap();
+        let expected_static = fresh_static_hid.lock().unwrap().clone();
+
+        assert!(fresh_hid.lock().unwrap().is_empty());
+        assert_eq!(expected_static.len(), 2);
+
+        for (index, mode) in modes.iter().enumerate().skip(1) {
+            let settings = mode.defaults.clone();
+
+            // With the serial port
+            let port = PortWrites::default();
+            let (mut with_port, hid) = device(Some(port.clone()));
+            with_port.resize_zone(0, 2).unwrap();
+            with_port.resize_zone(1, 1).unwrap();
+            with_port.set_mode(index, &settings, &colors).unwrap();
+            assert!(port.lock().unwrap().is_empty(), "{}", mode.name);
+            assert_eq!(hid.lock().unwrap().len(), 2, "{}", mode.name);
+            hid.lock().unwrap().clear();
+            with_port.set_colors(&colors).unwrap();
+            assert_eq!(*port.lock().unwrap(), expected_port, "{}", mode.name);
+            assert!(hid.lock().unwrap().is_empty(), "{}", mode.name);
+
+            // Without it
+            let (mut without_port, hid) = device(None);
+            without_port.resize_zone(0, 2).unwrap();
+            without_port.resize_zone(1, 1).unwrap();
+            without_port.set_mode(index, &settings, &colors).unwrap();
+            hid.lock().unwrap().clear();
+            without_port.set_colors(&colors).unwrap();
+            assert_eq!(*hid.lock().unwrap(), expected_static, "{}", mode.name);
+        }
     }
 
     #[test]

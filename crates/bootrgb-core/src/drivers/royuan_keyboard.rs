@@ -74,6 +74,53 @@
 //! - the answer to `GET_LED_PARAMS` is also accepted when the kernel
 //!   returns it without the leading report id byte;
 //! - the Attack Shark K86 is labelled with its own vendor name.
+//!
+//! Lighting modes (49 in all, ported from the three `RGBController_*`
+//! constructors and their `DeviceUpdateMode`):
+//!
+//! - Epomaker TH80 Pro / Attack Shark K86 (19): Off, Direct (the always-on
+//!   effect), Breathing, Spectrum Cycle, Drift, Waves ripple, Stars twinkle,
+//!   Steady stream, Reactive, Peaks rising one after another, Sine wave,
+//!   Caispring Surging, Flowers blooming, Laser, Peak turn, Inclined Rain,
+//!   Snow, Meteor, Through the snow (non trace). OpenRGB declares most of
+//!   them with `MODE_COLORS_PER_LED | MODE_COLORS_RANDOM`, which is 3, so
+//!   the initial colour mode of those is Random (both options are offered).
+//!   The direction picks the option nibble (Drift left/right/up/down,
+//!   Steady stream zig-zag/return, Caispring Surging out/in, Flowers
+//!   blooming right/left, Peak turn anti-clockwise/clockwise); random
+//!   colours switch the dazzle bit (0x08 instead of 0x07).
+//! - Akko 3068B Plus (6): Off, Static, Breathing, Wave, Ripple, Reactive;
+//!   the colour is the global colour (`SetColor(colors[0])`) after every
+//!   mode report, as `DeviceUpdateMode` ends with `DeviceUpdateLEDs`.
+//! - Skyloong GK68HE Pro (24): Direct, Static, Breathing, Spectrum Cycle,
+//!   Wave, Ripple, Starlight, Stream, Reactive, Mountain Wave, Sine Wave,
+//!   Color Spring, Flower Wave, Custom Static Profile 1 to 5, Kill Two
+//!   Birds, Circle Wave, Colorful Cross, Snow Fall, Meteor, Traceless
+//!   Snowstep. The effects use one mode colour (random = the "rainbow"
+//!   option); the direction sits in the high option nibble.
+//!
+//! The lists are built once at detection. For the two keyboards with a
+//! readback (Akko, GK68HE Pro) the detected state seeds what OpenRGB seeds:
+//! the active mode (the first one with the reported effect value) takes the
+//! reported brightness and speed, and every mode colour starts as the
+//! reported colour. A reported brightness of 0 is replaced by the profile
+//! default (the same rule `set_colors` follows), so an unset brightness
+//! never lights a mode dark.
+//!
+//! Differences and notes for the mode paths:
+//!
+//! - each mode sends OpenRGB's reports in OpenRGB's order, including the
+//!   first report that still carries the previous colour;
+//! - the legacy "Direct" mode is the always-on effect with OpenRGB's
+//!   brightness and random-colour options, so it is sent like every other
+//!   mode rather than through `set_colors`; the GK68HE Pro "Direct" runs the
+//!   Direct effect with its mode colour;
+//! - "Custom Static Profile 1" to "5" always write the user picture of
+//!   their layer (OpenRGB skips it when the colours equal what it believes
+//!   it wrote earlier, which a fresh process cannot know). The firmware
+//!   keeps the picture and the effect itself (every mode here carries
+//!   `AUTOMATIC_SAVE` or is declared by OpenRGB without a save command);
+//!   nothing sends a separate save.
 
 use std::io;
 use std::thread;
@@ -84,6 +131,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "royuan_keyboard";
@@ -227,6 +275,8 @@ enum Checksum {
 /// uses.
 #[derive(Clone, Copy, Debug)]
 struct Profile {
+    /// `RoyuanKeyboardProtocol::Legacy` (else `AkkoBSeries`).
+    legacy: bool,
     checksum: Checksum,
     speed_max: u8,
     speed_default: u8,
@@ -240,12 +290,14 @@ struct Profile {
     supports_direct_mode: bool,
     solid_option_default: u8,
     solid_option_overrides_static: bool,
+    force_option_default: bool,
 }
 
 impl Profile {
     /// `RoyuanKeyboardProfile::EpomakerLegacy()`.
     const fn epomaker_legacy() -> Profile {
         Profile {
+            legacy: true,
             checksum: Checksum::NextPowerOfTwo,
             speed_max: 0x05,
             speed_default: 0x04,
@@ -259,12 +311,14 @@ impl Profile {
             supports_direct_mode: false,
             solid_option_default: 0x00,
             solid_option_overrides_static: false,
+            force_option_default: false,
         }
     }
 
     /// `RoyuanKeyboardProfile::AkkoBSeries()`.
     const fn akko_b_series() -> Profile {
         Profile {
+            legacy: false,
             checksum: Checksum::OnesComplement,
             speed_max: 0x04,
             speed_default: 0x00,
@@ -278,12 +332,14 @@ impl Profile {
             supports_direct_mode: false,
             solid_option_default: 0x00,
             solid_option_overrides_static: false,
+            force_option_default: true,
         }
     }
 
     /// `RoyuanKeyboardProfile::GK68HEPro()`.
     const fn gk68he_pro() -> Profile {
         Profile {
+            legacy: false,
             checksum: Checksum::OnesComplement,
             speed_max: 0x04,
             speed_default: 0x02,
@@ -297,6 +353,7 @@ impl Profile {
             supports_direct_mode: true,
             solid_option_default: 0x07,
             solid_option_overrides_static: true,
+            force_option_default: false,
         }
     }
 }
@@ -524,6 +581,57 @@ impl Royuan {
             .map_err(|err| Error::io("royuan SET_DIRECT_COLOR", err))
     }
 
+    /// `SetDazzle`: the legacy keyboards' random-colour bit.
+    fn set_dazzle(&mut self, is_dazzle: bool) {
+        if self.profile.legacy {
+            self.dazzle = if is_dazzle { 0x08 } else { 0x07 };
+        }
+    }
+
+    /// `SetOption`.
+    fn set_option(&mut self, option: u8) {
+        self.option = option;
+    }
+
+    /// `SetMode`: takes the effect, speed and brightness (clamped to the
+    /// profile) and sends the report; the GK68HE Pro Direct effect also
+    /// gets its colour report.
+    fn set_mode_state(&mut self, mode: u8, speed: u8, brightness: u8) -> Result<(), Error> {
+        let profile = self.profile;
+        let direct = profile.supports_direct_mode && mode == profile.direct_mode_id;
+
+        self.mode = mode;
+        self.speed = speed.min(profile.speed_max);
+        self.brightness = brightness.min(profile.brightness_max);
+
+        if !profile.legacy && profile.force_option_default {
+            self.option = if direct { 0x00 } else { profile.option_default };
+        }
+
+        self.send_update()?;
+
+        if direct {
+            self.send_direct_color()?;
+        }
+
+        Ok(())
+    }
+
+    /// `SetColor`.
+    fn set_color(&mut self, color: Rgb) -> Result<(), Error> {
+        self.color = color;
+
+        if self.profile.supports_direct_mode && self.mode == self.profile.direct_mode_id {
+            return self.send_direct_color();
+        }
+
+        if !self.profile.legacy && self.profile.force_option_default {
+            self.option = self.profile.option_default;
+        }
+
+        self.send_update()
+    }
+
     /// The brightness to light with: what the keyboard reported, or the
     /// profile default when that was 0 (off).
     fn lit_brightness(&self) -> u8 {
@@ -676,6 +784,738 @@ fn userpic_reports(
 }
 
 // ---------------------------------------------------------------------------
+// Lighting modes
+// ---------------------------------------------------------------------------
+
+/// How many direction options a mode offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Directions {
+    None,
+    LeftRight,
+    LeftRightUpDown,
+}
+
+impl Directions {
+    /// Adds the direction flags to `mode`; every moving effect of these
+    /// keyboards starts at `initial`.
+    fn apply(self, mode: ModeInfo, initial: Direction) -> ModeInfo {
+        match self {
+            Directions::None => mode,
+            Directions::LeftRight => mode.with_directions(ModeFlags::DIRECTION_LR, initial),
+            Directions::LeftRightUpDown => {
+                mode.with_directions(ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD, initial)
+            }
+        }
+    }
+}
+
+fn byte(value: u32) -> u8 {
+    value.min(u32::from(u8::MAX)) as u8
+}
+
+/// What the reported state of a keyboard with a readback changes in the
+/// mode list (OpenRGB constructors do the same): the active mode, the
+/// first one whose effect value equals the reported one (else the first),
+/// starts with the reported speed and brightness. A reported brightness of
+/// 0 becomes the profile default.
+fn seed_active_mode(modes: &mut [ModeInfo], detected: &LedParams, profile: &Profile) {
+    let active = modes
+        .iter()
+        .position(|mode| mode.value == u32::from(detected.mode))
+        .unwrap_or(0);
+
+    if let Some(mode) = modes.get_mut(active) {
+        if mode.has_brightness() {
+            let brightness = if detected.brightness == 0 {
+                profile.brightness_default
+            } else {
+                detected.brightness.min(profile.brightness_max)
+            };
+            mode.defaults.brightness = u32::from(brightness);
+        }
+
+        if mode.has_speed() {
+            mode.defaults.speed = u32::from(detected.speed.min(profile.speed_max));
+        }
+    }
+}
+
+// Epomaker TH80 Pro / Attack Shark K86 ("legacy")
+
+const LEGACY_MODE_ALWAYS_ON: u8 = 0x01;
+const LEGACY_MODE_DYNAMIC_BREATHING: u8 = 0x02;
+const LEGACY_MODE_SPECTRUM_CYCLE: u8 = 0x03;
+const LEGACY_MODE_DRIFT: u8 = 0x04;
+const LEGACY_MODE_WAVES_RIPPLE: u8 = 0x05;
+const LEGACY_MODE_STARS_TWINKLE: u8 = 0x06;
+const LEGACY_MODE_STEADY_STREAM: u8 = 0x07;
+const LEGACY_MODE_SHADOWING: u8 = 0x08;
+const LEGACY_MODE_PEAKS_RISING: u8 = 0x09;
+const LEGACY_MODE_SINE_WAVE: u8 = 0x0A;
+const LEGACY_MODE_CAISPRING_SURGING: u8 = 0x0B;
+const LEGACY_MODE_FLOWERS_BLOOMING: u8 = 0x0C;
+const LEGACY_MODE_LASER: u8 = 0x0E;
+const LEGACY_MODE_PEAK_TURN: u8 = 0x0F;
+const LEGACY_MODE_INCLINED_RAIN: u8 = 0x10;
+const LEGACY_MODE_SNOW: u8 = 0x11;
+const LEGACY_MODE_METEOR: u8 = 0x12;
+const LEGACY_MODE_THROUGH_THE_SNOW: u8 = 0x13;
+
+const LEGACY_SPEED_MIN: u32 = 0x00;
+const LEGACY_SPEED_MAX: u32 = 0x05;
+const LEGACY_SPEED_MAX_SPECIAL: u32 = 0x04;
+const LEGACY_SPEED_DEFAULT: u32 = 0x04;
+const LEGACY_BRIGHTNESS_MIN: u32 = 0x00;
+const LEGACY_BRIGHTNESS_MAX: u32 = 0x04;
+const LEGACY_BRIGHTNESS_DEFAULT: u32 = 0x04;
+
+/// The colour options of a legacy effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyColors {
+    /// `MODE_COLORS_NONE`.
+    None,
+    /// `MODE_COLORS_PER_LED`.
+    PerLed,
+    /// `MODE_COLORS_PER_LED | MODE_COLORS_RANDOM`, which OpenRGB's integer
+    /// enum turns into 3, `MODE_COLORS_RANDOM`: both options are offered and
+    /// the initial colour mode is random.
+    PerLedOrRandom,
+}
+
+/// One effect of `RGBController_EpomakerController` (after "Off").
+struct LegacyEffect {
+    name: &'static str,
+    value: u8,
+    /// The fastest speed, `None` for effects without a speed.
+    speed_max: Option<u32>,
+    colors: LegacyColors,
+    directions: Directions,
+    automatic_save: bool,
+}
+
+const fn legacy(
+    name: &'static str,
+    value: u8,
+    speed_max: Option<u32>,
+    colors: LegacyColors,
+    directions: Directions,
+    automatic_save: bool,
+) -> LegacyEffect {
+    LegacyEffect {
+        name,
+        value,
+        speed_max,
+        colors,
+        directions,
+        automatic_save,
+    }
+}
+
+const LEGACY_EFFECTS: [LegacyEffect; 18] = [
+    legacy(
+        "Direct",
+        LEGACY_MODE_ALWAYS_ON,
+        None,
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        false,
+    ),
+    legacy(
+        "Breathing",
+        LEGACY_MODE_DYNAMIC_BREATHING,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLed,
+        Directions::None,
+        false,
+    ),
+    legacy(
+        "Spectrum Cycle",
+        LEGACY_MODE_SPECTRUM_CYCLE,
+        Some(LEGACY_SPEED_MAX_SPECIAL),
+        LegacyColors::None,
+        Directions::None,
+        false,
+    ),
+    legacy(
+        "Drift",
+        LEGACY_MODE_DRIFT,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::LeftRightUpDown,
+        false,
+    ),
+    legacy(
+        "Waves ripple",
+        LEGACY_MODE_WAVES_RIPPLE,
+        None,
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        false,
+    ),
+    legacy(
+        "Stars twinkle",
+        LEGACY_MODE_STARS_TWINKLE,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        false,
+    ),
+    legacy(
+        "Steady stream",
+        LEGACY_MODE_STEADY_STREAM,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::LeftRight,
+        false,
+    ),
+    legacy(
+        "Reactive",
+        LEGACY_MODE_SHADOWING,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Peaks rising one after another",
+        LEGACY_MODE_PEAKS_RISING,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Sine wave",
+        LEGACY_MODE_SINE_WAVE,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Caispring Surging",
+        LEGACY_MODE_CAISPRING_SURGING,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::LeftRight,
+        true,
+    ),
+    legacy(
+        "Flowers blooming",
+        LEGACY_MODE_FLOWERS_BLOOMING,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::LeftRight,
+        true,
+    ),
+    legacy(
+        "Laser",
+        LEGACY_MODE_LASER,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Peak turn",
+        LEGACY_MODE_PEAK_TURN,
+        Some(LEGACY_SPEED_MAX_SPECIAL),
+        LegacyColors::PerLedOrRandom,
+        Directions::LeftRight,
+        true,
+    ),
+    legacy(
+        "Inclined Rain",
+        LEGACY_MODE_INCLINED_RAIN,
+        Some(LEGACY_SPEED_MAX),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Snow",
+        LEGACY_MODE_SNOW,
+        Some(LEGACY_SPEED_MAX_SPECIAL),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Meteor",
+        LEGACY_MODE_METEOR,
+        Some(LEGACY_SPEED_MAX_SPECIAL),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+    legacy(
+        "Through the snow (non trace)",
+        LEGACY_MODE_THROUGH_THE_SNOW,
+        Some(LEGACY_SPEED_MAX_SPECIAL),
+        LegacyColors::PerLedOrRandom,
+        Directions::None,
+        true,
+    ),
+];
+
+/// The 19 modes of `RGBController_EpomakerController`.
+fn legacy_modes() -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Off", 0)];
+
+    for effect in &LEGACY_EFFECTS {
+        let mut mode = ModeInfo::new(effect.name, u32::from(effect.value)).with_brightness(
+            LEGACY_BRIGHTNESS_MIN,
+            LEGACY_BRIGHTNESS_MAX,
+            LEGACY_BRIGHTNESS_DEFAULT,
+        );
+
+        if let Some(speed_max) = effect.speed_max {
+            mode = mode.with_speed(LEGACY_SPEED_MIN, speed_max, LEGACY_SPEED_DEFAULT);
+        }
+
+        mode = match effect.colors {
+            LegacyColors::None => mode,
+            LegacyColors::PerLed => mode.with_per_led_colors(),
+            LegacyColors::PerLedOrRandom => mode
+                .with_per_led_colors()
+                .with_random_colors()
+                .with_color_mode(ColorMode::Random),
+        };
+        mode = effect.directions.apply(mode, Direction::Left);
+
+        if effect.automatic_save {
+            mode = mode.with_flags(ModeFlags::AUTOMATIC_SAVE);
+        }
+
+        modes.push(mode);
+    }
+
+    modes
+}
+
+/// The option byte `RGBController_EpomakerController::DeviceUpdateMode`
+/// sets for effect `value` and `direction`; `None` leaves the option as it
+/// was (a direction the effect does not have).
+fn legacy_option(value: u8, direction: Direction) -> Option<u8> {
+    match (value, direction) {
+        (LEGACY_MODE_DRIFT, Direction::Right) => Some(0x00),
+        (LEGACY_MODE_DRIFT, Direction::Left) => Some(0x10),
+        (LEGACY_MODE_DRIFT, Direction::Down) => Some(0x20),
+        (LEGACY_MODE_DRIFT, Direction::Up) => Some(0x30),
+        // zig-zag / return
+        (LEGACY_MODE_STEADY_STREAM, Direction::Left) => Some(0x00),
+        (LEGACY_MODE_STEADY_STREAM, Direction::Right) => Some(0x10),
+        // out / in
+        (LEGACY_MODE_CAISPRING_SURGING, Direction::Left) => Some(0x00),
+        (LEGACY_MODE_CAISPRING_SURGING, Direction::Right) => Some(0x10),
+        // right / left
+        (LEGACY_MODE_FLOWERS_BLOOMING, Direction::Right) => Some(0x00),
+        (LEGACY_MODE_FLOWERS_BLOOMING, Direction::Left) => Some(0x10),
+        // anti-clockwise / clockwise
+        (LEGACY_MODE_PEAK_TURN, Direction::Left) => Some(0x00),
+        (LEGACY_MODE_PEAK_TURN, Direction::Right) => Some(0x10),
+        (
+            LEGACY_MODE_DRIFT
+            | LEGACY_MODE_STEADY_STREAM
+            | LEGACY_MODE_CAISPRING_SURGING
+            | LEGACY_MODE_FLOWERS_BLOOMING
+            | LEGACY_MODE_PEAK_TURN,
+            _,
+        ) => None,
+        _ => Some(0x00),
+    }
+}
+
+// Akko 3068B Plus
+
+const AKKO_EFFECT_OFF: u32 = 0x00;
+const AKKO_EFFECT_STATIC: u32 = 0x01;
+const AKKO_EFFECT_BREATHING: u32 = 0x02;
+const AKKO_EFFECT_WAVE: u32 = 0x04;
+const AKKO_EFFECT_RIPPLE: u32 = 0x05;
+const AKKO_EFFECT_REACTIVE: u32 = 0x08;
+
+const AKKO_SPEED_MIN: u32 = 0x00;
+const AKKO_SPEED_MAX: u32 = 0x04;
+const AKKO_SPEED_DEFAULT: u32 = 0x00;
+const AKKO_BRIGHTNESS_MIN: u32 = 0x00;
+const AKKO_BRIGHTNESS_MAX: u32 = 0x04;
+const AKKO_BRIGHTNESS_DEFAULT: u32 = 0x03;
+
+/// The 6 modes of `RGBController_AkkoKeyboard`, seeded with the state the
+/// keyboard reported at detection.
+fn akko_modes(detected: Option<&LedParams>) -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u32, speed: bool| {
+        let mut mode = ModeInfo::new(name, value)
+            .with_flags(ModeFlags::AUTOMATIC_SAVE)
+            .with_brightness(
+                AKKO_BRIGHTNESS_MIN,
+                AKKO_BRIGHTNESS_MAX,
+                AKKO_BRIGHTNESS_DEFAULT,
+            )
+            .with_per_led_colors();
+
+        if speed {
+            mode = mode.with_speed(AKKO_SPEED_MIN, AKKO_SPEED_MAX, AKKO_SPEED_DEFAULT);
+        }
+
+        mode
+    };
+
+    let mut modes = vec![
+        ModeInfo::new("Off", AKKO_EFFECT_OFF).with_flags(ModeFlags::AUTOMATIC_SAVE),
+        effect("Static", AKKO_EFFECT_STATIC, false),
+        effect("Breathing", AKKO_EFFECT_BREATHING, true),
+        effect("Wave", AKKO_EFFECT_WAVE, true),
+        effect("Ripple", AKKO_EFFECT_RIPPLE, true),
+        effect("Reactive", AKKO_EFFECT_REACTIVE, true),
+    ];
+
+    if let Some(detected) = detected {
+        seed_active_mode(&mut modes, detected, &Profile::akko_b_series());
+    }
+
+    modes
+}
+
+// Skyloong GK68HE Pro
+
+const SKYLOONG_EFFECT_ALWAYS_ON: u8 = 0x01;
+const SKYLOONG_EFFECT_DYNAMIC_BREATHING: u8 = 0x02;
+const SKYLOONG_EFFECT_SPECTRUM_CYCLE: u8 = 0x03;
+const SKYLOONG_EFFECT_WAVE: u8 = 0x04;
+const SKYLOONG_EFFECT_RIPPLE: u8 = 0x05;
+const SKYLOONG_EFFECT_STARLIGHT: u8 = 0x06;
+const SKYLOONG_EFFECT_STREAM: u8 = 0x07;
+const SKYLOONG_EFFECT_SHADOW: u8 = 0x08;
+const SKYLOONG_EFFECT_MOUNTAIN_WAVE: u8 = 0x09;
+const SKYLOONG_EFFECT_SINE_WAVE: u8 = 0x0A;
+const SKYLOONG_EFFECT_COLOR_SPRING: u8 = 0x0B;
+const SKYLOONG_EFFECT_FLOWER_WAVE: u8 = 0x0C;
+const SKYLOONG_EFFECT_KILL_TWO_BIRDS: u8 = 0x0E;
+const SKYLOONG_EFFECT_CIRCLE_WAVE: u8 = 0x0F;
+const SKYLOONG_EFFECT_COLORFUL_CROSS: u8 = 0x10;
+const SKYLOONG_EFFECT_SNOW_FALL: u8 = 0x11;
+const SKYLOONG_EFFECT_METEOR: u8 = 0x12;
+const SKYLOONG_EFFECT_TRACELESS_SNOWSTEP: u8 = 0x13;
+
+const SKYLOONG_OPTION_USER_COLOR: u8 = 0x07;
+const SKYLOONG_OPTION_RAINBOW: u8 = 0x08;
+
+const SKYLOONG_SPEED_MIN: u32 = 0x00;
+const SKYLOONG_SPEED_MAX: u32 = 0x04;
+const SKYLOONG_SPEED_DEFAULT: u32 = 0x02;
+const SKYLOONG_BRIGHTNESS_MIN: u32 = 0x00;
+const SKYLOONG_BRIGHTNESS_MAX: u32 = 0x04;
+const SKYLOONG_BRIGHTNESS_DEFAULT: u32 = 0x04;
+
+/// How a GK68HE Pro effect takes its colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkyloongKind {
+    /// One mode colour, brightness only (Direct, Static).
+    Solid,
+    /// One mode colour, speed and brightness (Spectrum Cycle).
+    Cycle,
+    /// A mode colour or the rainbow, speed and brightness.
+    Rainbow(Directions),
+    /// The per-LED user picture of a layer (Custom Static Profile 1 to 5).
+    Custom,
+}
+
+/// One entry of `RGBController_SkyloongGK68HEPro`; the `mode_options`
+/// value is `option`.
+struct SkyloongEffect {
+    name: &'static str,
+    value: u8,
+    kind: SkyloongKind,
+    option: u8,
+}
+
+const fn skyloong(name: &'static str, value: u8, kind: SkyloongKind, option: u8) -> SkyloongEffect {
+    SkyloongEffect {
+        name,
+        value,
+        kind,
+        option,
+    }
+}
+
+const fn rainbow(name: &'static str, value: u8, directions: Directions) -> SkyloongEffect {
+    skyloong(
+        name,
+        value,
+        SkyloongKind::Rainbow(directions),
+        SKYLOONG_OPTION_RAINBOW,
+    )
+}
+
+const SKYLOONG_EFFECTS: [SkyloongEffect; 24] = [
+    skyloong(
+        "Direct",
+        GK68HE_PRO_EFFECT_DIRECT,
+        SkyloongKind::Solid,
+        GK68HE_PRO_OPTION_PATTERN_1,
+    ),
+    skyloong(
+        "Static",
+        SKYLOONG_EFFECT_ALWAYS_ON,
+        SkyloongKind::Solid,
+        SKYLOONG_OPTION_USER_COLOR,
+    ),
+    rainbow(
+        "Breathing",
+        SKYLOONG_EFFECT_DYNAMIC_BREATHING,
+        Directions::None,
+    ),
+    skyloong(
+        "Spectrum Cycle",
+        SKYLOONG_EFFECT_SPECTRUM_CYCLE,
+        SkyloongKind::Cycle,
+        SKYLOONG_OPTION_USER_COLOR,
+    ),
+    rainbow("Wave", SKYLOONG_EFFECT_WAVE, Directions::LeftRightUpDown),
+    rainbow("Ripple", SKYLOONG_EFFECT_RIPPLE, Directions::None),
+    rainbow("Starlight", SKYLOONG_EFFECT_STARLIGHT, Directions::None),
+    rainbow("Stream", SKYLOONG_EFFECT_STREAM, Directions::LeftRight),
+    rainbow("Reactive", SKYLOONG_EFFECT_SHADOW, Directions::None),
+    rainbow(
+        "Mountain Wave",
+        SKYLOONG_EFFECT_MOUNTAIN_WAVE,
+        Directions::None,
+    ),
+    rainbow("Sine Wave", SKYLOONG_EFFECT_SINE_WAVE, Directions::None),
+    rainbow(
+        "Color Spring",
+        SKYLOONG_EFFECT_COLOR_SPRING,
+        Directions::None,
+    ),
+    rainbow(
+        "Flower Wave",
+        SKYLOONG_EFFECT_FLOWER_WAVE,
+        Directions::LeftRight,
+    ),
+    skyloong(
+        "Custom Static Profile 1",
+        GK68HE_PRO_EFFECT_CUSTOM,
+        SkyloongKind::Custom,
+        0x00,
+    ),
+    skyloong(
+        "Custom Static Profile 2",
+        GK68HE_PRO_EFFECT_CUSTOM,
+        SkyloongKind::Custom,
+        0x10,
+    ),
+    skyloong(
+        "Custom Static Profile 3",
+        GK68HE_PRO_EFFECT_CUSTOM,
+        SkyloongKind::Custom,
+        0x20,
+    ),
+    skyloong(
+        "Custom Static Profile 4",
+        GK68HE_PRO_EFFECT_CUSTOM,
+        SkyloongKind::Custom,
+        0x30,
+    ),
+    skyloong(
+        "Custom Static Profile 5",
+        GK68HE_PRO_EFFECT_CUSTOM,
+        SkyloongKind::Custom,
+        0x40,
+    ),
+    rainbow(
+        "Kill Two Birds",
+        SKYLOONG_EFFECT_KILL_TWO_BIRDS,
+        Directions::None,
+    ),
+    rainbow(
+        "Circle Wave",
+        SKYLOONG_EFFECT_CIRCLE_WAVE,
+        Directions::LeftRight,
+    ),
+    rainbow(
+        "Colorful Cross",
+        SKYLOONG_EFFECT_COLORFUL_CROSS,
+        Directions::None,
+    ),
+    rainbow("Snow Fall", SKYLOONG_EFFECT_SNOW_FALL, Directions::None),
+    rainbow("Meteor", SKYLOONG_EFFECT_METEOR, Directions::None),
+    rainbow(
+        "Traceless Snowstep",
+        SKYLOONG_EFFECT_TRACELESS_SNOWSTEP,
+        Directions::None,
+    ),
+];
+
+/// The 24 modes of `RGBController_SkyloongGK68HEPro`, seeded with the state
+/// the keyboard reported at detection (`seed` colours every mode colour).
+fn skyloong_modes(detected: Option<&LedParams>) -> Vec<ModeInfo> {
+    let seed = detected.map_or(Rgb::BLACK, |params| params.color);
+    let mut modes = Vec::with_capacity(SKYLOONG_EFFECTS.len());
+
+    for effect in &SKYLOONG_EFFECTS {
+        let mode = ModeInfo::new(effect.name, u32::from(effect.value))
+            .with_flags(ModeFlags::AUTOMATIC_SAVE)
+            .with_brightness(
+                SKYLOONG_BRIGHTNESS_MIN,
+                SKYLOONG_BRIGHTNESS_MAX,
+                SKYLOONG_BRIGHTNESS_DEFAULT,
+            );
+        let speed = |mode: ModeInfo| {
+            mode.with_speed(
+                SKYLOONG_SPEED_MIN,
+                SKYLOONG_SPEED_MAX,
+                SKYLOONG_SPEED_DEFAULT,
+            )
+        };
+
+        let mode = match effect.kind {
+            SkyloongKind::Solid => mode.with_mode_colors(1, 1, &[seed]),
+            SkyloongKind::Cycle => speed(mode).with_mode_colors(1, 1, &[seed]),
+            SkyloongKind::Rainbow(directions) => directions.apply(
+                speed(mode)
+                    .with_random_colors()
+                    .with_mode_colors(1, 1, &[seed])
+                    .with_color_mode(ColorMode::Random),
+                Direction::Right,
+            ),
+            SkyloongKind::Custom => mode.with_per_led_colors(),
+        };
+
+        modes.push(mode);
+    }
+
+    if let Some(detected) = detected {
+        seed_active_mode(&mut modes, detected, &Profile::gk68he_pro());
+    }
+
+    modes
+}
+
+/// The mode list of a keyboard family; `detected` is the readback of the
+/// families that have one.
+fn mode_list(family: Family, detected: Option<&LedParams>) -> Vec<ModeInfo> {
+    match family {
+        Family::Legacy => legacy_modes(),
+        Family::Akko => akko_modes(detected),
+        Family::Gk68hePro => skyloong_modes(detected),
+    }
+}
+
+impl Royuan {
+    /// `RGBController_EpomakerController::DeviceUpdateMode` plus, for
+    /// per-LED colours, `DeviceUpdateLEDs`.
+    fn run_legacy_mode(
+        &mut self,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let value = byte(mode.value);
+
+        if let Some(option) = legacy_option(value, settings.direction) {
+            self.set_option(option);
+        }
+
+        self.set_dazzle(settings.color_mode == ColorMode::Random);
+        self.set_mode_state(value, byte(settings.speed), byte(settings.brightness))?;
+
+        if settings.color_mode == ColorMode::PerLed {
+            self.set_dazzle(false);
+            self.set_color(colors[0])?;
+        }
+
+        Ok(())
+    }
+
+    /// `RGBController_AkkoKeyboard::DeviceUpdateMode`, which ends with
+    /// `DeviceUpdateLEDs`.
+    fn run_akko_mode(
+        &mut self,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        self.set_mode_state(
+            byte(mode.value),
+            byte(settings.speed),
+            byte(settings.brightness),
+        )?;
+        self.set_color(colors[0])
+    }
+
+    /// `RGBController_SkyloongGK68HEPro::DeviceUpdateMode` plus, for the
+    /// custom profiles, `DeviceUpdateLEDs` (`SendCustomLayer`).
+    fn run_skyloong_mode(
+        &mut self,
+        effect: &SkyloongEffect,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let value = effect.value;
+        let speed = byte(settings.speed);
+        let brightness = byte(settings.brightness);
+        let random = settings.color_mode == ColorMode::Random;
+        let mode_specific = settings.color_mode == ColorMode::ModeSpecific;
+        let mut option = effect.option;
+
+        match effect.kind {
+            SkyloongKind::Rainbow(directions) if directions != Directions::None => {
+                // nibble by OpenRGB direction: left, right, up, down
+                let nibble: u8 = match settings.direction {
+                    Direction::Right => 0,
+                    Direction::Up => 3,
+                    Direction::Down => 2,
+                    _ => 1,
+                };
+
+                option = if random {
+                    SKYLOONG_OPTION_RAINBOW
+                } else {
+                    SKYLOONG_OPTION_USER_COLOR
+                } | (nibble << 4);
+            }
+            _ if random => option = SKYLOONG_OPTION_RAINBOW,
+            _ if mode_specific => option = SKYLOONG_OPTION_USER_COLOR,
+            _ => {}
+        }
+
+        self.set_option(option);
+        self.set_mode_state(value, speed, brightness)?;
+
+        let color = if mode_specific {
+            settings.colors.first().copied().unwrap_or(colors[0])
+        } else {
+            colors[0]
+        };
+        self.set_color(color)?;
+
+        if effect.kind == SkyloongKind::Custom {
+            // SendCustomLayer: the picture of the layer, then the effect
+            let slots = userpic_slots(colors);
+
+            self.send_user_pic(&slots, effect.option >> 4)?;
+            self.set_option(effect.option);
+            self.set_mode_state(value, speed, brightness)?;
+        }
+
+        Ok(())
+    }
+
+    /// The reported state, as `GET_LED_PARAMS` answers it.
+    fn params(&self) -> LedParams {
+        LedParams {
+            mode: self.mode,
+            speed: self.speed,
+            brightness: self.brightness,
+            option: self.option,
+            color: self.color,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Driver and device
 // ---------------------------------------------------------------------------
 
@@ -768,11 +1608,13 @@ impl Driver for RoyuanKeyboard {
                 "{path}: {} (state: mode 0x{:02x}, brightness {})",
                 info.name, royuan.mode, royuan.brightness
             ));
-            devices.push(Box::new(RoyuanDevice {
+            let detected = profile.supports_readback.then(|| royuan.params());
+            devices.push(Box::new(RoyuanDevice::new(
                 info,
                 royuan,
-                family: model.family,
-            }));
+                model.family,
+                detected,
+            )));
         }
 
         devices
@@ -831,11 +1673,62 @@ struct RoyuanDevice {
     info: DeviceInfo,
     royuan: Royuan,
     family: Family,
+    /// Built once at detection, from the reported state where there is one.
+    modes: Vec<ModeInfo>,
+}
+
+impl RoyuanDevice {
+    fn new(
+        info: DeviceInfo,
+        royuan: Royuan,
+        family: Family,
+        detected: Option<LedParams>,
+    ) -> RoyuanDevice {
+        RoyuanDevice {
+            info,
+            royuan,
+            family,
+            modes: mode_list(family, detected.as_ref()),
+        }
+    }
 }
 
 impl Device for RoyuanDevice {
     fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let led_count = self.info.led_count();
+        let mode = self.modes.get(index).cloned().ok_or_else(|| {
+            Error::unsupported(format!("{} has no mode number {index}", self.info.name))
+        })?;
+
+        if colors.len() != led_count {
+            return Err(Error::config(format!(
+                "{} takes {led_count} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        match self.family {
+            Family::Legacy => self.royuan.run_legacy_mode(&mode, settings, colors),
+            Family::Akko => self.royuan.run_akko_mode(&mode, settings, colors),
+            Family::Gk68hePro => {
+                self.royuan
+                    .run_skyloong_mode(&SKYLOONG_EFFECTS[index], settings, colors)
+            }
+        }
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
@@ -867,6 +1760,7 @@ impl Device for RoyuanDevice {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::collections::{HashSet, VecDeque};
     use std::path::PathBuf;
@@ -905,6 +1799,15 @@ mod tests {
     }
 
     fn device(family: Family, profile: Profile, leds: usize) -> (RoyuanDevice, Arc<Mutex<Wire>>) {
+        device_seen(family, profile, leds, None)
+    }
+
+    fn device_seen(
+        family: Family,
+        profile: Profile,
+        leds: usize,
+        detected: Option<LedParams>,
+    ) -> (RoyuanDevice, Arc<Mutex<Wire>>) {
         let (royuan, wire) = royuan(profile);
         let info = DeviceInfo {
             id: "hid:test".to_string(),
@@ -916,14 +1819,7 @@ mod tests {
             zones: vec![ZoneInfo::fixed("Keyboard", leds)],
         };
 
-        (
-            RoyuanDevice {
-                info,
-                royuan,
-                family,
-            },
-            wire,
-        )
+        (RoyuanDevice::new(info, royuan, family, detected), wire)
     }
 
     fn node(product_id: u16, interface: u8) -> HidDeviceInfo {
@@ -1315,5 +2211,687 @@ mod tests {
         }];
 
         assert_eq!(import_with(&akko, &nodes).unwrap().colors, [Rgb::BLACK]);
+    }
+
+    // -- lighting modes -----------------------------------------------------
+
+    /// Runs the mode called `name` with `choice`'s settings.
+    fn run_mode(device: &mut RoyuanDevice, name: &str, choice: ModeChoice, colors: &[Rgb]) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    fn choice(name: &str) -> ModeChoice {
+        ModeChoice::new(name)
+    }
+
+    /// The expected 65 byte report: `body` after the report id, then its
+    /// checksum.
+    fn report(kind: Checksum, body: &[u8]) -> Vec<u8> {
+        let mut buffer = vec![0u8; BUFFER_LENGTH];
+
+        buffer[1..1 + body.len()].copy_from_slice(body);
+        buffer[1 + body.len()] = checksum(kind, body);
+        buffer
+    }
+
+    fn reports(wire: &Arc<Mutex<Wire>>) -> Vec<Vec<u8>> {
+        wire.lock().unwrap().sent.clone()
+    }
+
+    fn seen(mode: u8, speed: u8, brightness: u8, color: Rgb) -> LedParams {
+        LedParams {
+            mode,
+            speed,
+            brightness,
+            option: 0,
+            color,
+        }
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let legacy = mode_list(Family::Legacy, None);
+        assert!(check_modes(&legacy).is_empty());
+        assert_eq!(legacy.len(), 19);
+
+        let reported = seen(0x04, 2, 3, Rgb::new(1, 2, 3));
+        for detected in [None, Some(&reported)] {
+            let akko = mode_list(Family::Akko, detected);
+            assert!(check_modes(&akko).is_empty(), "{:?}", check_modes(&akko));
+            assert_eq!(akko.len(), 6);
+
+            let skyloong = mode_list(Family::Gk68hePro, detected);
+            assert!(
+                check_modes(&skyloong).is_empty(),
+                "{:?}",
+                check_modes(&skyloong)
+            );
+            assert_eq!(skyloong.len(), 24);
+        }
+
+        // 19 + 6 + 24 across the three OpenRGB controllers
+        assert_eq!(19 + 6 + 24, 49);
+    }
+
+    #[test]
+    fn legacy_modes_follow_the_epomaker_controller() {
+        let modes = legacy_modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Off",
+                "Direct",
+                "Breathing",
+                "Spectrum Cycle",
+                "Drift",
+                "Waves ripple",
+                "Stars twinkle",
+                "Steady stream",
+                "Reactive",
+                "Peaks rising one after another",
+                "Sine wave",
+                "Caispring Surging",
+                "Flowers blooming",
+                "Laser",
+                "Peak turn",
+                "Inclined Rain",
+                "Snow",
+                "Meteor",
+                "Through the snow (non trace)",
+            ]
+        );
+
+        let off = &modes[0];
+        assert_eq!((off.value, off.flags), (0, ModeFlags::NONE));
+
+        // MODE_COLORS_PER_LED | MODE_COLORS_RANDOM is 3: random initially
+        let direct = &modes[1];
+        assert_eq!(direct.value, 1);
+        assert_eq!(direct.defaults.color_mode, ColorMode::Random);
+        assert_eq!(direct.color_modes(), [ColorMode::PerLed, ColorMode::Random]);
+        assert!(direct.has_brightness() && !direct.has_speed());
+        assert_eq!((direct.brightness_min, direct.brightness_max), (0, 4));
+        assert_eq!(direct.defaults.brightness, 4);
+        assert!(!direct.saves_automatically());
+
+        let breathing = &modes[2];
+        assert_eq!(breathing.color_modes(), [ColorMode::PerLed]);
+        assert_eq!(
+            (
+                breathing.speed_min,
+                breathing.speed_max,
+                breathing.defaults.speed
+            ),
+            (0, 5, 4)
+        );
+
+        let cycle = &modes[3];
+        assert_eq!(cycle.color_modes(), [ColorMode::None]);
+        assert_eq!(cycle.speed_max, 4);
+
+        let drift = &modes[4];
+        assert_eq!(
+            drift.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert_eq!(drift.defaults.direction, Direction::Left);
+
+        assert_eq!(modes[7].directions(), [Direction::Left, Direction::Right]);
+        assert!(!modes[7].saves_automatically());
+        assert!(modes[8].saves_automatically());
+        assert_eq!(modes[8].value, 0x08);
+        assert_eq!(modes[12].value, 0x0C);
+        // 0x0D is not used; Laser is 0x0E
+        assert_eq!(modes[13].value, 0x0E);
+        assert_eq!(modes[14].speed_max, 4);
+        assert_eq!(modes[18].value, 0x13);
+        assert!(modes[5].speed_max == 0 && !modes[5].has_speed());
+        assert!(modes.iter().all(|mode| !mode.requires_entire_device()));
+    }
+
+    #[test]
+    fn akko_modes_take_the_reported_state() {
+        let plain = akko_modes(None);
+        let names: Vec<&str> = plain.iter().map(|mode| mode.name.as_str()).collect();
+        let values: Vec<u32> = plain.iter().map(|mode| mode.value).collect();
+
+        assert_eq!(
+            names,
+            ["Off", "Static", "Breathing", "Wave", "Ripple", "Reactive"]
+        );
+        assert_eq!(values, [0, 1, 2, 4, 5, 8]);
+        assert!(plain.iter().all(|mode| mode.saves_automatically()));
+        assert_eq!(plain[0].color_modes(), [ColorMode::None]);
+        assert_eq!(plain[1].color_modes(), [ColorMode::PerLed]);
+        assert!(!plain[1].has_speed() && plain[1].has_brightness());
+        assert_eq!(
+            (
+                plain[2].speed_min,
+                plain[2].speed_max,
+                plain[2].defaults.speed
+            ),
+            (0, 4, 0)
+        );
+        assert_eq!(plain[2].defaults.brightness, 3);
+
+        // Breathing is active: it takes speed 3 and brightness 1
+        let breathing = akko_modes(Some(&seen(0x02, 3, 1, Rgb::WHITE)));
+        assert_eq!(breathing[2].defaults.speed, 3);
+        assert_eq!(breathing[2].defaults.brightness, 1);
+        assert_eq!(breathing[3].defaults.brightness, 3);
+
+        // A dark keyboard (brightness 0) lights at the default
+        let dark = akko_modes(Some(&seen(0x01, 0, 0, Rgb::WHITE)));
+        assert_eq!(dark[1].defaults.brightness, 3);
+
+        // An unknown effect leaves the first mode (Off, no parameters)
+        let unknown = akko_modes(Some(&seen(0x7F, 2, 1, Rgb::WHITE)));
+        assert_eq!(unknown, plain);
+    }
+
+    #[test]
+    fn skyloong_modes_follow_the_gk68he_controller() {
+        let seed = Rgb::new(10, 20, 30);
+        let modes = skyloong_modes(Some(&seen(0x15, 1, 2, seed)));
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Spectrum Cycle",
+                "Wave",
+                "Ripple",
+                "Starlight",
+                "Stream",
+                "Reactive",
+                "Mountain Wave",
+                "Sine Wave",
+                "Color Spring",
+                "Flower Wave",
+                "Custom Static Profile 1",
+                "Custom Static Profile 2",
+                "Custom Static Profile 3",
+                "Custom Static Profile 4",
+                "Custom Static Profile 5",
+                "Kill Two Birds",
+                "Circle Wave",
+                "Colorful Cross",
+                "Snow Fall",
+                "Meteor",
+                "Traceless Snowstep",
+            ]
+        );
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+
+        // Direct is active: reported brightness 2; every mode colour is the
+        // reported colour
+        assert_eq!(modes[0].value, 0x15);
+        assert_eq!(modes[0].defaults.brightness, 2);
+        assert_eq!(modes[1].defaults.brightness, 4);
+        assert_eq!(modes[0].defaults.colors, [seed]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((modes[0].colors_min, modes[0].colors_max), (1, 1));
+        assert!(modes[1].defaults.colors == [seed] && !modes[1].has_speed());
+
+        let wave = &modes[4];
+        assert_eq!(wave.value, 0x04);
+        assert_eq!(wave.defaults.color_mode, ColorMode::Random);
+        assert_eq!(
+            wave.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert_eq!(wave.directions().len(), 4);
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (0, 4, 2)
+        );
+        assert_eq!(modes[7].directions(), [Direction::Left, Direction::Right]);
+        assert!(modes[3].directions().is_empty() && modes[3].has_speed());
+        assert_eq!(modes[3].color_modes(), [ColorMode::ModeSpecific]);
+        assert_eq!(modes[8].value, 0x08);
+
+        for custom in &modes[13..18] {
+            assert_eq!(custom.value, 0x0D);
+            assert_eq!(custom.color_modes(), [ColorMode::PerLed]);
+            assert!(custom.has_brightness() && !custom.has_speed());
+        }
+        assert_eq!(modes[18].value, 0x0E);
+        assert_eq!(modes[23].value, 0x13);
+
+        // The custom effect is the first one with value 0x0D: profile 1
+        let custom = skyloong_modes(Some(&seen(0x0D, 3, 1, seed)));
+        assert_eq!(custom[13].defaults.brightness, 1);
+        assert_eq!(custom[14].defaults.brightness, 4);
+    }
+
+    #[test]
+    fn legacy_drift_with_random_colours_sends_one_report() {
+        let (mut device, wire) = device(Family::Legacy, Profile::epomaker_legacy(), 1);
+        let mut drift = choice("Drift");
+        drift.speed = Some(5);
+        drift.brightness = Some(2);
+        drift.direction = Some(Direction::Up);
+        drift.color_mode = Some(ColorMode::Random);
+
+        run_mode(&mut device, "Drift", drift, &[Rgb::new(9, 9, 9)]);
+
+        // option 0x30 (up) | dazzle 0x08; no colour update for random
+        assert_eq!(
+            reports(&wire),
+            [report(
+                Checksum::NextPowerOfTwo,
+                &[0x07, 0x04, 5, 2, 0x38, 0, 0, 0]
+            )]
+        );
+    }
+
+    #[test]
+    fn legacy_per_led_mode_sends_the_mode_then_the_colour() {
+        let (mut device, wire) = device(Family::Legacy, Profile::epomaker_legacy(), 1);
+        let mut breathing = choice("Breathing");
+        breathing.speed = Some(3);
+        breathing.brightness = Some(2);
+
+        run_mode(&mut device, "Breathing", breathing, &[Rgb::new(10, 20, 30)]);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                // SetMode with the colour the controller still holds
+                report(Checksum::NextPowerOfTwo, &[0x07, 0x02, 3, 2, 0x07, 0, 0, 0]),
+                // DeviceUpdateLEDs: dazzle off, colour
+                report(
+                    Checksum::NextPowerOfTwo,
+                    &[0x07, 0x02, 3, 2, 0x07, 10, 20, 30]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_directions_pick_the_option_nibble() {
+        let cases = [
+            ("Drift", Direction::Right, 0x00),
+            ("Drift", Direction::Left, 0x10),
+            ("Drift", Direction::Down, 0x20),
+            ("Drift", Direction::Up, 0x30),
+            ("Steady stream", Direction::Left, 0x00),
+            ("Steady stream", Direction::Right, 0x10),
+            ("Caispring Surging", Direction::Left, 0x00),
+            ("Caispring Surging", Direction::Right, 0x10),
+            ("Flowers blooming", Direction::Right, 0x00),
+            ("Flowers blooming", Direction::Left, 0x10),
+            ("Peak turn", Direction::Left, 0x00),
+            ("Peak turn", Direction::Right, 0x10),
+            ("Laser", Direction::Left, 0x00),
+        ];
+
+        for (name, direction, option) in cases {
+            let (mut device, wire) = device(Family::Legacy, Profile::epomaker_legacy(), 1);
+            let mut request = choice(name);
+            request.direction = Some(direction);
+            request.color_mode = Some(ColorMode::Random);
+
+            run_mode(&mut device, name, request, &[Rgb::BLACK]);
+
+            let sent = reports(&wire);
+            assert_eq!(sent.len(), 1, "{name}");
+            // option nibble | dazzle 0x08
+            assert_eq!(sent[0][5], option | 0x08, "{name} {direction}");
+        }
+
+        assert_eq!(legacy_option(LEGACY_MODE_DRIFT, Direction::UpLeft), None);
+        assert_eq!(legacy_option(LEGACY_MODE_SNOW, Direction::Right), Some(0));
+    }
+
+    #[test]
+    fn legacy_off_and_colourless_modes() {
+        let (mut device, wire) = device(Family::Legacy, Profile::epomaker_legacy(), 1);
+
+        run_mode(&mut device, "Off", choice("Off"), &[Rgb::WHITE]);
+        run_mode(
+            &mut device,
+            "Spectrum Cycle",
+            choice("Spectrum Cycle"),
+            &[Rgb::WHITE],
+        );
+
+        // Off: mode 0, no speed, no brightness; Spectrum Cycle: default
+        // speed 4 and brightness 4
+        assert_eq!(
+            reports(&wire),
+            [
+                report(Checksum::NextPowerOfTwo, &[0x07, 0x00, 0, 0, 0x07, 0, 0, 0]),
+                report(Checksum::NextPowerOfTwo, &[0x07, 0x03, 4, 4, 0x07, 0, 0, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_out_of_range_choices_are_clamped_by_the_mode() {
+        let (mut device, wire) = device(Family::Legacy, Profile::epomaker_legacy(), 1);
+        let mut peak = choice("Peak turn");
+        peak.speed = Some(9);
+        peak.brightness = Some(9);
+        peak.color_mode = Some(ColorMode::Random);
+
+        run_mode(&mut device, "Peak turn", peak, &[Rgb::BLACK]);
+
+        // speed 4 (this effect's fastest), brightness 4
+        assert_eq!(&reports(&wire)[0][2..5], &[0x0F, 4, 4]);
+    }
+
+    #[test]
+    fn akko_mode_sends_the_mode_then_the_colour() {
+        let (mut device, wire) = device(Family::Akko, Profile::akko_b_series(), 1);
+        let mut breathing = choice("Breathing");
+        breathing.speed = Some(1);
+        breathing.brightness = Some(2);
+
+        run_mode(&mut device, "Breathing", breathing, &[Rgb::new(1, 2, 3)]);
+        run_mode(&mut device, "Off", choice("Off"), &[Rgb::new(4, 5, 6)]);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                // speed byte counts backwards: 4 - 1
+                report(Checksum::OnesComplement, &[0x07, 0x02, 3, 2, 0x08, 0, 0, 0]),
+                report(Checksum::OnesComplement, &[0x07, 0x02, 3, 2, 0x08, 1, 2, 3]),
+                // Off: mode 0, speed 0 (byte 4), brightness 0
+                report(Checksum::OnesComplement, &[0x07, 0x00, 4, 0, 0x08, 1, 2, 3]),
+                report(Checksum::OnesComplement, &[0x07, 0x00, 4, 0, 0x08, 4, 5, 6]),
+            ]
+        );
+    }
+
+    #[test]
+    fn akko_static_uses_the_default_brightness() {
+        let (mut device, wire) = device(Family::Akko, Profile::akko_b_series(), 1);
+
+        run_mode(
+            &mut device,
+            "Static",
+            choice("Static"),
+            &[Rgb::new(0, 0, 255)],
+        );
+
+        let sent = reports(&wire);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[1],
+            report(
+                Checksum::OnesComplement,
+                &[0x07, 0x01, 4, 3, 0x08, 0, 0, 255]
+            )
+        );
+        assert_eq!(
+            &sent[1][..10],
+            &[0x00, 0x07, 0x01, 0x04, 0x03, 0x08, 0, 0, 255, 0xE9]
+        );
+    }
+
+    #[test]
+    fn skyloong_rainbow_wave_sends_option_with_direction() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let mut wave = choice("Wave");
+        wave.direction = Some(Direction::Left);
+        wave.brightness = Some(3);
+
+        // Random is the initial colour mode; the colour sent is colors[0]
+        let mut colors = vec![Rgb::BLACK; 67];
+        colors[0] = Rgb::new(5, 6, 7);
+        run_mode(&mut device, "Wave", wave, &colors);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                // rainbow 0x08 | left nibble 1 << 4; speed 4 - 2
+                report(Checksum::OnesComplement, &[0x07, 0x04, 2, 3, 0x18, 0, 0, 0]),
+                report(Checksum::OnesComplement, &[0x07, 0x04, 2, 3, 0x18, 5, 6, 7]),
+            ]
+        );
+    }
+
+    #[test]
+    fn skyloong_mode_colour_and_vertical_direction() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let mut wave = choice("Wave");
+        wave.direction = Some(Direction::Up);
+        wave.color_mode = Some(ColorMode::ModeSpecific);
+        wave.colors = Some(vec![Rgb::new(9, 8, 7)]);
+        wave.speed = Some(4);
+
+        run_mode(&mut device, "Wave", wave, &[Rgb::new(1, 1, 1); 67]);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                // user colour 0x07 | up nibble 3 << 4; speed 4 - 4
+                report(Checksum::OnesComplement, &[0x07, 0x04, 0, 4, 0x37, 0, 0, 0]),
+                report(Checksum::OnesComplement, &[0x07, 0x04, 0, 4, 0x37, 9, 8, 7]),
+            ]
+        );
+
+        // Right and down nibbles
+        for (direction, option) in [(Direction::Right, 0x07), (Direction::Down, 0x27)] {
+            let (mut device, wire) =
+                device_seen(Family::Gk68hePro, Profile::gk68he_pro(), 67, None);
+            let mut other = choice("Wave");
+            other.direction = Some(direction);
+            other.color_mode = Some(ColorMode::ModeSpecific);
+
+            run_mode(&mut device, "Wave", other, &[Rgb::BLACK; 67]);
+
+            assert_eq!(reports(&wire)[0][5], option);
+        }
+    }
+
+    #[test]
+    fn skyloong_direct_runs_the_direct_effect_with_its_mode_colour() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let mut direct = choice("Direct");
+        direct.brightness = Some(2);
+        direct.colors = Some(vec![Rgb::new(3, 2, 1)]);
+
+        run_mode(&mut device, "Direct", direct, &[Rgb::new(9, 9, 9); 67]);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                // user colour option 0x07, speed 4 - 0
+                report(Checksum::OnesComplement, &[0x07, 0x15, 4, 2, 0x07, 0, 0, 0]),
+                // SetMode's direct colour (the previous one), then SetColor's
+                report(Checksum::OnesComplement, &[0x0E, 0, 0, 0, 0, 0, 0]),
+                report(Checksum::OnesComplement, &[0x0E, 3, 2, 1, 0, 0, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn skyloong_static_overrides_the_option() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let mut solid = choice("Static");
+        solid.colors = Some(vec![Rgb::new(0, 9, 0)]);
+
+        run_mode(&mut device, "Static", solid, &[Rgb::BLACK; 67]);
+
+        assert_eq!(
+            reports(&wire),
+            [
+                report(Checksum::OnesComplement, &[0x07, 0x01, 4, 4, 0x07, 0, 0, 0]),
+                report(Checksum::OnesComplement, &[0x07, 0x01, 4, 4, 0x07, 0, 9, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn skyloong_custom_profile_writes_the_layer() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let mut colors = vec![Rgb::BLACK; 67];
+        colors[0] = Rgb::new(1, 2, 3); // Escape: slot 0
+        colors[14] = Rgb::new(4, 5, 6); // Tab: slot 1
+
+        run_mode(
+            &mut device,
+            "Custom Static Profile 3",
+            choice("Custom Static Profile 3"),
+            &colors,
+        );
+
+        let sent = reports(&wire);
+        assert_eq!(sent.len(), 10);
+
+        // DeviceUpdateMode: SetMode, SetColor(colors[0]), pattern 3 option
+        assert_eq!(
+            sent[0],
+            report(Checksum::OnesComplement, &[0x07, 0x0D, 4, 4, 0x20, 0, 0, 0])
+        );
+        assert_eq!(
+            sent[1],
+            report(Checksum::OnesComplement, &[0x07, 0x0D, 4, 4, 0x20, 1, 2, 3])
+        );
+
+        // DeviceUpdateLEDs: the picture of layer 2, then the effect again
+        for (frame, user_pic) in sent[2..9].iter().enumerate() {
+            assert_eq!(
+                &user_pic[1..8],
+                &[
+                    0x0C,
+                    2,
+                    0xFF,
+                    frame as u8,
+                    if frame == 6 { 42 } else { 56 },
+                    if frame == 6 { 1 } else { 0 },
+                    0
+                ]
+            );
+        }
+        assert_eq!(&sent[2][9..15], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            sent[9],
+            report(Checksum::OnesComplement, &[0x07, 0x0D, 4, 4, 0x20, 1, 2, 3])
+        );
+
+        // Profile 5 uses layer 4
+        let (mut device, wire) = device_seen(Family::Gk68hePro, Profile::gk68he_pro(), 67, None);
+        run_mode(
+            &mut device,
+            "Custom Static Profile 5",
+            choice("Custom Static Profile 5"),
+            &colors,
+        );
+        assert_eq!(reports(&wire)[2][2], 4);
+        assert_eq!(reports(&wire)[9][5], 0x40);
+    }
+
+    /// `SET_LED_PARAMS` reports without the fields that follow the last
+    /// mode: speed, brightness and the checksum over them (the keyboard
+    /// keeps those itself, so a new process reads them back at detection),
+    /// and without the colour of the custom layer effect, which ignores it.
+    fn colour_path_of(wire: &Arc<Mutex<Wire>>) -> Vec<Vec<u8>> {
+        reports(wire)
+            .into_iter()
+            .map(|mut report| {
+                if report[1] == COMMAND_SET_LED_PARAMS {
+                    report[3] = 0;
+                    report[4] = 0;
+                    if report[2] == GK68HE_PRO_EFFECT_CUSTOM {
+                        report[6..9].fill(0);
+                    }
+                    report[9] = 0;
+                }
+                report
+            })
+            .collect()
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let families = [
+            (Family::Legacy, Profile::epomaker_legacy(), 1),
+            (Family::Akko, Profile::akko_b_series(), 1),
+            (Family::Gk68hePro, Profile::gk68he_pro(), 67),
+        ];
+        let mut checked = 0;
+
+        for (family, profile, leds) in families {
+            let uniform = vec![Rgb::new(10, 20, 30); leds];
+            // Different colours take the GK68HE Pro's user picture path
+            let mixed: Vec<Rgb> = (0..leds).map(|led| Rgb::new(led as u8, 7, 9)).collect();
+            let (probe, _) = device(family, profile, leds);
+            let modes = probe.modes();
+
+            for colors in [&uniform, &mixed] {
+                let (mut fresh, fresh_wire) = device(family, profile, leds);
+                fresh.set_colors(colors).unwrap();
+                let expected = colour_path_of(&fresh_wire);
+
+                for (index, mode) in modes.iter().enumerate() {
+                    let (mut device, wire) = device(family, profile, leds);
+                    let settings = mode.settings(&choice(&mode.name));
+
+                    device.set_mode(index, &settings, colors).unwrap();
+                    wire.lock().unwrap().sent.clear();
+                    device.set_colors(colors).unwrap();
+
+                    assert_eq!(
+                        colour_path_of(&wire),
+                        expected,
+                        "{family:?} / {}",
+                        mode.name
+                    );
+                    checked += 1;
+                }
+            }
+        }
+
+        // 19 + 6 + 24 modes, two colour sets each
+        assert_eq!(checked, 2 * 49);
+    }
+
+    #[test]
+    fn mode_errors_send_nothing() {
+        let (mut device, wire) = device(Family::Gk68hePro, Profile::gk68he_pro(), 67);
+        let settings = device.modes()[0].settings(&choice("Direct"));
+
+        assert!(device.set_mode(99, &settings, &[Rgb::BLACK; 67]).is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::BLACK]).is_err());
+        assert!(reports(&wire).is_empty());
+
+        assert!(device.zone_modes(0).is_empty());
+        assert!(device
+            .set_zone_mode(0, 0, &settings, &[Rgb::BLACK; 67])
+            .is_err());
+    }
+
+    #[test]
+    fn detected_state_reaches_the_device_modes() {
+        let (device, _wire) = device_seen(
+            Family::Akko,
+            Profile::akko_b_series(),
+            1,
+            Some(seen(0x08, 2, 1, Rgb::WHITE)),
+        );
+        let modes = device.modes();
+
+        assert_eq!(modes, device.modes());
+        assert_eq!(modes[5].name, "Reactive");
+        assert_eq!(modes[5].defaults.speed, 2);
+        assert_eq!(modes[5].defaults.brightness, 1);
     }
 }

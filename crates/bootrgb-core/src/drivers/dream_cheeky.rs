@@ -15,6 +15,10 @@
 //! The device takes 6-bit colour values: each channel is `c >> 2`, plus
 //! one for 255 so that the maximum 64 is reachable. There is no save
 //! command.
+//!
+//! Lighting modes: OpenRGB has "Direct" only, which shows the colour as
+//! `set_colors` does (so the initialisation packets precede the first
+//! colour here too).
 
 use std::collections::HashSet;
 use std::io;
@@ -24,6 +28,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x1D34;
@@ -45,6 +50,11 @@ const INIT_PACKETS: [[u8; PACKET_LEN]; 4] = [
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(DreamCheeky)]
+}
+
+/// OpenRGB's mode list: "Direct" only.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 fn is_supported(info: &HidDeviceInfo) -> bool {
@@ -207,12 +217,33 @@ impl Device for DreamCheekyDevice {
         show(&mut self.io, &mut self.initialized, *color)
             .map_err(|err| Error::io(format!("writing the colour to {NAME}"), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's `DeviceUpdateMode` has nothing else to do for "Direct"
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -304,5 +335,17 @@ mod tests {
         assert_eq!(config.id, "hid:1d34:0004:usb-0000:0d:00.0-6");
         assert_eq!(config.colors, vec![Rgb::new(0, 255, 0)]);
         assert!(import_with(&controllers[1], &node).is_none());
+    }
+
+    #[test]
+    fn has_only_the_direct_mode() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 }

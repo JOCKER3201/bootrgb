@@ -22,8 +22,26 @@
 //! `AllowRemoteControl(1)` and `(3)` (`[0x00, 0x41, type]`) before the
 //! colours; OpenRGB sends them when it selects Direct at detection time.
 //!
-//! Never sent: `SaveMode` `[0x00, 0x50, 0x55]` and the Claymore mode
-//! sequence that ends with it.
+//! Modes (OpenRGB `RGBController_AuraTUFKeyboard`): Direct, Static,
+//! Breathing, Spectrum Cycle and Rainbow Wave on every model, plus Reactive,
+//! Ripple, Starry Night, Quicksand, Current and Rain Drop on per-key
+//! keyboards; the speed range depends on the model. The Claymore has its
+//! own ten, all `MODE_FLAG_AUTOMATIC_SAVE`. `DeviceUpdateMode` sends one
+//! `UpdateDevice` report `[0x00, 0x51, 0x2C, mode, 0x00, speed, 25 x
+//! brightness, colour mode, direction, colours...]` (layouts per model as
+//! in OpenRGB: K1 wave, Scope II / Azoth / Scope NX rainbow, ripple and
+//! quicksand in two or three reports, Claymore `[0x00, 0x51, 0x2C, 0x00,
+//! 0x00, mode, speed, flags + direction, 0xFF, 0xFF, lightness, colours]`
+//! preceded by `[0x00, 0x51, 0x91, ...]` for Quicksand). Every report gets
+//! the drain and the 20 ms read. The Claymore wraps it in
+//! `AllowRemoteControl(1)`, ..., `UpdateMode` `[0x00, 0x51, 0x28, 0x00,
+//! 0x00, mode]` and `AllowRemoteControl(0)`. Direct does what the colours
+//! do.
+//!
+//! Never sent: `SaveMode` `[0x00, 0x50, 0x55]`, also not where OpenRGB's
+//! Claymore `DeviceUpdateMode` sends it between `UpdateMode` and
+//! `AllowRemoteControl(0)`. OpenRGB's `MODE_FLAG_MANUAL_SAVE` on the other
+//! models' effects is not ported.
 
 use std::fs;
 use std::path::Path;
@@ -34,11 +52,13 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::tuf_layouts::{self, TufLayout};
 use super::{
-    detect_nodes, device_info, drain, import_hid, ip, open, query, write, Entry, Transport,
+    detect_nodes, device_info, drain, import_hid, ip, no_such_mode, open, query, write, Entry,
+    Transport,
 };
 
 const NAME: &str = "asus_aura_usb_tuf_keyboard";
@@ -72,6 +92,25 @@ const PID_TUF_K3_GEN_II: u16 = 0x1B30;
 const PID_TUF_K5: u16 = 0x1899;
 const PID_TUF_K7: u16 = 0x18AA;
 const PID_TUF_K3_GEN_II_MIKU: u16 = 0x1C5E;
+
+// OpenRGB `AURA_KEYBOARD_MODE_*`.
+const MODE_STATIC: u32 = 0;
+const MODE_BREATHING: u32 = 1;
+const MODE_COLOR_CYCLE: u32 = 2;
+const MODE_REACTIVE: u32 = 3;
+const MODE_WAVE: u32 = 4;
+const MODE_RIPPLE: u32 = 5;
+const MODE_STARRY_NIGHT: u32 = 6;
+const MODE_QUICKSAND: u32 = 7;
+const MODE_CURRENT: u32 = 8;
+const MODE_RAIN_DROP: u32 = 9;
+const MODE_DIRECT: u32 = 15;
+
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 4;
+const BRIGHTNESS_DEFAULT: u32 = 4;
+const CLAYMORE_SPEED_MIN: u32 = 254;
+const CLAYMORE_SPEED_MAX: u32 = 0;
 
 const LAYOUT_UK: u8 = 4;
 const LAYOUT_US: u8 = 17;
@@ -218,6 +257,394 @@ fn claymore_layout(release: u16) -> u8 {
     }
 }
 
+/// OpenRGB's `AURA_KEYBOARD_SPEED_MIN`, `_MAX` and `_DEFAULT` per model.
+fn speed_range(pid: u16) -> (u32, u32, u32) {
+    match pid {
+        PID_TUF_K1 => (0, 2, 1),
+        PID_AZOTH_USB
+        | PID_AZOTH_2_4
+        | PID_FALCHION_WIRED
+        | PID_FALCHION_WIRELESS
+        | PID_STRIX_FLARE_II
+        | PID_STRIX_FLARE_II_ANIMATE
+        | PID_STRIX_SCOPE_RX
+        | PID_STRIX_SCOPE_RX_EVA_02
+        | PID_STRIX_SCOPE
+        | PID_STRIX_SCOPE_NX_2_4
+        | PID_STRIX_SCOPE_NX_USB
+        | PID_STRIX_SCOPE_II
+        | PID_STRIX_SCOPE_II_RX
+        | PID_STRIX_SCOPE_II_96_WIRELESS
+        | PID_STRIX_SCOPE_II_96_RX_WIRELESS
+        | PID_TUF_K5 => (255, 0, 30),
+        // Strix Flare (all three), K3, K7, K3 Gen II (MIKU) and the rest.
+        _ => (15, 0, 8),
+    }
+}
+
+/// The modes of `RGBController_AuraTUFKeyboard` for every model but the
+/// Claymore.
+fn keyboard_modes(pid: u16) -> Vec<ModeInfo> {
+    let per_led = is_per_led(pid);
+    let (min, max, default) = speed_range(pid);
+    let black = |count: usize| vec![Rgb::BLACK; count];
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_DEFAULT);
+    let effect = |name: &str, value: u32| {
+        brightness(ModeInfo::new(name, value).with_speed(min, max, default))
+    };
+    // Per-key effects with their own or random colours.
+    let colored = |name: &str, value: u32, colors_max: usize, defaults: usize| {
+        effect(name, value)
+            .with_mode_colors(1, colors_max, &black(defaults))
+            .with_random_colors()
+    };
+
+    let mut breathing = effect("Breathing", MODE_BREATHING).with_mode_colors(1, 2, &black(1));
+    if per_led {
+        breathing = breathing.with_random_colors();
+    }
+
+    let mut wave_directions = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_HV;
+    if per_led {
+        wave_directions |= ModeFlags::DIRECTION_UD;
+    }
+    let (wave_min, wave_max) = if per_led { (1, 7) } else { (5, 5) };
+
+    let mut modes = vec![
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+        brightness(ModeInfo::new("Static", MODE_STATIC).with_mode_colors(1, 1, &black(1))),
+        breathing,
+        effect("Spectrum Cycle", MODE_COLOR_CYCLE),
+        effect("Rainbow Wave", MODE_WAVE)
+            .with_mode_colors(wave_min, wave_max, &black(wave_max))
+            .with_directions(wave_directions, Direction::Left),
+    ];
+
+    if per_led {
+        modes.extend([
+            colored("Reactive", MODE_REACTIVE, 2, 1),
+            colored("Ripple", MODE_RIPPLE, 8, 7),
+            colored("Starry Night", MODE_STARRY_NIGHT, 3, 1),
+            effect("Quicksand", MODE_QUICKSAND)
+                .with_mode_colors(6, 6, &black(6))
+                .with_random_colors()
+                .with_directions(ModeFlags::DIRECTION_UD, Direction::Down),
+            colored("Current", MODE_CURRENT, 3, 1),
+            colored("Rain Drop", MODE_RAIN_DROP, 3, 1),
+        ]);
+    }
+
+    modes
+}
+
+/// The modes of the Claymore (`RGBController_AuraTUFKeyboard`, Claymore
+/// branch). The firmware stores every effect change.
+fn claymore_modes() -> Vec<ModeInfo> {
+    let black = |count: usize| vec![Rgb::BLACK; count];
+    let effect = |name: &str, value: u32, speed: u32| {
+        ModeInfo::new(name, value)
+            .with_speed(CLAYMORE_SPEED_MIN, CLAYMORE_SPEED_MAX, speed)
+            .with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+    let waves = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD;
+
+    vec![
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+        ModeInfo::new("Static", MODE_STATIC)
+            .with_mode_colors(1, 1, &black(1))
+            .with_flags(ModeFlags::AUTOMATIC_SAVE),
+        effect("Breathing", MODE_BREATHING, 107).with_mode_colors(1, 2, &black(2)),
+        effect("Spectrum Cycle", MODE_COLOR_CYCLE, 121),
+        effect("Reactive", MODE_REACTIVE, 56)
+            .with_mode_colors(1, 2, &black(2))
+            .with_random_colors(),
+        effect("Rainbow Wave", MODE_WAVE, 50).with_directions(waves, Direction::Left),
+        effect("Color Wave", MODE_WAVE, 50)
+            .with_mode_colors(1, 2, &black(2))
+            .with_directions(waves, Direction::Left),
+        effect("Ripple", MODE_RIPPLE, 108)
+            .with_mode_colors(1, 2, &black(2))
+            .with_random_colors(),
+        effect("Starry Night", MODE_STARRY_NIGHT, 54)
+            .with_mode_colors(1, 2, &black(2))
+            .with_random_colors(),
+        // OpenRGB sets the direction to Down without offering directions.
+        effect("Quicksand", MODE_QUICKSAND, 103)
+            .with_mode_colors(6, 6, &black(6))
+            .with_random_colors()
+            .with_directions(ModeFlags::NONE, Direction::Down),
+    ]
+}
+
+/// The arguments of OpenRGB's `UpdateDevice`.
+struct Update<'a> {
+    mode: u8,
+    colors: &'a [Rgb],
+    direction: u8,
+    color_mode: u8,
+    speed: u8,
+    brightness: u8,
+}
+
+/// OpenRGB's `direction_map[0]` (Left, Right, Up, Down, Horizontal,
+/// Vertical) and `direction_map[1]` (Claymore).
+fn keyboard_direction(direction: Direction, claymore: bool) -> u8 {
+    let index = direction.openrgb_value() as usize;
+    let map: [u8; 6] = if claymore {
+        [0, 4, 6, 2, 0xFF, 0xFF]
+    } else {
+        [4, 0, 6, 2, 8, 1]
+    };
+    map.get(index).copied().unwrap_or(0)
+}
+
+/// The colour mode and direction bytes of `DeviceUpdateMode`.
+fn mode_bytes(mode: u32, settings: &ModeSettings, per_led: bool, claymore: bool) -> (u8, u8) {
+    let random = settings.color_mode == ColorMode::Random;
+    let mut color_mode = 0;
+    let mut direction = 0;
+
+    if !claymore {
+        if matches!(
+            mode,
+            MODE_BREATHING | MODE_REACTIVE | MODE_STARRY_NIGHT | MODE_CURRENT | MODE_RAIN_DROP
+        ) {
+            let colors = &settings.colors;
+            if !per_led && colors.len() > 1 {
+                color_mode = 1;
+            } else {
+                let second_is_black = colors.len() > 1 && colors[1] == Rgb::BLACK;
+                if settings.color_mode == ColorMode::ModeSpecific && !second_is_black {
+                    color_mode = 16;
+                }
+            }
+        }
+
+        if random {
+            color_mode = 1;
+        }
+
+        if mode == MODE_WAVE || mode == MODE_QUICKSAND {
+            direction = keyboard_direction(settings.direction, false);
+        }
+    } else {
+        if random {
+            color_mode = 1;
+        }
+
+        if mode == MODE_WAVE {
+            if settings.color_mode == ColorMode::ModeSpecific {
+                color_mode = 2;
+            }
+            direction = keyboard_direction(settings.direction, true);
+        }
+    }
+
+    (color_mode, direction)
+}
+
+/// OpenRGB's wave/ripple colour stop: `100 / count * (index + 1)` in
+/// `float`, truncated.
+fn stop(count: usize, index: usize) -> u8 {
+    (100.0f32 / count as f32 * (index + 1) as f32) as u8
+}
+
+/// `UpdateDevice` for the Azoth, Scope NX and Scope II family.
+fn scope_ii_family(pid: u16) -> bool {
+    matches!(
+        pid,
+        PID_AZOTH_USB
+            | PID_AZOTH_2_4
+            | PID_STRIX_SCOPE_NX_USB
+            | PID_STRIX_SCOPE_NX_2_4
+            | PID_STRIX_SCOPE_II
+            | PID_STRIX_SCOPE_II_RX
+            | PID_STRIX_SCOPE_II_96_WIRELESS
+            | PID_STRIX_SCOPE_II_96_RX_WIRELESS
+    )
+}
+
+/// Every report of OpenRGB `UpdateDevice`, in order.
+fn update_packets(pid: u16, update: &Update) -> Vec<[u8; PACKET_LEN]> {
+    let Update {
+        mode,
+        colors,
+        direction,
+        color_mode,
+        speed,
+        brightness,
+    } = *update;
+    let color = |index: usize| colors.get(index).copied().unwrap_or(Rgb::BLACK);
+    let put = |packet: &mut [u8; PACKET_LEN], at: usize, color: Rgb| {
+        packet[at] = color.r;
+        packet[at + 1] = color.g;
+        packet[at + 2] = color.b;
+    };
+    let header = |sub: u8| {
+        let mut packet = request(0x51, 0x2C);
+        packet[3] = mode;
+        packet[4] = sub;
+        packet[5] = speed;
+        packet[6] = brightness;
+        packet[7] = color_mode;
+        packet[8] = direction;
+        packet
+    };
+
+    // UpdateK1Wave
+    if pid == PID_TUF_K1 && u32::from(mode) == MODE_WAVE {
+        let mut first = request(0x51, 0x2C);
+        first[3] = 0x03;
+        first[5] = speed;
+        first[6] = brightness;
+        first[8] = direction;
+        first[10] = 5;
+        put(&mut first, 11, color(4));
+
+        let mut second = first;
+        for index in 0..4 {
+            second[10 + index * 4] = index as u8 + 1;
+            put(&mut second, 11 + index * 4, color(index));
+        }
+
+        return vec![first, second];
+    }
+
+    if scope_ii_family(pid) {
+        let count = colors.len();
+
+        // UpdateScopeIIRainbowRipple
+        if u32::from(mode) == MODE_WAVE || u32::from(mode) == MODE_RIPPLE {
+            let mut first = header(0x02);
+            first[9] = 0x02;
+            first[10] = count as u8;
+            for index in 0..2.min(count) {
+                first[11 + index * 4] = stop(count, index);
+                put(&mut first, 12 + index * 4, colors[index]);
+            }
+
+            let mut second = request(0x51, 0x2C);
+            second[3] = mode;
+            second[4] = 0x01;
+            for index in 0..4 {
+                if index + 2 < count {
+                    second[5 + index * 4] = stop(count, index + 2);
+                    put(&mut second, 6 + index * 4, colors[index + 2]);
+                }
+            }
+
+            let mut third = request(0x51, 0x2C);
+            third[3] = mode;
+            third[4] = 0x00;
+            if count > 6 {
+                third[5] = stop(count, 6);
+                put(&mut third, 6, colors[6]);
+            }
+
+            return vec![first, second, third];
+        }
+
+        // UpdateScopeIIQuicksand
+        if u32::from(mode) == MODE_QUICKSAND {
+            let mut first = header(0x01);
+            first[3] = 0x07;
+            first[9] = 0x02;
+            for index in 0..3 {
+                put(&mut first, 10 + index * 3, color(index));
+            }
+
+            let mut second = request(0x51, 0x2C);
+            second[3] = 0x07;
+            second[4] = 0x00;
+            for index in 0..3 {
+                put(&mut second, 5 + index * 3, color(index + 3));
+            }
+
+            return vec![first, second];
+        }
+    }
+
+    let mut packets = Vec::new();
+    let mut packet = request(0x51, 0x2C);
+
+    if pid != PID_CLAYMORE {
+        packet = header(0x00);
+
+        if is_per_led(pid) {
+            packet[9] = 0x02;
+            if u32::from(mode) == MODE_WAVE || u32::from(mode) == MODE_RIPPLE {
+                packet[10] = colors.len() as u8;
+                for (index, &color) in colors.iter().enumerate() {
+                    if color != Rgb::BLACK {
+                        packet[11 + index * 4] = stop(colors.len(), index);
+                        put(&mut packet, 12 + index * 4, color);
+                    }
+                }
+            } else {
+                for (index, &color) in colors.iter().enumerate() {
+                    if color != Rgb::BLACK {
+                        put(&mut packet, 10 + index * 3, color);
+                    }
+                }
+            }
+        } else if u32::from(mode) == MODE_WAVE {
+            packet[9] = 0x05;
+            for index in 0..5 {
+                packet[10 + index * 4] = index as u8 + 1;
+                put(&mut packet, 11 + index * 4, color(index));
+            }
+        } else {
+            for (index, &color) in colors.iter().enumerate() {
+                if color != Rgb::BLACK {
+                    put(&mut packet, 9 + index * 3, color);
+                }
+            }
+        }
+    } else {
+        let random = color_mode == 1;
+        let pattern = color_mode == 2;
+        packet[3] = 0x00;
+        packet[4] = 0x00;
+        packet[5] = mode;
+        packet[6] = speed;
+        packet[7] = (u8::from(random) * 128)
+            .wrapping_add(u8::from(pattern) * 32)
+            .wrapping_add(direction);
+        packet[8] = 0xFF;
+        packet[9] = 0xFF;
+        packet[10] = if mode == 2 { 0x80 } else { 0xFF };
+
+        if u32::from(mode) == MODE_QUICKSAND {
+            // UpdateQuicksandColors, sent before the effect.
+            let mut colors_packet = request(0x51, 0x91);
+            for index in 0..6 {
+                let color = color(index);
+                if color != Rgb::BLACK {
+                    put(&mut colors_packet, 5 + index * 3, color);
+                }
+            }
+            packets.push(colors_packet);
+        } else {
+            if u32::from(mode) == MODE_WAVE && color_mode == 0 {
+                packet[11..14].copy_from_slice(&[0xFF; 3]);
+            }
+            for (index, &color) in colors.iter().enumerate() {
+                if color != Rgb::BLACK {
+                    put(&mut packet, 11 + index * 3, color);
+                }
+            }
+        }
+
+        for index in 1..5 {
+            packet[5 + index * 12] = 0xFF;
+        }
+    }
+
+    packets.push(packet);
+    packets
+}
+
 fn request(command: u8, argument: u8) -> [u8; PACKET_LEN] {
     let mut packet = [0u8; PACKET_LEN];
     packet[1] = command;
@@ -271,6 +698,7 @@ struct TufKeyboard<T: Transport> {
     info: DeviceInfo,
     io: T,
     ids: Vec<u8>,
+    pid: u16,
     per_led: bool,
     claymore: bool,
 }
@@ -310,6 +738,65 @@ impl<T: Transport> Device for TufKeyboard<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        if self.claymore {
+            claymore_modes()
+        } else {
+            keyboard_modes(self.pid)
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| no_such_mode(index))?;
+
+        if mode.value == MODE_DIRECT {
+            // AllowRemoteControl(1) and (3) on the Claymore, then the LEDs.
+            return self.set_colors(colors);
+        }
+
+        let (color_mode, direction) = mode_bytes(mode.value, settings, self.per_led, self.claymore);
+        let brightness = if self.claymore {
+            0
+        } else {
+            (settings.brightness * 25) as u8
+        };
+        let update = Update {
+            mode: mode.value as u8,
+            colors: &settings.colors,
+            direction,
+            color_mode,
+            speed: settings.speed as u8,
+            brightness,
+        };
+
+        if self.claymore {
+            self.send(&remote_control_packet(1))?;
+        }
+
+        for packet in update_packets(self.pid, &update) {
+            self.send(&packet)?;
+        }
+
+        if self.claymore {
+            // UpdateMode; OpenRGB's SaveMode that follows is not sent.
+            let mut packet = request(0x51, 0x28);
+            packet[5] = mode.value as u8;
+            self.send(&packet)?;
+            self.send(&remote_control_packet(0))?;
+        }
+
+        Ok(())
+    }
 }
 
 fn build<T: Transport>(
@@ -326,6 +813,7 @@ fn build<T: Transport>(
         info: device_info(node, id, name, DeviceKind::Keyboard, NAME, zones),
         io,
         ids: layout.leds.iter().map(|&(_, id)| id).collect(),
+        pid,
         per_led: is_per_led(pid),
         claymore: pid == PID_CLAYMORE,
     }
@@ -396,6 +884,7 @@ pub(super) fn driver() -> Box<dyn Driver> {
 mod tests {
     use super::super::testing::{hid_info, Recorder};
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
 
     #[test]
     fn every_layout_has_unique_ids() {
@@ -488,6 +977,255 @@ mod tests {
         assert_eq!(k1[0][5..13], [0, 9, 8, 7, 0, 9, 8, 7]);
     }
 
+    const ALL_PIDS: [u16; 25] = [
+        PID_AZOTH_USB,
+        PID_AZOTH_2_4,
+        PID_CLAYMORE,
+        PID_FALCHION_WIRED,
+        PID_FALCHION_WIRELESS,
+        PID_STRIX_FLARE,
+        PID_STRIX_FLARE_PNK_LTD,
+        PID_STRIX_FLARE_COD_BO4,
+        PID_STRIX_FLARE_II_ANIMATE,
+        PID_STRIX_FLARE_II,
+        PID_STRIX_SCOPE,
+        PID_STRIX_SCOPE_RX,
+        PID_STRIX_SCOPE_RX_EVA_02,
+        PID_STRIX_SCOPE_NX_USB,
+        PID_STRIX_SCOPE_NX_2_4,
+        PID_STRIX_SCOPE_II,
+        PID_STRIX_SCOPE_II_RX,
+        PID_STRIX_SCOPE_II_96_WIRELESS,
+        PID_STRIX_SCOPE_II_96_RX_WIRELESS,
+        PID_TUF_K1,
+        PID_TUF_K3,
+        PID_TUF_K3_GEN_II,
+        PID_TUF_K5,
+        PID_TUF_K7,
+        PID_TUF_K3_GEN_II_MIKU,
+    ];
+
+    #[test]
+    fn every_mode_list_is_consistent() {
+        for pid in ALL_PIDS {
+            let modes = if pid == PID_CLAYMORE {
+                claymore_modes()
+            } else {
+                keyboard_modes(pid)
+            };
+            let problems = check_modes(&modes);
+            // The Claymore's "Rainbow Wave" and "Color Wave" share value 4,
+            // which check_modes does not look at.
+            assert!(problems.is_empty(), "{pid:04x}: {problems:?}");
+        }
+
+        assert_eq!(keyboard_modes(PID_TUF_K7).len(), 11);
+        assert_eq!(keyboard_modes(PID_TUF_K1).len(), 5);
+        assert_eq!(claymore_modes().len(), 10);
+        assert!(claymore_modes()[1..]
+            .iter()
+            .all(ModeInfo::saves_automatically));
+        assert!(!keyboard_modes(PID_TUF_K7)
+            .iter()
+            .any(ModeInfo::saves_automatically));
+
+        let k1 = keyboard_modes(PID_TUF_K1);
+        assert_eq!(
+            (k1[2].speed_min, k1[2].speed_max, k1[2].defaults.speed),
+            (0, 2, 1)
+        );
+        assert!(!k1[2].has(ModeFlags::RANDOM_COLOR));
+        assert_eq!(k1[4].colors_min, 5);
+        let scope = keyboard_modes(PID_STRIX_SCOPE_II);
+        assert_eq!(scope[2].defaults.speed, 30);
+        assert_eq!(scope[6].defaults.colors.len(), 7);
+        assert_eq!(claymore_modes()[9].defaults.direction, Direction::Down);
+    }
+
+    fn keyboard(pid: u16) -> (Recorder, TufKeyboard<Recorder>) {
+        let io = Recorder::default();
+        let node = hid_info(pid, Some(1), &[(0xFF00, 1)]);
+        let table = layouts(pid, 0);
+        let device = build(io.clone(), &node, "id".into(), "kb", pid, &table[0]);
+        (io, device)
+    }
+
+    fn set(device: &mut TufKeyboard<Recorder>, name: &str, choice: ModeChoice) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let leds = vec![Rgb::WHITE; device.info().led_count()];
+        device
+            .set_mode(index, &modes[index].settings(&choice), &leds)
+            .unwrap();
+    }
+
+    #[test]
+    fn per_key_effects() {
+        let red = Rgb::new(255, 0, 0);
+        let blue = Rgb::new(0, 0, 255);
+        let (io, mut device) = keyboard(PID_TUF_K7);
+
+        // Breathing, one colour: colour mode 16, brightness 4 * 25.
+        set(
+            &mut device,
+            "Breathing",
+            ModeChoice {
+                speed: Some(3),
+                colors: Some(vec![red]),
+                ..ModeChoice::default()
+            },
+        );
+        // Starry Night, random colours.
+        set(
+            &mut device,
+            "Starry Night",
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::default()
+            },
+        );
+        // Rainbow Wave up with a black and a blue stop.
+        set(
+            &mut device,
+            "Rainbow Wave",
+            ModeChoice {
+                brightness: Some(2),
+                direction: Some(Direction::Up),
+                colors: Some(vec![Rgb::BLACK, blue, red]),
+                ..ModeChoice::default()
+            },
+        );
+
+        let writes = io.writes();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            writes[0][..13],
+            [0x00, 0x51, 0x2C, 1, 0, 3, 100, 16, 0, 0x02, 255, 0, 0]
+        );
+        assert_eq!(writes[1][3..10], [6, 0, 8, 100, 1, 0, 0x02]);
+        assert_eq!(
+            writes[2][..23],
+            [
+                0x00, 0x51, 0x2C, 4, 0, 8, 50, 0, 6, 0x02, 3, 0, 0, 0, 0, 66, 0, 0, 255, 100, 255,
+                0, 0
+            ]
+        );
+    }
+
+    #[test]
+    fn k1_and_scope_ii_layouts() {
+        let (io, mut device) = keyboard(PID_TUF_K1);
+        let colors: Vec<Rgb> = (1..=5).map(|i| Rgb::new(i, i, i)).collect();
+        set(
+            &mut device,
+            "Rainbow Wave",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                colors: Some(colors.clone()),
+                ..ModeChoice::default()
+            },
+        );
+        // Non-per-key Breathing with two colours: colour mode 1, colours at 9.
+        set(
+            &mut device,
+            "Breathing",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(7, 7, 7), Rgb::new(8, 8, 8)]),
+                ..ModeChoice::default()
+            },
+        );
+        let writes = io.writes();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            writes[0][..14],
+            [0x00, 0x51, 0x2C, 3, 0, 1, 100, 0, 0, 0, 5, 5, 5, 5]
+        );
+        assert_eq!(writes[1][10..18], [1, 1, 1, 1, 2, 2, 2, 2]);
+        assert_eq!(writes[1][22..26], [4, 4, 4, 4]);
+        assert_eq!(writes[2][3..15], [1, 0, 1, 100, 1, 0, 7, 7, 7, 8, 8, 8]);
+
+        let (io, mut device) = keyboard(PID_STRIX_SCOPE_II);
+        let colors: Vec<Rgb> = (1..=7).map(|i| Rgb::new(i, 0, 0)).collect();
+        set(
+            &mut device,
+            "Ripple",
+            ModeChoice {
+                colors: Some(colors),
+                ..ModeChoice::default()
+            },
+        );
+        let writes = io.writes();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            writes[0][..19],
+            [0x00, 0x51, 0x2C, 5, 0x02, 30, 100, 0, 0, 0x02, 7, 14, 1, 0, 0, 28, 2, 0, 0]
+        );
+        assert_eq!(writes[1][3..9], [5, 0x01, 42, 3, 0, 0]);
+        assert_eq!(writes[1][17..21], [85, 6, 0, 0]);
+        assert_eq!(writes[2][3..9], [5, 0x00, 100, 7, 0, 0]);
+    }
+
+    #[test]
+    fn claymore_effects_skip_the_save() {
+        let (io, mut device) = keyboard(PID_CLAYMORE);
+        set(
+            &mut device,
+            "Color Wave",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::default()
+            },
+        );
+        let writes = io.writes();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[0][..3], [0x00, 0x41, 0x01]);
+        assert_eq!(
+            writes[1][..17],
+            [
+                0x00,
+                0x51,
+                0x2C,
+                0,
+                0,
+                4,
+                50,
+                32 + 4,
+                0xFF,
+                0xFF,
+                0xFF,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+            ]
+        );
+        assert_eq!(
+            [writes[1][17], writes[1][29], writes[1][41], writes[1][53]],
+            [0xFF; 4]
+        );
+        assert_eq!(writes[2][..6], [0x00, 0x51, 0x28, 0, 0, 4]);
+        assert_eq!(writes[3][..3], [0x00, 0x41, 0x00]);
+        assert!(writes.iter().all(|packet| packet[1] != 0x50));
+
+        // Quicksand, random: the colour report comes first.
+        let (io, mut device) = keyboard(PID_CLAYMORE);
+        set(
+            &mut device,
+            "Quicksand",
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::default()
+            },
+        );
+        let writes = io.writes();
+        assert_eq!(writes.len(), 5);
+        assert_eq!(writes[1][..3], [0x00, 0x51, 0x91]);
+        assert_eq!(writes[2][5..11], [7, 103, 128, 0xFF, 0xFF, 0xFF]);
+    }
+
     #[test]
     fn claymore_takes_remote_control_first() {
         let io = Recorder::default();
@@ -510,5 +1248,28 @@ mod tests {
         assert_eq!(writes[1][..3], [0x00, 0x41, 0x03]);
         assert_eq!(writes[2][..3], [0x00, 0xC0, 0x81]);
         assert!(writes.iter().all(|packet| packet[1] != 0x50));
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The colour path keeps no state: every call sends the LED frames
+        // (on the Claymore after AllowRemoteControl(1) and (3), which
+        // follows the effect's AllowRemoteControl(0)).
+        for (pid, name) in [
+            (PID_TUF_K7, "Breathing"),
+            (PID_TUF_K1, "Rainbow Wave"),
+            (PID_STRIX_SCOPE_II, "Ripple"),
+            (PID_CLAYMORE, "Color Wave"),
+        ] {
+            let (fresh_io, mut fresh) = keyboard(pid);
+            let leds = vec![Rgb::new(1, 2, 3); fresh.info().led_count()];
+            fresh.set_colors(&leds).unwrap();
+
+            let (io, mut device) = keyboard(pid);
+            set(&mut device, name, ModeChoice::default());
+            let after_mode = io.writes().len();
+            device.set_colors(&leds).unwrap();
+            assert_eq!(io.writes()[after_mode..], fresh_io.writes(), "{name}");
+        }
     }
 }

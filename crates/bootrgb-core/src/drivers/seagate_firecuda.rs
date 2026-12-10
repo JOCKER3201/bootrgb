@@ -31,10 +31,28 @@
 //! in the drive; that is never done. The drive has six LEDs. Colours are
 //! plain R, G, B.
 //!
+//! # Modes
+//!
+//! The four modes of OpenRGB's constructor, each sent per LED with the same
+//! CDB (`<save>` always 0x00; OpenRGB marks all of them
+//! `MODE_FLAG_MANUAL_SAVE`, which is not ported):
+//!
+//! | Mode | Value | Colours | Packet (length) |
+//! |---|---|---|---|
+//! | Direct | 0x01 | per LED | static, as above (14) |
+//! | Flashing | 0x02 | per LED | `10 00 01 09 01 06 <led> 02 00 10 10 <r> <g> <b> FF FF` (16) |
+//! | Breathing | 0x03 | per LED | `14 00 01 09 01 06 <led> 03 00 0F 0F 0F 0F <r> <g> <b> FF FF FF 00` (20) |
+//! | Spectrum Cycle | 0x05 | random | `0A 00 01 09 01 06 <led> 05 02 B4` (10) |
+//!
+//! None has a speed, brightness or direction. [`Device::set_mode`] sends
+//! one packet per LED like `DeviceUpdateMode`. The Spectrum packet is the
+//! same whether OpenRGB saves or not (its `save` argument is ignored), so
+//! it is what OpenRGB's live mode path sends; what the 0x02 in the save
+//! byte means to the firmware is not documented.
+//!
 //! Differences from OpenRGB: a command the drive rejects (SCSI status or
 //! host status not good) is reported as an error after all six LEDs have
-//! been tried; OpenRGB ignores the result. The flashing, breathing and
-//! spectrum effects are not ported (bootrgb only sets static colours).
+//! been tried; OpenRGB ignores the result.
 
 mod sg_io;
 
@@ -46,6 +64,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::sysfs;
 
@@ -57,6 +76,9 @@ const MODEL_PREFIX: &str = "FireCuda HDD";
 const NAME: &str = "Seagate FireCuda HDD";
 const LED_COUNT: usize = 6;
 const MODE_STATIC: u8 = 0x01;
+const MODE_BLINK: u8 = 0x02;
+const MODE_BREATHING: u8 = 0x03;
+const MODE_SPECTRUM: u8 = 0x05;
 
 const SCSI_GENERIC_CLASS: &str = "/sys/class/scsi_generic";
 
@@ -157,6 +179,77 @@ fn static_packet(led: u8, color: Rgb, save: bool) -> [u8; 14] {
     ]
 }
 
+/// OpenRGB `SetLEDBlink` without saving.
+fn blink_packet(led: u8, color: Rgb) -> [u8; 16] {
+    [
+        0x10, 0x00, 0x01, 0x09, 0x01, 0x06, led, MODE_BLINK, 0x00, 0x10, 0x10, color.r, color.g,
+        color.b, 0xFF, 0xFF,
+    ]
+}
+
+/// OpenRGB `SetLEDBreathing` without saving.
+fn breathing_packet(led: u8, color: Rgb) -> [u8; 20] {
+    [
+        0x14,
+        0x00,
+        0x01,
+        0x09,
+        0x01,
+        0x06,
+        led,
+        MODE_BREATHING,
+        0x00,
+        0x0F,
+        0x0F,
+        0x0F,
+        0x0F,
+        color.r,
+        color.g,
+        color.b,
+        0xFF,
+        0xFF,
+        0xFF,
+        0x00,
+    ]
+}
+
+/// OpenRGB `SetLEDsSpectrum`.
+fn spectrum_packet(led: u8) -> [u8; 10] {
+    [
+        0x0A,
+        0x00,
+        0x01,
+        0x09,
+        0x01,
+        0x06,
+        led,
+        MODE_SPECTRUM,
+        0x02,
+        0xB4,
+    ]
+}
+
+/// OpenRGB's constructor list.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors(),
+        ModeInfo::new("Flashing", u32::from(MODE_BLINK)).with_per_led_colors(),
+        ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_per_led_colors(),
+        ModeInfo::new("Spectrum Cycle", u32::from(MODE_SPECTRUM)).with_random_colors(),
+    ]
+}
+
+/// The packet of OpenRGB `DeviceUpdateSingleLED` for mode `value`.
+fn mode_packet(value: u8, led: u8, color: Rgb) -> Option<Vec<u8>> {
+    match value {
+        MODE_STATIC => Some(static_packet(led, color, false).to_vec()),
+        MODE_BLINK => Some(blink_packet(led, color).to_vec()),
+        MODE_BREATHING => Some(breathing_packet(led, color).to_vec()),
+        MODE_SPECTRUM => Some(spectrum_packet(led).to_vec()),
+        _ => None,
+    }
+}
+
 /// What the driver needs of a SCSI device.
 trait Scsi {
     fn write(&mut self, cdb: &[u8], data: &[u8]) -> io::Result<Completion>;
@@ -171,10 +264,20 @@ impl Scsi for ScsiDevice {
 /// Static colours for all LEDs; every LED is tried, the first failure is
 /// returned afterwards.
 fn write_static(scsi: &mut dyn Scsi, colors: &[Rgb]) -> Result<(), Error> {
+    write_mode(scsi, MODE_STATIC, colors)
+}
+
+/// OpenRGB `DeviceUpdateLEDs` for mode `value`: one packet per LED; every
+/// LED is tried, the first failure is returned afterwards.
+fn write_mode(scsi: &mut dyn Scsi, value: u8, colors: &[Rgb]) -> Result<(), Error> {
     let mut first_error: Option<Error> = None;
 
     for (led, &color) in colors.iter().enumerate() {
-        let packet = static_packet(led as u8, color, false);
+        let Some(packet) = mode_packet(value, led as u8, color) else {
+            return Err(Error::unsupported(format!(
+                "unknown mode value {value:#04x}"
+            )));
+        };
         let cdb = command_block(packet.len() as u8);
 
         let result = match scsi.write(&cdb, &packet) {
@@ -291,11 +394,37 @@ impl<S: Scsi + Send> Device for FireCuda<S> {
 
         write_static(&mut self.scsi, colors)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{NAME} has no mode {index}")))?;
+
+        if colors.len() != LED_COUNT {
+            return Err(Error::protocol(format!(
+                "{NAME} takes {LED_COUNT} colours, got {}",
+                colors.len()
+            )));
+        }
+
+        write_mode(&mut self.scsi, mode.value as u8, colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
 
     #[derive(Default)]
     struct Fake {
@@ -363,6 +492,112 @@ mod tests {
             assert_eq!(data[6], led as u8);
             assert_eq!(data[8], 0x00);
             assert_eq!(&data[9..12], &[led as u8, 10 + led as u8, 20 + led as u8]);
+        }
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Direct", 0x01),
+                ("Flashing", 0x02),
+                ("Breathing", 0x03),
+                ("Spectrum Cycle", 0x05)
+            ]
+        );
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[3].defaults.color_mode, ColorMode::Random);
+        assert!(modes.iter().all(|mode| !mode.has_speed()));
+    }
+
+    #[test]
+    fn effect_packets_match_openrgb() {
+        assert_eq!(
+            blink_packet(1, Rgb::new(7, 8, 9)),
+            [0x10, 0, 1, 9, 1, 6, 1, 0x02, 0, 0x10, 0x10, 7, 8, 9, 0xFF, 0xFF]
+        );
+        assert_eq!(
+            breathing_packet(4, Rgb::new(7, 8, 9)),
+            [
+                0x14, 0, 1, 9, 1, 6, 4, 0x03, 0, 0x0F, 0x0F, 0x0F, 0x0F, 7, 8, 9, 0xFF, 0xFF, 0xFF,
+                0
+            ]
+        );
+        assert_eq!(
+            spectrum_packet(5),
+            [0x0A, 0, 1, 9, 1, 6, 5, 0x05, 0x02, 0xB4]
+        );
+    }
+
+    #[test]
+    fn set_mode_sends_one_packet_per_led() {
+        let mut device = FireCuda {
+            info: build_info(&node("x"), "seagate_firecuda"),
+            scsi: Fake::default(),
+        };
+        let modes = mode_list();
+        let colors: Vec<Rgb> = (0..6).map(|i| Rgb::new(i, 1, 2)).collect();
+
+        // Breathing, with per-LED colours
+        let settings = modes[2].settings(&ModeChoice::new("Breathing"));
+        device.set_mode(2, &settings, &colors).unwrap();
+        assert_eq!(device.scsi.sent.len(), 6);
+        for (led, (cdb, data)) in device.scsi.sent.iter().enumerate() {
+            assert_eq!(cdb[10], 20);
+            assert_eq!(data.len(), 20);
+            assert_eq!(data[6], led as u8);
+            assert_eq!(data[7], 0x03);
+            assert_eq!(data[8], 0x00);
+            assert_eq!(&data[13..16], &[led as u8, 1, 2]);
+        }
+
+        // Spectrum Cycle: random colours, the LED colours are not sent
+        device.scsi.sent.clear();
+        let settings = modes[3].settings(&ModeChoice::new("Spectrum Cycle"));
+        device.set_mode(3, &settings, &colors).unwrap();
+        assert_eq!(device.scsi.sent.len(), 6);
+        assert_eq!(device.scsi.sent[2].1, spectrum_packet(2));
+
+        // Direct is the static colour path
+        device.scsi.sent.clear();
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        device.set_mode(0, &settings, &colors).unwrap();
+        assert_eq!(device.scsi.sent[1].1, static_packet(1, colors[1], false));
+
+        assert!(device.set_mode(4, &settings, &colors).is_err());
+        assert!(device.set_mode(0, &settings, &colors[..2]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors: Vec<Rgb> = (0..6).map(|i| Rgb::new(i, 1, 2)).collect();
+        let new_device = || FireCuda {
+            info: build_info(&node("x"), "seagate_firecuda"),
+            scsi: Fake::default(),
+        };
+
+        let mut fresh = new_device();
+        fresh.set_colors(&colors).unwrap();
+
+        // Every `set_colors` sends the static packet to every LED; the
+        // drive has no state in the driver, so an effect is always replaced
+        for (index, mode) in mode_list().iter().enumerate().skip(1) {
+            let mut device = new_device();
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            device.set_mode(index, &settings, &colors).unwrap();
+            assert_ne!(device.scsi.sent, fresh.scsi.sent, "{}", mode.name);
+
+            device.scsi.sent.clear();
+            device.set_colors(&colors).unwrap();
+            assert_eq!(device.scsi.sent, fresh.scsi.sent, "{}", mode.name);
         }
     }
 

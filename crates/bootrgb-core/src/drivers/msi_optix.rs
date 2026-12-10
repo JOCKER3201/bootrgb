@@ -21,9 +21,19 @@
 //! 12 LED colours in R, G, B order starting at byte 95. The monitor has no
 //! save command in this protocol and none is sent.
 //!
-//! Skipped from OpenRGB: the hardware effect modes (`SetMode`: Rainbow,
-//! Meteor, Stack, Breathing, Flashing, ...), which the boot tool does not
-//! use.
+//! # Lighting modes
+//!
+//! [`Device::modes`] lists OpenRGB's 21 modes (Direct, Static, Off,
+//! Rainbow, Meteor, Stack, Breathing, Flashing, Double Flashing, Lightning,
+//! Planetary, `Double_Meteor` (OpenRGB's spelling), Energy, Blink, Clock,
+//! Color Pulse, Color Shift, Color Wave, Marquee, Rainbow Wave, Visor).
+//! "Direct" is `SetDirect` with the mode's brightness. Every other mode is
+//! `SetMode`: the same 168-byte report with the mode value, speed and
+//! brightness in both blocks, the vendor flag 0x80 for the modes that
+//! OpenRGB's `GetMysteriousFlag` lists, and either the 12 per-LED colours
+//! (Breathing) or the mode colour repeated 48 times (the modes with a
+//! colour of their own). The protocol has no save command and none is
+//! sent. No mode carries `AUTOMATIC_SAVE`.
 
 use std::io;
 use std::path::Path;
@@ -33,6 +43,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "msi_optix";
@@ -57,45 +68,185 @@ const LED_COUNT: usize = 12;
 const MODE_DIRECT: u8 = 0x01;
 /// `MSI_OPTIX_MYSTERIOUS_FLAG`.
 const MYSTERIOUS_FLAG: u8 = 0x80;
+/// `MSI_OPTIX_BRIGHTNESS_MIN`.
+const BRIGHTNESS_MIN: u32 = 0x00;
 /// `MSI_OPTIX_BRIGHTNESS_MAX`, the Direct mode's default brightness.
 const BRIGHTNESS_MAX: u8 = 0x64;
+/// `MSI_OPTIX_SPEED_MIN` and `MSI_OPTIX_SPEED_MAX`.
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0x02;
+/// `MSI_OPTIX_COLOR_PACKET_SIZE`: colour triples of a mode colour fill.
+const COLOR_PACKET_SIZE: usize = 48;
+/// `MSI_OPTIX_DEFAULT_MODE_COLOR`.
+const DEFAULT_MODE_COLOR: Rgb = Rgb::new(255, 0, 0);
 /// Length of one mode block (bytes 1..=11 and 12..=22).
 const BLOCK_SIZE: usize = 0x0B;
 /// Index of the byte before the first colour: `2 * BLOCK_SIZE` plus
 /// `MSI_OPTIX_DIRECT_COLOR_OFFSET` (24 * 3).
 const COLOR_BASE: usize = 2 * BLOCK_SIZE + 24 * 3;
 
+/// The fields of one mode block (bytes 1..=11 and 12..=22).
+struct Block {
+    mode: u8,
+    color: Rgb,
+    speed: u8,
+    brightness: u8,
+    flag: u8,
+}
+
 /// Writes one mode block at `offset` (the index of the byte before it).
-fn write_block(report: &mut [u8; REPORT_SIZE], offset: usize, brightness: u8) {
-    report[offset + 0x01] = MODE_DIRECT;
-    report[offset + 0x02] = 0xFF;
-    report[offset + 0x03] = 0xFF;
-    report[offset + 0x04] = 0xFF;
-    report[offset + 0x05] = 0x00; // speed
-    report[offset + 0x06] = brightness;
+fn write_block(report: &mut [u8; REPORT_SIZE], offset: usize, block: &Block) {
+    report[offset + 0x01] = block.mode;
+    report[offset + 0x02] = block.color.r;
+    report[offset + 0x03] = block.color.g;
+    report[offset + 0x04] = block.color.b;
+    report[offset + 0x05] = block.speed;
+    report[offset + 0x06] = block.brightness;
     report[offset + 0x07] = 0x00;
     report[offset + 0x08] = 0xFF;
     report[offset + 0x09] = 0x00;
-    report[offset + 0x0A] = MYSTERIOUS_FLAG;
+    report[offset + 0x0A] = block.flag;
     report[offset + 0x0B] = 0x00;
+}
+
+/// What follows the two mode blocks in the report.
+enum Payload<'a> {
+    /// No colour data (Off and the modes with built-in colours).
+    None,
+    /// One colour per LED, from byte 95 on.
+    PerLed(&'a [Rgb]),
+    /// The mode colour repeated `MSI_OPTIX_COLOR_PACKET_SIZE` times.
+    Fill(Rgb),
+}
+
+/// The common layout of `SetDirect` and `SetMode`: report id, two
+/// identical mode blocks, then the payload.
+fn build_report(block: &Block, payload: Payload) -> [u8; REPORT_SIZE] {
+    let mut report = [0u8; REPORT_SIZE];
+    report[0] = REPORT_ID;
+
+    write_block(&mut report, 0, block);
+    write_block(&mut report, BLOCK_SIZE, block);
+
+    match payload {
+        Payload::None => {}
+        Payload::PerLed(colors) => {
+            for (index, color) in colors.iter().take(LED_COUNT).enumerate() {
+                let at = COLOR_BASE + 1 + index * 3;
+                report[at] = color.r;
+                report[at + 1] = color.g;
+                report[at + 2] = color.b;
+            }
+        }
+        Payload::Fill(color) => {
+            for index in 0..COLOR_PACKET_SIZE {
+                let at = 2 * BLOCK_SIZE + 1 + index * 3;
+                report[at] = color.r;
+                report[at + 1] = color.g;
+                report[at + 2] = color.b;
+            }
+        }
+    }
+
+    report
 }
 
 /// OpenRGB `MSIOptixController::SetDirect`.
 fn direct_report(colors: &[Rgb], brightness: u8) -> [u8; REPORT_SIZE] {
-    let mut report = [0u8; REPORT_SIZE];
-    report[0] = REPORT_ID;
+    let block = Block {
+        mode: MODE_DIRECT,
+        color: Rgb::WHITE,
+        speed: 0x00,
+        brightness,
+        flag: MYSTERIOUS_FLAG,
+    };
 
-    write_block(&mut report, 0, brightness);
-    write_block(&mut report, BLOCK_SIZE, brightness);
+    build_report(&block, Payload::PerLed(colors))
+}
 
-    for (index, color) in colors.iter().take(LED_COUNT).enumerate() {
-        let at = COLOR_BASE + 1 + index * 3;
-        report[at] = color.r;
-        report[at + 1] = color.g;
-        report[at + 2] = color.b;
+/// `GetMysteriousFlag`: the modes that carry the vendor's 0x80 flag.
+fn mysterious_flag(mode_value: u8) -> u8 {
+    match mode_value {
+        // Static (= Direct), Breathing, Flashing, Double Flashing,
+        // Lightning, Meteor, Stack, Marquee, Rainbow, Planetary,
+        // Double_Meteor, Energy.
+        0x01..=0x05 | 0x07 | 0x08 | 0x0F | 0x10 | 0x11 | 0x12 | 0x18 => MYSTERIOUS_FLAG,
+        _ => 0x00,
     }
+}
 
-    report
+/// OpenRGB `MSIOptixController::SetMode` for `mode`.
+fn mode_report(mode: &ModeInfo, settings: &ModeSettings, colors: &[Rgb]) -> [u8; REPORT_SIZE] {
+    let value = mode.value as u8;
+    let specific = mode.has(ModeFlags::MODE_SPECIFIC_COLOR);
+    let color = match settings.colors.first() {
+        Some(&color) if specific => color,
+        _ => Rgb::WHITE,
+    };
+    let block = Block {
+        mode: value,
+        color,
+        speed: settings.speed as u8,
+        brightness: settings.brightness as u8,
+        flag: mysterious_flag(value),
+    };
+
+    if mode.has(ModeFlags::PER_LED_COLOR) {
+        build_report(&block, Payload::PerLed(colors))
+    } else if specific {
+        build_report(&block, Payload::Fill(color))
+    } else {
+        build_report(&block, Payload::None)
+    }
+}
+
+/// A mode with speed and brightness, like most of OpenRGB's list.
+fn animated(name: &str, value: u32) -> ModeInfo {
+    ModeInfo::new(name, value)
+        .with_speed(SPEED_MIN, SPEED_MAX, SPEED_MIN)
+        .with_brightness(
+            BRIGHTNESS_MIN,
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+}
+
+/// The mode list of `RGBController_MSIOptix`'s constructor.
+fn optix_modes() -> Vec<ModeInfo> {
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            BRIGHTNESS_MIN,
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+    };
+    let colored = |name: &str, value: u32| {
+        animated(name, value).with_mode_colors(1, 1, &[DEFAULT_MODE_COLOR])
+    };
+
+    vec![
+        brightness(ModeInfo::new("Direct", u32::from(MODE_DIRECT))).with_per_led_colors(),
+        brightness(ModeInfo::new("Static", 0x01)).with_mode_colors(1, 1, &[DEFAULT_MODE_COLOR]),
+        ModeInfo::new("Off", 0x00),
+        animated("Rainbow", 0x0F),
+        colored("Meteor", 0x07),
+        colored("Stack", 0x08),
+        animated("Breathing", 0x02).with_per_led_colors(),
+        colored("Flashing", 0x03),
+        colored("Double Flashing", 0x04),
+        colored("Lightning", 0x05),
+        animated("Planetary", 0x10),
+        animated("Double_Meteor", 0x11),
+        colored("Energy", 0x12),
+        animated("Blink", 0x13),
+        animated("Clock", 0x14),
+        animated("Color Pulse", 0x15),
+        animated("Color Shift", 0x16),
+        animated("Color Wave", 0x17),
+        colored("Marquee", 0x18),
+        animated("Rainbow Wave", 0x1A),
+        animated("Visor", 0x1B),
+    ]
 }
 
 /// Feature-report output, so the packets can be tested.
@@ -130,6 +281,39 @@ impl<S: Sink + Send> Device for OptixDevice<S> {
         self.sink
             .send_feature(&direct_report(colors, BRIGHTNESS_MAX))
             .map_err(|err| Error::io(format!("writing the colours of {DEVICE_NAME}"), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        optix_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = optix_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{DEVICE_NAME}: no mode {index}")))?;
+
+        if colors.len() != LED_COUNT {
+            return Err(Error::config(format!(
+                "{DEVICE_NAME}: expected {LED_COUNT} colours, got {}",
+                colors.len()
+            )));
+        }
+
+        let report = if mode.name == "Direct" {
+            direct_report(colors, settings.brightness as u8)
+        } else {
+            mode_report(&mode, settings, colors)
+        };
+
+        self.sink
+            .send_feature(&report)
+            .map_err(|err| Error::io(format!("setting the mode of {DEVICE_NAME}"), err))
     }
 }
 
@@ -260,6 +444,7 @@ mod tests {
     use super::*;
     use crate::dmi::DmiInfo;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
 
@@ -343,6 +528,199 @@ mod tests {
 
         assert!(device.set_colors(&[Rgb::BLACK; 3]).is_err());
         assert_eq!(device.sink.reports.len(), 1);
+    }
+
+    fn optix_device() -> OptixDevice<Recorder> {
+        OptixDevice {
+            info: device_info("hid:1462:3fa4:SN1".into(), "HID: /dev/hidraw3".into()),
+            sink: Recorder::default(),
+        }
+    }
+
+    fn led_colors() -> Vec<Rgb> {
+        (0..LED_COUNT as u8)
+            .map(|i| Rgb::new(i + 1, 0x40 + i, 0x80 + i))
+            .collect()
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = led_colors();
+        let mut fresh = optix_device();
+        fresh.set_colors(&colors).unwrap();
+
+        let mut device = optix_device();
+        let modes = device.modes();
+        for name in ["Breathing", "Rainbow Wave", "Meteor", "Off", "Static"] {
+            let index = find_mode(&modes, name).unwrap();
+            let choice = ModeChoice::new(name);
+            device
+                .set_mode(index, &modes[index].settings(&choice), &colors)
+                .unwrap();
+            device.sink.reports.clear();
+
+            // Every colour update is the full Direct report, which replaces
+            // whatever effect the monitor was running.
+            device.set_colors(&colors).unwrap();
+            assert_eq!(device.sink.reports, fresh.sink.reports, "{name}");
+            assert_eq!(device.sink.reports[0][1], MODE_DIRECT, "{name}");
+        }
+    }
+
+    /// Sets the named mode with the initial settings plus `choice`'s changes
+    /// and returns the one report that went out.
+    fn send_mode(name: &str, tweak: impl FnOnce(&mut ModeChoice)) -> Vec<u8> {
+        let mut device = optix_device();
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut choice = ModeChoice::new(name);
+        tweak(&mut choice);
+
+        device
+            .set_mode(index, &modes[index].settings(&choice), &led_colors())
+            .unwrap();
+        assert_eq!(device.sink.reports.len(), 1);
+        device.sink.reports.remove(0)
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = optix_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(modes.len(), 21);
+        assert_eq!(optix_device().modes(), modes);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names[..8],
+            [
+                "Direct",
+                "Static",
+                "Off",
+                "Rainbow",
+                "Meteor",
+                "Stack",
+                "Breathing",
+                "Flashing"
+            ]
+        );
+        assert_eq!(names[11], "Double_Meteor");
+        assert_eq!(names[20], "Visor");
+
+        let direct = &modes[0];
+        assert_eq!(direct.value, 0x01);
+        assert!(direct.has(ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS));
+        assert!(!direct.has_speed());
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(direct.defaults.brightness, 0x64);
+
+        let meteor = &modes[4];
+        assert_eq!(meteor.value, 0x07);
+        assert_eq!((meteor.speed_min, meteor.speed_max), (0, 2));
+        assert_eq!(meteor.defaults.speed, 0);
+        assert_eq!((meteor.colors_min, meteor.colors_max), (1, 1));
+        assert_eq!(meteor.defaults.colors, vec![Rgb::new(255, 0, 0)]);
+        assert_eq!(meteor.defaults.color_mode, ColorMode::ModeSpecific);
+
+        let off = &modes[2];
+        assert_eq!(off.flags, ModeFlags::NONE);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors_with_the_mode_brightness() {
+        let report = send_mode("Direct", |_| {});
+        assert_eq!(
+            report,
+            direct_report(&led_colors(), BRIGHTNESS_MAX).to_vec()
+        );
+
+        let report = send_mode("Direct", |choice| choice.brightness = Some(0x20));
+        assert_eq!(report[6], 0x20);
+        assert_eq!(report[17], 0x20);
+        assert_eq!(report[95..98], [1, 0x40, 0x80]);
+    }
+
+    #[test]
+    fn static_mode_fills_the_colour_packet() {
+        let report = send_mode("Static", |choice| {
+            choice.colors = Some(vec![Rgb::new(1, 2, 3)]);
+            choice.brightness = Some(50);
+        });
+
+        assert_eq!(report.len(), 168);
+        assert_eq!(report[0], 0x72);
+        // Mode 1, colour, speed 0, brightness 50, 0xFF, flag 0x80.
+        assert_eq!(
+            report[1..=11],
+            [0x01, 1, 2, 3, 0x00, 50, 0x00, 0xFF, 0x00, 0x80, 0x00]
+        );
+        assert_eq!(report[12..=22], report[1..=11]);
+        // 48 colour triples straight after the blocks, nothing after them.
+        for index in 0..48 {
+            assert_eq!(report[23 + index * 3..26 + index * 3], [1, 2, 3]);
+        }
+        assert!(report[167..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn effect_with_speed_brightness_and_colour() {
+        let report = send_mode("Meteor", |choice| {
+            choice.speed = Some(2);
+            choice.brightness = Some(0x30);
+            choice.colors = Some(vec![Rgb::new(9, 8, 7)]);
+        });
+
+        assert_eq!(
+            report[1..=11],
+            [0x07, 9, 8, 7, 0x02, 0x30, 0x00, 0xFF, 0x00, 0x80, 0x00]
+        );
+        assert_eq!(report[12..=22], report[1..=11]);
+        assert_eq!(report[23..26], [9, 8, 7]);
+    }
+
+    #[test]
+    fn effects_with_built_in_colours_send_white_blocks_only() {
+        let report = send_mode("Rainbow", |choice| choice.speed = Some(1));
+        assert_eq!(
+            report[1..=11],
+            [0x0F, 0xFF, 0xFF, 0xFF, 0x01, 0x64, 0x00, 0xFF, 0x00, 0x80, 0x00]
+        );
+        assert!(report[23..].iter().all(|&byte| byte == 0));
+
+        // Rainbow Wave is not on the 0x80 list.
+        let report = send_mode("Rainbow Wave", |_| {});
+        assert_eq!(report[1], 0x1A);
+        assert_eq!(report[10], 0x00);
+    }
+
+    #[test]
+    fn breathing_sends_the_per_led_colours() {
+        let report = send_mode("Breathing", |choice| choice.speed = Some(1));
+
+        assert_eq!(
+            report[1..=11],
+            [0x02, 0xFF, 0xFF, 0xFF, 0x01, 0x64, 0x00, 0xFF, 0x00, 0x80, 0x00]
+        );
+        assert_eq!(report[95..98], [1, 0x40, 0x80]);
+        assert_eq!(report[128..131], [12, 0x4B, 0x8B]);
+        assert!(report[23..95].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn off_mode_and_bad_requests() {
+        let report = send_mode("Off", |_| {});
+        assert_eq!(
+            report[1..=11],
+            [0, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0]
+        );
+
+        let mut device = optix_device();
+        let settings = ModeSettings::default();
+        assert!(device.set_mode(99, &settings, &led_colors()).is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::BLACK; 3]).is_err());
+        assert!(device.sink.reports.is_empty());
     }
 
     #[test]

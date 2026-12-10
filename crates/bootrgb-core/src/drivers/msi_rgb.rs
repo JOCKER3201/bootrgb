@@ -40,6 +40,13 @@
 //! both nibbles) goes to the 12 colour registers 0xF0-0xFB. The colours of
 //! the header are volatile; nothing is stored.
 //!
+//! # Modes
+//!
+//! OpenRGB's `RGBController_MSIRGB` has the "Direct" mode only (value 0,
+//! per-LED colours) and an empty `DeviceUpdateMode`; so has this port.
+//! The chip's pulse and rainbow registers are not exposed by OpenRGB and
+//! are therefore left out.
+//!
 //! `/dev/port` needs root and a kernel with `CONFIG_DEVPORT` and no
 //! lockdown. The kernel's `nct6775` driver reaches the same chip; do not
 //! run both at once on the same board while changing colours.
@@ -52,6 +59,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR: &str = "MSI";
@@ -438,11 +446,36 @@ impl Device for MsiRgbBoard {
         self.initialised = true;
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// OpenRGB's only mode, "Direct".
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
     use std::collections::HashMap;
 
     /// Records writes; reads come from a register map behind the index port.
@@ -595,5 +628,17 @@ mod tests {
         assert_eq!(ports.data[0], (0x07, 0x12));
         assert_eq!(ports.data[1], (0xF0, 0x11));
         assert_eq!(ports.data.len(), 13);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].has_speed() && !modes[0].has_brightness());
     }
 }

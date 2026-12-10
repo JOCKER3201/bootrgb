@@ -33,6 +33,32 @@
 //! its modes "automatic save", so the firmware itself may keep the last
 //! committed state across power cycles.
 //!
+//! Lighting modes ([`Device::modes`]) are OpenRGB's 13 firmware effects, in
+//! its order and with its values, flags and ranges: Static, Breathe, Fade,
+//! Wink, Glide, Prism, Bokeh, Beacon, Tandem, Tidal, Astra, Cosmic and Volta,
+//! all flagged automatic save. There is no "Direct" mode. [`Device::set_mode`]
+//! does what OpenRGB's `DeviceUpdateMode()` does: for every zone in order the
+//! same 16 staged registers (mode value in 0x22, the zone's per-LED colour or
+//! black in 0x23-0x25, black in 0x26-0x28, brightness 0-100 in 0x29, speed
+//! 0-100 in 0x2A, direction 0x01 for right and 0x00 otherwise in 0x2B), then
+//! the commit. Modes without a brightness (Fade, Prism) send brightness 0
+//! and Static sends speed 0, OpenRGB's initial values for parameters a mode
+//! does not have. Fade and Prism are sent byte for byte as OpenRGB 1.1
+//! sends them: OpenRGB gives them no brightness flag, so their mode
+//! brightness stays at its initial 0 and register 0x29 gets 0. Whether the
+//! firmware shows these two effects with that brightness has not been
+//! checked on hardware yet. The mode list is the same on every card. While
+//! the motherboard drives the LEDs no mode is sent either.
+//!
+//! Colours end effects without any cached state: every
+//! [`Device::set_colors`] stages Static at full brightness on every zone in
+//! order (zone 2, the Infinity Mirror of the RTX 5090 SOLID OC, included)
+//! and commits each one, the same bytes whether a mode ran before in this
+//! process, was left running by an earlier one (another `bootrgb` command,
+//! the boot service) or never ran. The Static mode is the colour path
+//! itself: [`Device::set_mode`] with Static, its per-LED colours and
+//! brightness 100 sends exactly what `set_colors` sends.
+//!
 //! Lighting source (option `lighting_source`, not in OpenRGB): register 0x18
 //! selects what drives the LEDs. 0x01 is the card's own effects (the
 //! registers above), 0x02 is the ARGB signal of the motherboard header the
@@ -51,6 +77,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, DeviceOption, OptionChoice, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
@@ -78,11 +105,34 @@ const REG_VERSION: u8 = 0xF0;
 /// What drives the LEDs, see [`LightingSource`].
 const REG_LIGHTING_SOURCE: u8 = 0x18;
 
+/// Mode values (register 0x22), from OpenRGB.
 const MODE_STATIC: u8 = 0x01;
+const MODE_BREATHE: u8 = 0x02;
+const MODE_FADE: u8 = 0x03;
+const MODE_WINK: u8 = 0x04;
+const MODE_GLIDE: u8 = 0x08;
+const MODE_PRISM: u8 = 0x09;
+const MODE_BOKEH: u8 = 0x0A;
+const MODE_BEACON: u8 = 0x0B;
+const MODE_TANDEM: u8 = 0x18;
+const MODE_TIDAL: u8 = 0x19;
+const MODE_ASTRA: u8 = 0x20;
+const MODE_COSMIC: u8 = 0x21;
+const MODE_VOLTA: u8 = 0x22;
+
 const DIRECTION_LEFT: u8 = 0x00;
+const DIRECTION_RIGHT: u8 = 0x01;
 const BRIGHTNESS_FULL: u8 = 100;
 /// The Static mode has no speed setting; OpenRGB leaves it at 0.
 const SPEED_NONE: u8 = 0;
+
+/// Speed and brightness ranges of every mode that has them, and OpenRGB's
+/// initial speed.
+const SPEED_MIN: u32 = 0;
+const SPEED_MAX: u32 = 100;
+const SPEED_DEFAULT: u32 = 20;
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 100;
 
 const VERSION_BLOCK_LEN: usize = 32;
 const VERSION_ATTEMPTS: u32 = 3;
@@ -363,15 +413,33 @@ fn write_source(port: &mut dyn Port, source: LightingSource) -> io::Result<()> {
 /// Stages and commits every zone in Static mode. A failing write aborts
 /// before the commit of that zone, so no half-written state is applied.
 fn write_zones(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
-    for (zone, &color) in colors.iter().enumerate() {
+    let zone_colors: Vec<(Rgb, Rgb)> = colors.iter().map(|&color| (color, Rgb::BLACK)).collect();
+
+    write_zone_modes(
+        port,
+        MODE_STATIC,
+        &zone_colors,
+        BRIGHTNESS_FULL,
+        SPEED_NONE,
+        DIRECTION_LEFT,
+    )
+}
+
+/// OpenRGB's `DeviceUpdateMode()`: for every zone in order, `SetMode()`
+/// (the 16 staged registers, 3 ms apart) and `Commit()`. `zone_colors`
+/// holds colour 1 and colour 2 of each zone. A failing write aborts before
+/// the commit of that zone.
+fn write_zone_modes(
+    port: &mut dyn Port,
+    mode: u8,
+    zone_colors: &[(Rgb, Rgb)],
+    brightness: u8,
+    speed: u8,
+    direction: u8,
+) -> io::Result<()> {
+    for (zone, &(color1, color2)) in zone_colors.iter().enumerate() {
         let registers = zone_registers(
-            zone as u8,
-            MODE_STATIC,
-            color,
-            Rgb::BLACK,
-            BRIGHTNESS_FULL,
-            SPEED_NONE,
-            DIRECTION_LEFT,
+            zone as u8, mode, color1, color2, brightness, speed, direction,
         );
 
         for (offset, value) in registers.into_iter().enumerate() {
@@ -384,6 +452,80 @@ fn write_zones(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// The modes OpenRGB's `RGBController_ZotacBlackwellGPU` constructor
+/// pushes, in its order; the same for every card.
+fn lighting_modes() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u8| {
+        ModeInfo::new(name, u32::from(value)).with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT);
+    let left_right =
+        |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Left);
+    // Brightness, speed and per-LED colours, the most common combination
+    let colored =
+        |name: &str, value: u8| speed(brightness(effect(name, value))).with_per_led_colors();
+
+    vec![
+        brightness(effect("Static", MODE_STATIC)).with_per_led_colors(),
+        colored("Breathe", MODE_BREATHE),
+        speed(effect("Fade", MODE_FADE)),
+        colored("Wink", MODE_WINK),
+        left_right(colored("Glide", MODE_GLIDE)),
+        left_right(speed(effect("Prism", MODE_PRISM))),
+        colored("Bokeh", MODE_BOKEH),
+        colored("Beacon", MODE_BEACON),
+        colored("Tandem", MODE_TANDEM),
+        left_right(colored("Tidal", MODE_TIDAL)),
+        colored("Astra", MODE_ASTRA),
+        colored("Cosmic", MODE_COSMIC),
+        colored("Volta", MODE_VOLTA),
+    ]
+}
+
+/// Colour 1 and colour 2 of each of `zone_count` zones for a mode, as
+/// OpenRGB's `DeviceUpdateZoneLEDs()` picks them: the zone's own LED colour
+/// for per-LED colours, the first two mode colours for mode-specific
+/// colours, black otherwise. Colour 2 is black unless the mode has its own
+/// colours. `colors` must hold `zone_count` colours for per-LED colours.
+fn mode_zone_colors(settings: &ModeSettings, colors: &[Rgb], zone_count: usize) -> Vec<(Rgb, Rgb)> {
+    (0..zone_count)
+        .map(|zone| match settings.color_mode {
+            ColorMode::PerLed => (colors[zone], Rgb::BLACK),
+            ColorMode::ModeSpecific => (
+                settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+                settings.colors.get(1).copied().unwrap_or(Rgb::BLACK),
+            ),
+            ColorMode::None | ColorMode::Random => (Rgb::BLACK, Rgb::BLACK),
+        })
+        .collect()
+}
+
+/// Sends `mode` with `settings` to all `zone_count` zones.
+fn write_mode(
+    port: &mut dyn Port,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+    zone_count: usize,
+) -> io::Result<()> {
+    let direction = if settings.direction == Direction::Right {
+        DIRECTION_RIGHT
+    } else {
+        DIRECTION_LEFT
+    };
+
+    write_zone_modes(
+        port,
+        mode.value as u8,
+        &mode_zone_colors(settings, colors, zone_count),
+        settings.brightness.min(BRIGHTNESS_MAX) as u8,
+        settings.speed.min(SPEED_MAX) as u8,
+        direction,
+    )
 }
 
 struct ZotacBlackwell;
@@ -565,6 +707,53 @@ impl Device for ZotacGpu {
 
         write_zones(&mut port, colors)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        lighting_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = lighting_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if self.source == Some(LightingSource::Motherboard) {
+            return Err(Error::unsupported(format!(
+                "{}: {MOTHERBOARD_CONTROL}",
+                self.info.name
+            )));
+        }
+
+        let zone_count = self.info.zones.len();
+
+        if settings.color_mode == ColorMode::PerLed && colors.len() != self.info.led_count() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.info.led_count(),
+                colors.len()
+            )));
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: ADDRESS,
+        };
+
+        write_mode(&mut port, &mode, settings, colors, zone_count).map_err(|err| {
+            Error::io(
+                format!("setting mode {} on {}", mode.name, self.info.name),
+                err,
+            )
+        })
     }
 
     fn options(&self) -> Vec<DeviceOption> {
@@ -852,6 +1041,285 @@ mod tests {
             .writes
             .iter()
             .all(|&(register, _)| register != REG_COMMIT));
+    }
+
+    /// OpenRGB's `MODE_FLAG_*` numbers.
+    const OPENRGB_SPEED: u32 = 1 << 0;
+    const OPENRGB_DIRECTION_LR: u32 = 1 << 1;
+    const OPENRGB_BRIGHTNESS: u32 = 1 << 4;
+    const OPENRGB_PER_LED_COLOR: u32 = 1 << 5;
+    const OPENRGB_AUTOMATIC_SAVE: u32 = 1 << 9;
+
+    fn mode_named(name: &str) -> (usize, ModeInfo) {
+        let modes = lighting_modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (index, modes[index].clone())
+    }
+
+    /// The 16 staged registers and the commit of one zone, as OpenRGB's
+    /// `SetMode()` and `Commit()` write them.
+    fn openrgb_zone_writes(zone: u8, registers: [u8; 16]) -> Vec<(u8, u8)> {
+        let mut writes: Vec<(u8, u8)> = registers
+            .into_iter()
+            .enumerate()
+            .map(|(offset, value)| (0x20 + offset as u8, value))
+            .collect();
+        assert_eq!(writes[1], (0x21, zone));
+        writes.push((0x17, 0x01));
+        writes
+    }
+
+    #[test]
+    fn modes_match_openrgb() {
+        let modes = lighting_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+
+        let a = OPENRGB_AUTOMATIC_SAVE;
+        let b = OPENRGB_BRIGHTNESS;
+        let s = OPENRGB_SPEED;
+        let d = OPENRGB_DIRECTION_LR;
+        let p = OPENRGB_PER_LED_COLOR;
+        let expected: [(&str, u32, u32); 13] = [
+            ("Static", 0x01, a | b | p),
+            ("Breathe", 0x02, a | b | s | p),
+            ("Fade", 0x03, a | s),
+            ("Wink", 0x04, a | b | s | p),
+            ("Glide", 0x08, a | b | s | d | p),
+            ("Prism", 0x09, a | s | d),
+            ("Bokeh", 0x0A, a | b | s | p),
+            ("Beacon", 0x0B, a | b | s | p),
+            ("Tandem", 0x18, a | b | s | p),
+            ("Tidal", 0x19, a | b | s | d | p),
+            ("Astra", 0x20, a | b | s | p),
+            ("Cosmic", 0x21, a | b | s | p),
+            ("Volta", 0x22, a | b | s | p),
+        ];
+        assert_eq!(modes.len(), expected.len());
+
+        for (mode, (name, value, flags)) in modes.iter().zip(expected) {
+            assert_eq!(mode.name, name);
+            assert_eq!(mode.value, value, "{name}");
+            assert_eq!(mode.flags.bits(), flags, "{name}");
+            assert!(mode.saves_automatically(), "{name}");
+            assert!(!mode.requires_entire_device(), "{name}");
+            assert_eq!(mode.colors_min, 0, "{name}");
+            assert_eq!(mode.colors_max, 0, "{name}");
+            assert!(mode.defaults.colors.is_empty(), "{name}");
+            assert_eq!(mode.defaults.direction, Direction::Left, "{name}");
+
+            if mode.has_speed() {
+                assert_eq!((mode.speed_min, mode.speed_max), (0, 100), "{name}");
+                assert_eq!(mode.defaults.speed, 20, "{name}");
+            } else {
+                assert_eq!(mode.defaults.speed, 0, "{name}");
+            }
+            if mode.has_brightness() {
+                assert_eq!(
+                    (mode.brightness_min, mode.brightness_max),
+                    (0, 100),
+                    "{name}"
+                );
+                assert_eq!(mode.defaults.brightness, 100, "{name}");
+            } else {
+                assert_eq!(mode.defaults.brightness, 0, "{name}");
+            }
+
+            let color_mode = if flags & p != 0 {
+                ColorMode::PerLed
+            } else {
+                ColorMode::None
+            };
+            assert_eq!(mode.defaults.color_mode, color_mode, "{name}");
+        }
+    }
+
+    #[test]
+    fn static_mode_sends_what_set_colors_sends() {
+        let (_, stat) = mode_named("Static");
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+        let mut by_mode = Fake::default();
+        write_mode(&mut by_mode, &stat, &stat.defaults, &colors, 3).unwrap();
+        let mut by_colors = Fake::default();
+        write_zones(&mut by_colors, &colors).unwrap();
+
+        assert_eq!(by_mode.writes, by_colors.writes);
+        assert_eq!(by_mode.pauses, by_colors.pauses);
+        assert_eq!(by_mode.writes.len(), 3 * 17);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect_on_every_zone() {
+        // `ZotacGpu` holds a real bus, so this drives the two write plans
+        // it uses, `write_mode` and `write_zones`, through the fake port.
+        // Three zones, as on the RTX 5090 SOLID OC (zone 2 = Infinity Mirror)
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let mut fresh = Fake::default();
+        write_zones(&mut fresh, &colors).unwrap();
+
+        let mut expected = Vec::new();
+        for (zone, color) in colors.iter().enumerate() {
+            expected.extend(openrgb_zone_writes(
+                zone as u8,
+                [
+                    0, zone as u8, 0x01, color.r, color.g, color.b, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0,
+                ],
+            ));
+        }
+        assert_eq!(fresh.writes, expected);
+
+        for (index, mode) in lighting_modes().iter().enumerate() {
+            for color_mode in mode.color_modes() {
+                let settings = mode.settings(&crate::mode::ModeChoice {
+                    color_mode: Some(color_mode),
+                    ..crate::mode::ModeChoice::new(mode.name.clone())
+                });
+                let mut fake = Fake::default();
+                write_mode(&mut fake, mode, &settings, &[Rgb::WHITE; 3], 3).unwrap();
+                assert_eq!(fake.writes.len(), 3 * 17, "{}", mode.name);
+                assert_eq!(fake.writes[34..36], [(0x20, 0), (0x21, 2)], "{}", mode.name);
+                fake.writes.clear();
+                fake.pauses.clear();
+
+                write_zones(&mut fake, &colors).unwrap();
+                assert_eq!(fake.writes, fresh.writes, "mode {index} ({})", mode.name);
+                assert_eq!(fake.pauses, fresh.pauses, "mode {index} ({})", mode.name);
+            }
+        }
+    }
+
+    #[test]
+    fn breathe_sends_speed_brightness_and_per_led_colours() {
+        let (_, breathe) = mode_named("Breathe");
+        let settings = breathe.settings(&crate::mode::ModeChoice {
+            speed: Some(55),
+            brightness: Some(40),
+            ..crate::mode::ModeChoice::new("Breathe")
+        });
+        let colors = [Rgb::new(0xFF, 0, 0), Rgb::new(0, 0xFF, 0)];
+
+        let mut fake = Fake::default();
+        write_mode(&mut fake, &breathe, &settings, &colors, 2).unwrap();
+
+        let mut expected =
+            openrgb_zone_writes(0, [0, 0, 0x02, 0xFF, 0, 0, 0, 0, 0, 40, 55, 0, 0, 0, 0, 0]);
+        expected.extend(openrgb_zone_writes(
+            1,
+            [0, 1, 0x02, 0, 0xFF, 0, 0, 0, 0, 40, 55, 0, 0, 0, 0, 0],
+        ));
+        assert_eq!(fake.writes, expected);
+
+        let mut pauses = vec![REGISTER_DELAY; 16];
+        pauses.push(COMMIT_DELAY);
+        assert_eq!(fake.pauses, pauses.repeat(2));
+    }
+
+    #[test]
+    fn glide_sends_the_direction() {
+        let (_, glide) = mode_named("Glide");
+        let colors = [Rgb::new(9, 8, 7)];
+
+        for (direction, register) in [(Direction::Left, 0x00), (Direction::Right, 0x01)] {
+            let settings = glide.settings(&crate::mode::ModeChoice {
+                direction: Some(direction),
+                ..crate::mode::ModeChoice::new("Glide")
+            });
+            let mut fake = Fake::default();
+            write_mode(&mut fake, &glide, &settings, &colors, 1).unwrap();
+
+            assert_eq!(
+                fake.writes,
+                openrgb_zone_writes(
+                    0,
+                    [0, 0, 0x08, 9, 8, 7, 0, 0, 0, 100, 20, register, 0, 0, 0, 0]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn prism_and_fade_send_black_and_brightness_zero() {
+        let (_, prism) = mode_named("Prism");
+        let settings = prism.settings(&crate::mode::ModeChoice {
+            speed: Some(100),
+            direction: Some(Direction::Right),
+            // Not offered: OpenRGB's initial brightness 0 stays
+            brightness: Some(80),
+            ..crate::mode::ModeChoice::new("Prism")
+        });
+        let colors = [Rgb::WHITE; 3];
+
+        let mut fake = Fake::default();
+        write_mode(&mut fake, &prism, &settings, &colors, 3).unwrap();
+        assert_eq!(fake.writes.len(), 3 * 17);
+        assert_eq!(
+            &fake.writes[34..],
+            openrgb_zone_writes(2, [0, 2, 0x09, 0, 0, 0, 0, 0, 0, 0, 100, 0x01, 0, 0, 0, 0])
+                .as_slice()
+        );
+
+        let (_, fade) = mode_named("Fade");
+        let mut fake = Fake::default();
+        write_mode(&mut fake, &fade, &fade.defaults, &[], 2).unwrap();
+        assert_eq!(
+            &fake.writes[17..],
+            openrgb_zone_writes(1, [0, 1, 0x03, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0]).as_slice()
+        );
+    }
+
+    #[test]
+    fn mode_colours_go_to_colour_one_and_two() {
+        // No ZOTAC mode has mode-specific colours; this is OpenRGB's
+        // `MODE_COLORS_MODE_SPECIFIC` branch of `DeviceUpdateZoneLEDs()`
+        let settings = ModeSettings {
+            color_mode: ColorMode::ModeSpecific,
+            colors: vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)],
+            ..ModeSettings::default()
+        };
+        assert_eq!(
+            mode_zone_colors(&settings, &[], 2),
+            [(Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)); 2]
+        );
+
+        let one = ModeSettings {
+            colors: vec![Rgb::new(1, 2, 3)],
+            ..settings.clone()
+        };
+        assert_eq!(
+            mode_zone_colors(&one, &[], 1),
+            [(Rgb::new(1, 2, 3), Rgb::BLACK)]
+        );
+
+        let random = ModeSettings {
+            color_mode: ColorMode::Random,
+            ..ModeSettings::default()
+        };
+        assert_eq!(
+            mode_zone_colors(&random, &[Rgb::WHITE], 1),
+            [(Rgb::BLACK, Rgb::BLACK)]
+        );
+    }
+
+    #[test]
+    fn a_failed_mode_write_is_not_committed() {
+        let (_, volta) = mode_named("Volta");
+        let mut fake = Fake {
+            fail_write_at: Some(20),
+            ..Fake::default()
+        };
+        assert!(write_mode(&mut fake, &volta, &volta.defaults, &[Rgb::WHITE; 2], 2).is_err());
+        assert_eq!(fake.writes.len(), 20);
+        assert_eq!(
+            fake.writes
+                .iter()
+                .filter(|&&(register, _)| register == REG_COMMIT)
+                .count(),
+            1
+        );
+        assert!(fake
+            .writes
+            .iter()
+            .all(|&(register, _)| (0x20..=0x2F).contains(&register) || register == REG_COMMIT));
     }
 
     #[test]

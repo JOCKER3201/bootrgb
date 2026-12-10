@@ -35,6 +35,12 @@
 //! No save command exists in this protocol (OpenRGB marks the device as
 //! not saveable) and none is sent.
 //!
+//! # Lighting modes
+//!
+//! OpenRGB's controller has exactly one mode, "Direct" (value 0xFFFF, per-LED
+//! colours), and its `DeviceUpdateMode` sends nothing, so [`Device::modes`]
+//! lists just that and `set_mode` is `set_colors`.
+//!
 //! # LED layout
 //!
 //! One zone, "Keyboard": 98 LEDs on the Pro, 102 on the VK99, in OpenRGB's
@@ -51,6 +57,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "valkyrie_keyboard";
@@ -477,6 +484,32 @@ impl<S: Sink + Send> Device for ValkyrieDevice<S> {
         self.send_frame(colors)
             .map_err(|err| Error::io(format!("writing the colours of {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        valkyrie_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        }
+
+        // OpenRGB's `DeviceUpdateMode` is empty; "Direct" is the colours.
+        self.set_colors(colors)
+    }
+}
+
+/// The mode list of `RGBController_ValkyrieKeyboard`: "Direct" only.
+fn valkyrie_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0xFFFF).with_per_led_colors()]
 }
 
 /// The model of a matching node.
@@ -596,6 +629,7 @@ mod tests {
     use super::*;
     use crate::dmi::DmiInfo;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
 
@@ -649,6 +683,47 @@ mod tests {
             info: device_info("hid:05ac:024f:x".into(), model, String::new()),
             model,
             sink: Recorder::default(),
+        }
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = valkyrie_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(modes[0].flags == crate::mode::ModeFlags::PER_LED_COLOR);
+
+        for model in [Model::Pro, Model::Normal] {
+            assert_eq!(device(model).modes(), modes);
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_what_set_colors_sends() {
+        for model in [Model::Pro, Model::Normal] {
+            let colors: Vec<Rgb> = (0..model.led_count())
+                .map(|i| Rgb::new(i as u8, 2 * i as u8, 3))
+                .collect();
+
+            let mut by_colors = device(model);
+            by_colors.set_colors(&colors).unwrap();
+
+            let mut by_mode = device(model);
+            let modes = by_mode.modes();
+            let settings = modes[0].settings(&ModeChoice::new("Direct"));
+            by_mode.set_mode(0, &settings, &colors).unwrap();
+
+            assert!(!by_colors.sink.sent.is_empty());
+            assert_eq!(by_mode.sink.sent, by_colors.sink.sent);
+
+            let mut bad = device(model);
+            assert!(bad.set_mode(1, &settings, &colors).is_err());
+            assert!(bad.set_mode(0, &settings, &colors[1..]).is_err());
+            assert!(bad.sink.sent.is_empty());
         }
     }
 

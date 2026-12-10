@@ -21,10 +21,19 @@
 //! black the report selects the Off mode (0x00); a black zone next to
 //! coloured ones becomes red, exactly as in OpenRGB.
 //!
+//! Lighting modes, as OpenRGB's eight (Custom, Static, Off, Breathing,
+//! Rainbow, Meteor, Ripple, Dimming): every mode is one such report,
+//! `07 FF <mode value> <colour> <direction> <speed> <brightness>`.
+//! Custom takes the per-zone colours (above). Static, Breathing and
+//! Dimming take one palette colour from the mode colour (black = Off), and
+//! Breathing shifts the index by one because index 0 means "random";
+//! Breathing with random colours sends 0. The direction byte (Rainbow and
+//! Meteor), the speed byte and the brightness byte are written for the
+//! modes that have them. There are no zone modes. "Custom" is the mode
+//! `set_colors` uses.
+//!
 //! The keyboard stores the mode it was given (OpenRGB marks every mode
-//! "automatic save"); there is no save command and none is sent. The
-//! effect modes (static, breathing, rainbow, meteor, ripple, dimming) are
-//! not ported.
+//! "automatic save"); there is no save command and none is sent.
 
 use std::io;
 use std::thread;
@@ -35,6 +44,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "msi_vigor";
@@ -53,8 +63,18 @@ const LED_COUNT: usize = 6;
 const PAUSE: Duration = Duration::from_millis(10);
 
 const MODE_OFF: u8 = 0x00;
+const MODE_STATIC: u8 = 0x10;
+const MODE_BREATHING: u8 = 0x20;
+const MODE_RAINBOW: u8 = 0x30;
+const MODE_METEOR: u8 = 0x40;
+const MODE_RIPPLE: u8 = 0x50;
+const MODE_DIMMING: u8 = 0x60;
 const MODE_CUSTOM: u8 = 0x70;
-const BRIGHTNESS_MAX: u8 = 0x03;
+
+const BRIGHTNESS_MIN: u32 = 0x01;
+const BRIGHTNESS_MAX: u32 = 0x03;
+const SPEED_MIN: u32 = 0x01;
+const SPEED_MAX: u32 = 0x03;
 
 /// `argb_colour_index_data[r][g][b]`, with r, g and b 0 or 1.
 const PALETTE: [[[u8; 2]; 2]; 2] = [[[0x00, 0x04], [0x02, 0x03]], [[0x00, 0x05], [0x01, 0x06]]];
@@ -73,29 +93,110 @@ fn colour_index(color: Rgb) -> u8 {
     PALETTE[on(color.r)][on(color.g)][on(color.b)]
 }
 
-/// `SetMode` for the Custom mode: the report for six zone colours.
-fn custom_report(colors: &[Rgb; LED_COUNT]) -> [u8; REPORT_SIZE] {
+/// OpenRGB's mode list (`RGBController_MSIVigorGK30`). The mode colours
+/// start black like OpenRGB's `colors.resize(1)`; one colour is all the
+/// keyboard takes.
+fn mode_list() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_MIN, SPEED_MAX, SPEED_MIN);
+    let color = |mode: ModeInfo| mode.with_mode_colors(1, 1, &[Rgb::BLACK]);
+
+    vec![
+        brightness(ModeInfo::new("Custom", u32::from(MODE_CUSTOM)).with_per_led_colors())
+            .with_flags(save),
+        brightness(color(ModeInfo::new("Static", u32::from(MODE_STATIC)))).with_flags(save),
+        ModeInfo::new("Off", u32::from(MODE_OFF)).with_flags(save),
+        speed(brightness(
+            color(ModeInfo::new("Breathing", u32::from(MODE_BREATHING))).with_random_colors(),
+        ))
+        .with_flags(save),
+        speed(brightness(ModeInfo::new(
+            "Rainbow",
+            u32::from(MODE_RAINBOW),
+        )))
+        .with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+        .with_flags(save),
+        speed(brightness(ModeInfo::new("Meteor", u32::from(MODE_METEOR))))
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+            .with_flags(save),
+        speed(brightness(ModeInfo::new("Ripple", u32::from(MODE_RIPPLE)))).with_flags(save),
+        speed(brightness(color(ModeInfo::new(
+            "Dimming",
+            u32::from(MODE_DIMMING),
+        ))))
+        .with_flags(save),
+    ]
+}
+
+/// `MSIVigorGK30Controller::SetMode`: the report for `mode` with its
+/// settings. `colors` are the six per-zone colours (Custom).
+fn mode_report(mode: &ModeInfo, settings: &ModeSettings, colors: &[Rgb]) -> [u8; REPORT_SIZE] {
     let mut report = [0u8; REPORT_SIZE];
+    let color_at = |index: usize| colors.get(index).copied().unwrap_or(Rgb::BLACK);
 
     report[0] = REPORT_ID;
     report[1] = 0xFF;
+    report[2] = mode.value as u8;
 
-    // Black is not a palette colour: all black means Off
-    if colors.iter().all(|color| *color == Rgb::BLACK) {
-        report[2] = MODE_OFF;
-        return report;
+    match settings.color_mode {
+        // One colour; black is not a palette colour, so it selects Off
+        ColorMode::ModeSpecific => {
+            let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+
+            if color == Rgb::BLACK {
+                report[2] = MODE_OFF;
+                return report;
+            }
+
+            report[3] = colour_index(color);
+        }
+        // Six zone colours, two per byte; all black selects Off
+        ColorMode::PerLed => {
+            if (0..LED_COUNT).all(|zone| color_at(zone) == Rgb::BLACK) {
+                report[2] = MODE_OFF;
+                return report;
+            }
+
+            for zone in 0..LED_COUNT {
+                let index = colour_index(color_at(zone));
+
+                report[3 + zone / 2] += if zone % 2 == 0 { index << 4 } else { index };
+            }
+        }
+        ColorMode::None | ColorMode::Random => {}
     }
 
-    report[2] = MODE_CUSTOM;
-
-    for (zone, color) in colors.iter().enumerate() {
-        let index = colour_index(*color);
-
-        report[3 + zone / 2] += if zone % 2 == 0 { index << 4 } else { index };
+    // The palette index is shifted in Breathing: 0 means random
+    if mode.value == u32::from(MODE_BREATHING) {
+        if settings.color_mode == ColorMode::Random {
+            report[3] = 0x00;
+        } else {
+            report[3] += 1;
+        }
     }
 
-    report[6] = BRIGHTNESS_MAX;
+    if mode.has(ModeFlags::DIRECTION_LR) {
+        report[4] = settings.direction.openrgb_value() as u8;
+    }
+
+    if mode.has_speed() {
+        report[5] = settings.speed as u8;
+    }
+
+    if mode.has_brightness() {
+        report[6] = settings.brightness as u8;
+    }
+
     report
+}
+
+/// `SetMode` for the Custom mode: the report for six zone colours.
+fn custom_report(colors: &[Rgb; LED_COUNT]) -> [u8; REPORT_SIZE] {
+    let custom = &mode_list()[0];
+
+    mode_report(custom, &custom.defaults, colors)
 }
 
 /// The feature report channel, so reports can be checked in the tests.
@@ -133,6 +234,26 @@ impl<P: Port + Send> Device for VigorDevice<P> {
         self.port
             .send_feature(&custom_report(&zones))
             .map_err(|err| Error::io(format!("{DEVICE_NAME}: setting colours"), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{DEVICE_NAME}: no mode {index}")))?;
+
+        self.port
+            .send_feature(&mode_report(&mode, settings, colors))
+            .map_err(|err| Error::io(format!("{DEVICE_NAME}: setting mode {}", mode.name), err))
     }
 }
 
@@ -234,6 +355,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
 
@@ -397,5 +519,256 @@ mod tests {
             ..controller
         };
         assert!(import_with(&moved, &nodes).is_none());
+    }
+
+    fn report_for(name: &str, choice: ModeChoice, colors: &[Rgb]) -> [u8; REPORT_SIZE] {
+        let modes = mode_list();
+        let mut device = VigorDevice {
+            info: device_info(&node(Some(1), 0xFF01, 1)),
+            port: Recorder::default(),
+        };
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+
+        device.set_mode(index, &settings, colors).unwrap();
+        assert_eq!(device.port.reports.len(), 1);
+        device.port.reports[0].clone().try_into().unwrap()
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Static",
+                "Off",
+                "Breathing",
+                "Rainbow",
+                "Meteor",
+                "Ripple",
+                "Dimming"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x70, 0x10, 0x00, 0x20, 0x30, 0x40, 0x50, 0x60]);
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+
+        let custom = &modes[0];
+        assert_eq!(custom.defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(
+            (
+                custom.brightness_min,
+                custom.brightness_max,
+                custom.defaults.brightness
+            ),
+            (1, 3, 3)
+        );
+
+        let breathing = &modes[3];
+        assert_eq!(
+            breathing.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(breathing.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(breathing.defaults.speed, 1);
+
+        assert_eq!(modes[4].directions(), [Direction::Left, Direction::Right]);
+        assert!(modes[6].directions().is_empty());
+        assert!(!modes[2].has_speed() && !modes[2].has_brightness());
+    }
+
+    #[test]
+    fn custom_mode_is_what_set_colors_sends() {
+        let colors = [
+            Rgb::new(255, 0, 0),
+            Rgb::new(0, 255, 0),
+            Rgb::new(0, 0, 255),
+            Rgb::WHITE,
+            Rgb::new(255, 255, 0),
+            Rgb::new(255, 0, 255),
+        ];
+        let report = report_for("Custom", ModeChoice::new("Custom"), &colors);
+
+        assert_eq!(report, [0x07, 0xFF, 0x70, 0x02, 0x46, 0x15, 0x03, 0x00]);
+        assert_eq!(report, custom_report(&colors));
+
+        // Brightness is a parameter of Custom
+        let dim = report_for(
+            "Custom",
+            ModeChoice {
+                brightness: Some(1),
+                ..ModeChoice::new("Custom")
+            },
+            &colors,
+        );
+        assert_eq!(dim[6], 1);
+        assert_eq!(&dim[..6], &report[..6]);
+    }
+
+    #[test]
+    fn static_sends_one_palette_colour() {
+        let report = report_for(
+            "Static",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(0, 255, 255)]),
+                brightness: Some(2),
+                ..ModeChoice::new("Static")
+            },
+            &[Rgb::BLACK; 6],
+        );
+
+        // Cyan is index 3; no speed and no direction in Static
+        assert_eq!(report, [0x07, 0xFF, 0x10, 0x03, 0x00, 0x00, 0x02, 0x00]);
+
+        // A black mode colour selects Off, nothing else is sent
+        let off = report_for("Static", ModeChoice::new("Static"), &[Rgb::WHITE; 6]);
+        assert_eq!(off, [0x07, 0xFF, 0x00, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn off_has_no_parameters() {
+        let report = report_for("Off", ModeChoice::new("Off"), &[Rgb::WHITE; 6]);
+
+        assert_eq!(report, [0x07, 0xFF, 0x00, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn breathing_shifts_the_palette_index() {
+        let red = report_for(
+            "Breathing",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(255, 0, 0)]),
+                speed: Some(3),
+                brightness: Some(2),
+                ..ModeChoice::new("Breathing")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        // Red (index 0) becomes 1; speed 3, brightness 2
+        assert_eq!(red, [0x07, 0xFF, 0x20, 0x01, 0x00, 0x03, 0x02, 0x00]);
+
+        let white = report_for(
+            "Breathing",
+            ModeChoice {
+                colors: Some(vec![Rgb::WHITE]),
+                ..ModeChoice::new("Breathing")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        assert_eq!(white[3], 0x07);
+
+        // Random colours: palette byte 0
+        let random = report_for(
+            "Breathing",
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::new("Breathing")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        assert_eq!(random, [0x07, 0xFF, 0x20, 0x00, 0x00, 0x01, 0x03, 0x00]);
+    }
+
+    #[test]
+    fn rainbow_and_meteor_send_direction_speed_brightness() {
+        let rainbow = report_for(
+            "Rainbow",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                speed: Some(2),
+                brightness: Some(1),
+                ..ModeChoice::new("Rainbow")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        assert_eq!(rainbow, [0x07, 0xFF, 0x30, 0x00, 0x01, 0x02, 0x01, 0x00]);
+
+        let meteor = report_for("Meteor", ModeChoice::new("Meteor"), &[Rgb::BLACK; 6]);
+        assert_eq!(meteor, [0x07, 0xFF, 0x40, 0x00, 0x00, 0x01, 0x03, 0x00]);
+    }
+
+    #[test]
+    fn ripple_has_no_direction_and_dimming_a_colour() {
+        let ripple = report_for(
+            "Ripple",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                speed: Some(3),
+                ..ModeChoice::new("Ripple")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        assert_eq!(ripple, [0x07, 0xFF, 0x50, 0x00, 0x00, 0x03, 0x03, 0x00]);
+
+        let dimming = report_for(
+            "Dimming",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(0, 0, 255)]),
+                speed: Some(2),
+                ..ModeChoice::new("Dimming")
+            },
+            &[Rgb::BLACK; 6],
+        );
+        // Blue is index 4, not shifted outside Breathing
+        assert_eq!(dimming, [0x07, 0xFF, 0x60, 0x04, 0x00, 0x02, 0x03, 0x00]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        let colors = [
+            Rgb::new(255, 0, 0),
+            Rgb::new(0, 255, 0),
+            Rgb::new(0, 0, 255),
+            Rgb::new(255, 255, 0),
+            Rgb::new(0, 255, 255),
+            Rgb::new(255, 0, 255),
+        ];
+        let mut fresh = VigorDevice {
+            info: device_info(&node(Some(1), 0xFF01, 1)),
+            port: Recorder::default(),
+        };
+
+        fresh.set_colors(&colors).unwrap();
+
+        // The keyboard keeps no state here: every report names its mode, so
+        // the colours are the Custom report whatever ran before
+        for index in 1..mode_list().len() {
+            let mut device = VigorDevice {
+                info: device_info(&node(Some(1), 0xFF01, 1)),
+                port: Recorder::default(),
+            };
+            let mode = device.modes()[index].clone();
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+            device.set_colors(&colors).unwrap();
+            device.set_mode(index, &settings, &colors).unwrap();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(device.port.reports.len(), 3, "{}", mode.name);
+            assert_eq!(
+                device.port.reports[2], fresh.port.reports[0],
+                "{}",
+                mode.name
+            );
+            assert_eq!(device.port.reports[2][2], MODE_CUSTOM, "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn unknown_mode_is_unsupported() {
+        let mut device = VigorDevice {
+            info: device_info(&node(Some(1), 0xFF01, 1)),
+            port: Recorder::default(),
+        };
+
+        assert!(device
+            .set_mode(8, &ModeSettings::default(), &[Rgb::BLACK; 6])
+            .is_err());
+        assert!(device.port.reports.is_empty());
     }
 }

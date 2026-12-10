@@ -37,6 +37,13 @@
 //!
 //! The device id is `nvapi:<ven>:<dev>:<subven>:<subdev>`, with `#2`, `#3`,
 //! ... for several identical cards.
+//!
+//! # Lighting modes
+//!
+//! OpenRGB's controller has two modes, "Off" (value 0) and "Direct" (value
+//! 1, brightness 0-100, per-LED colours). Both go through the same
+//! per-zone `setZone` write as [`Device::set_colors`]: Direct with the
+//! chosen brightness, Off with black and brightness 0.
 
 use std::fs;
 use std::io;
@@ -45,12 +52,17 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::sysfs;
 
 /// Brightness of OpenRGB's Direct mode (percent).
 const BRIGHTNESS_FULL: u8 = 100;
+
+/// OpenRGB's mode values (`NVIDIA_ILLUMINATION_OFF`, `..._DIRECT`).
+const MODE_OFF: u32 = 0;
+const MODE_DIRECT: u32 = 1;
 
 /// Whether a card makes use of the white channel of its RGBW zones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -672,6 +684,38 @@ impl Device for NvidiaGpu {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.update_zones(colors, BRIGHTNESS_FULL)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        illumination_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = illumination_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        match mode.value {
+            MODE_OFF => {
+                // setZone(OFF): black at brightness 0 in every zone
+                let black = vec![Rgb::BLACK; self.types.len()];
+                self.update_zones(&black, 0)
+            }
+            _ => self.update_zones(colors, settings.brightness.min(100) as u8),
+        }
+    }
+}
+
+impl NvidiaGpu {
+    /// OpenRGB `DeviceUpdateLEDs`: `setZone` for every zone.
+    fn update_zones(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         if colors.len() != self.types.len() {
             return Err(Error::protocol(format!(
                 "{} takes {} colours, got {}",
@@ -682,7 +726,7 @@ impl Device for NvidiaGpu {
         }
 
         for (zone, (&zone_type, &color)) in self.types.iter().zip(colors).enumerate() {
-            let update = zone_update(zone_type, color, BRIGHTNESS_FULL, self.card.white);
+            let update = zone_update(zone_type, color, brightness, self.card.white);
 
             self.gpu.update_zone(zone, update).map_err(|err| {
                 Error::io(format!("setting zone {zone} of {}", self.info.name), err)
@@ -691,6 +735,16 @@ impl Device for NvidiaGpu {
 
         Ok(())
     }
+}
+
+/// The modes of `RGBController_NVIDIAIlluminationV1`.
+fn illumination_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_brightness(0, 100, 100)
+            .with_per_led_colors(),
+    ]
 }
 
 #[cfg(test)]
@@ -921,6 +975,111 @@ mod tests {
                 (1, ZoneUpdate::SingleColorBrightness(0)),
             ]
         );
+    }
+
+    #[test]
+    fn modes_off_and_direct() {
+        let recorder = Recorder::default();
+        let mut found = build_devices(
+            "nvidia_illumination",
+            adapters(&[rtx_4090_fe()], &recorder),
+            &mut Vec::new(),
+        );
+        let mut gpu = found.remove(0);
+        let modes = gpu.modes();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Off", 0));
+        assert_eq!(modes[0].flags.bits(), 0);
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Direct", 1));
+        assert_eq!(modes[1].flags.bits(), (1 << 4) | (1 << 5));
+        assert_eq!(
+            (
+                modes[1].brightness_min,
+                modes[1].brightness_max,
+                modes[1].defaults.brightness
+            ),
+            (0, 100, 100)
+        );
+        assert!(gpu.zone_modes(0).is_empty());
+        assert!(gpu
+            .set_mode(2, &modes[0].defaults, &[Rgb::WHITE; 2])
+            .is_err());
+
+        // Direct with a brightness of 36: RGBW zone and single colour zone
+        let mut settings = modes[1].defaults.clone();
+        settings.brightness = 36;
+        gpu.set_mode(1, &settings, &[Rgb::new(10, 20, 30), Rgb::WHITE])
+            .unwrap();
+        // Off ignores the colours: black at brightness 0 everywhere
+        gpu.set_mode(0, &modes[0].defaults, &[Rgb::WHITE; 2])
+            .unwrap();
+
+        let updates = recorder.updates.lock().unwrap();
+        assert_eq!(
+            *updates,
+            [
+                (
+                    0,
+                    ZoneUpdate::Rgbw {
+                        red: 10,
+                        green: 20,
+                        blue: 30,
+                        white: 0,
+                        brightness: 36
+                    }
+                ),
+                (1, ZoneUpdate::SingleColorBrightness(36)),
+                (
+                    0,
+                    ZoneUpdate::Rgbw {
+                        red: 0,
+                        green: 0,
+                        blue: 0,
+                        white: 0,
+                        brightness: 0
+                    }
+                ),
+                (1, ZoneUpdate::SingleColorBrightness(0)),
+            ]
+        );
+    }
+
+    /// The colour path keeps no state: after Off (black at brightness 0) or a
+    /// dimmed Direct, `set_colors` writes every zone again at full
+    /// brightness, exactly as on a fresh card.
+    #[test]
+    fn set_colors_after_mode_restores_the_zones() {
+        let colors = [Rgb::new(10, 20, 30), Rgb::WHITE];
+        let new_gpu = |recorder: &Recorder| {
+            build_devices(
+                "nvidia_illumination",
+                adapters(&[rtx_4090_fe()], recorder),
+                &mut Vec::new(),
+            )
+            .remove(0)
+        };
+
+        let fresh = Recorder::default();
+        new_gpu(&fresh).set_colors(&colors).unwrap();
+        let expected = fresh.updates.lock().unwrap().clone();
+        assert_eq!(expected.len(), 2);
+
+        let recorder = Recorder::default();
+        let mut gpu = new_gpu(&recorder);
+        let modes = gpu.modes();
+
+        for (index, mode) in modes.iter().enumerate() {
+            let mut settings = mode.defaults.clone();
+            settings.brightness = 0;
+            gpu.set_mode(index, &settings, &colors).unwrap();
+            let before = recorder.updates.lock().unwrap().len();
+            gpu.set_colors(&colors).unwrap();
+
+            let updates = recorder.updates.lock().unwrap();
+            assert_eq!(updates[before..], expected[..], "after {}", mode.name);
+        }
     }
 
     #[test]

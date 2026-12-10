@@ -14,6 +14,28 @@
       "enabled": true,
       "colors": ["ff0000", "ff7f00", "ffff00", "00ff00", "00ffff", "0000ff", "7f00ff", "ff00ff"],
       "zone_sizes": []
+    },
+    {
+      "id": "smbus:SMBus PIIX4 adapter port 0 at 0b00:0x72",
+      "name": "ENE DRAM",
+      "enabled": true,
+      "colors": ["00ffff"],
+      "zone_sizes": [],
+      "mode": { "name": "Breathing", "speed": 1, "color_mode": "per-led" }
+    },
+    {
+      "id": "hid:048d:5711:usb-0000:0d:00.0-6",
+      "name": "X870 AORUS ELITE WIFI7",
+      "enabled": true,
+      "colors": ["0000ff"],
+      "zone_sizes": [],
+      "zone_modes": [
+        null,
+        null,
+        null,
+        { "name": "Color Cycle", "speed": 2 },
+        { "name": "Static", "colors": ["ff00ff"] }
+      ]
     }
   ],
   "disabled_drivers": []

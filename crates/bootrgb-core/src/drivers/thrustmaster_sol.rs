@@ -32,6 +32,12 @@
 //! joystick's EEPROM). This driver always sends 0x00, volatile; OpenRGB's
 //! "Save to device" is not ported, and neither is the colour read-back OpenRGB
 //! does when it creates the controller (queries `02 00` and `02 80`).
+//!
+//! Lighting modes: the only mode is OpenRGB's `Direct` (value 0, per-LED
+//! colours). OpenRGB marks it `MODE_FLAG_MANUAL_SAVE`, which has no
+//! counterpart here (nothing is saved to the EEPROM). Its
+//! `DeviceUpdateMode()` sends the LED colours, which is what `set_colors`
+//! does.
 
 mod usbfs;
 
@@ -43,6 +49,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use usbfs::{UsbDeviceInfo, UsbInterface};
@@ -254,6 +261,27 @@ impl<L: Link> Device for Joystick<L> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("no such mode")),
+        }
+    }
+}
+
+/// OpenRGB's mode list: `Direct` only (without `MODE_FLAG_MANUAL_SAVE`).
+fn modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +423,7 @@ fn import_with(controller: &OpenRgbController, all: &[UsbDeviceInfo]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::sync::{Arc, Mutex};
 
     struct Recorder(Arc<Mutex<Vec<Packet>>>);
@@ -542,6 +571,36 @@ mod tests {
 
         assert!(device.set_colors(&colors[..4]).is_err());
         drop(packets);
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut device = Joystick {
+            info: build_info(&usb(0x0422, 1, 4, "SN"), "Thrustmaster Sol-R Right"),
+            link: Recorder(Arc::clone(&sent)),
+            delay: Duration::ZERO,
+        };
+        let modes = device.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        let colors = vec![Rgb::new(7, 8, 9); LED_COUNT];
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        let packets = sent.lock().unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(&packets[0][..8], &[0x01, 0x88, 0x01, 0xFF, 0x00, 7, 8, 9]);
+        // Still never the persistence bit
+        assert!(packets.iter().all(|packet| packet[2] & 0x80 == 0));
+        drop(packets);
+
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
         assert_eq!(sent.lock().unwrap().len(), 3);
     }
 

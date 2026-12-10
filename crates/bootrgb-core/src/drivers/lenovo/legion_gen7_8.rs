@@ -34,16 +34,27 @@
 //!   colour path is the profile write 0xCB, so it is detected and reported
 //!   but no device is created for it.
 //! - Brightness (0xCE) and profile switching (0xC8) are never sent.
+//!
+//! Modes: of OpenRGB's 13 modes only "Direct" (value 0x0D, per-LED colours)
+//! is offered, and `set_mode` for it is `set_colors`. OpenRGB sets every
+//! hardware mode (Screw Rainbow, Rainbow Wave, Color Change, Color Pulse,
+//! Color Wave, Smooth, Rain, Ripple, Audio Bounce Lighting, Audio Ripple
+//! Lighting, Static, Type Lighting) by writing the keyboard profile with
+//! SAVE_PROFILE (0xCB), an onboard-profile write bootrgb never sends, so
+//! they are left out. OpenRGB's Direct also has a brightness (0-9, read
+//! from the keyboard in its constructor and written with 0xCE); detection
+//! reads nothing and 0xCE is never sent, so Direct has no brightness here.
 
 use super::tables::*;
 use super::{
-    check_color_count, device_info, import_hid, open_matching, send_feature, HidIo, Registration,
-    ITE_VID,
+    check_color_count, device_info, import_hid, mode_at, open_matching, send_feature, HidIo,
+    Registration, ITE_VID,
 };
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::legion::ZoneDef;
@@ -90,6 +101,8 @@ const REPORT_ID: u8 = 0x07;
 const DIRECT_MODE: u8 = 0xA1;
 const GET_ACTIVE_PROFILE: u8 = 0xCA;
 const SET_DIRECT_MODE: u8 = 0xD0;
+/// OpenRGB `LENOVO_LEGION_GEN7_8_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0x0D;
 /// Bytes per LED in a DIRECT report.
 const DIRECT_LED_SIZE: usize = 5;
 
@@ -308,12 +321,30 @@ impl Device for Gen78Device {
         let report = direct_report(self.gen10, &self.led_values, colors);
         send_feature(self.io.as_mut(), &report, "LED colours")
     }
+
+    /// OpenRGB's Direct mode, without its brightness (see the module
+    /// documentation for the modes left out).
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    /// Direct: `set_colors`.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        mode_at(&self.info, self.modes(), index)?;
+        self.set_colors(colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{MockIo, Sent};
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
 
     #[test]
     fn zones_match_openrgb() {
@@ -455,5 +486,32 @@ mod tests {
         assert_eq!(sent.len(), 8);
         assert_eq!(sent[2], Sent::Feature(direct_on_request(true, 1).to_vec()));
         assert_eq!(sent[6], Sent::Feature(direct_on_request(true, 1).to_vec()));
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors_and_never_saves() {
+        for pid in [LEGION_7GEN7, LEGION_7GEN8, LEGION_7GEN10] {
+            let mode_mock = MockIo::default();
+            let mut keyboard = device(pid, &mode_mock);
+            let modes = keyboard.modes();
+            let colors = vec![Rgb::new(3, 2, 1); keyboard.info().led_count()];
+
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!((modes[0].name.as_str(), modes[0].value), ("Direct", 0x0D));
+
+            let settings = modes[0].settings(&ModeChoice::new("Direct"));
+            keyboard.set_mode(0, &settings, &colors).unwrap();
+            assert!(keyboard.set_mode(1, &settings, &colors).is_err());
+
+            let colors_mock = MockIo::default();
+            device(pid, &colors_mock).set_colors(&colors).unwrap();
+            let sent = mode_mock.sent();
+            assert_eq!(sent, colors_mock.sent());
+            assert!(sent.iter().all(|item| match item {
+                Sent::Feature(data) => data[1] != 0xCB && data[1] != 0xCE,
+                _ => true,
+            }));
+        }
     }
 }

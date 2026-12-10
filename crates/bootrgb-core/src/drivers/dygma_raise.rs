@@ -17,6 +17,9 @@
 //! keyboard and underglow matrix layouts are not needed: each part is one
 //! zone in wiring order.
 //!
+//! Lighting modes: OpenRGB has "Direct" only, which sends the same line as
+//! `set_colors`.
+//!
 //! Needs the core `serial` module (see the bundle notes).
 
 use std::io::{self, Write};
@@ -26,6 +29,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::serial::{self, SerialPort, UsbSerialPort};
 
@@ -118,6 +122,11 @@ pub const KEYBOARD_LED_NAMES: [&str; KEYBOARD_LEDS] = [
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(DygmaRaise)]
+}
+
+/// OpenRGB's mode list: "Direct" only.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 /// `led.theme R G B ...\n` for the given colours.
@@ -252,11 +261,32 @@ impl Device for DygmaDevice {
             .and_then(|link| Link::send(link, &command))
             .map_err(|err| Error::io(format!("writing the colours to {name}"), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's `DeviceUpdateMode` has nothing else to do for "Direct"
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -322,5 +352,17 @@ mod tests {
 
         controllers[0].colors.pop();
         assert!(import_with(&controllers[0], &ports).is_none());
+    }
+
+    #[test]
+    fn has_only_the_direct_mode() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 }

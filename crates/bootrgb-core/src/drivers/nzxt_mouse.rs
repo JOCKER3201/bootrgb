@@ -24,7 +24,9 @@
 //!
 //! where each colour is `R G B` followed by a zero byte (colour 0 is the
 //! first LED of the Left zone, colour 5 the last one of the Right zone).
-//! The mouse has only this direct mode.
+//! The mouse has only this direct mode. OpenRGB lists one mode, "Direct"
+//! (value 0xFFFF, per-LED colours), and its `DeviceUpdateMode` sends the
+//! same packet, so `set_mode` is `set_colors`.
 //!
 //! Detection write: OpenRGB sends a firmware request (`43 81 00 01`) and
 //! reads until the `43 86` answer arrives, then shows the version. bootrgb
@@ -38,6 +40,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "nzxt_mouse";
@@ -50,6 +53,9 @@ const USAGE: u16 = 0x01;
 const DEVICE_NAME: &str = "NZXT Lift";
 const PACKET_LENGTH: usize = 64;
 const LED_COUNT: usize = 6;
+
+/// OpenRGB's value of the only mode, "Direct".
+const MODE_DIRECT: u32 = 0xFFFF;
 
 const FIRMWARE_ATTEMPTS: usize = 16;
 const FIRMWARE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -253,6 +259,25 @@ impl<L: Link> Device for Lift<L> {
             .write(&direct_packet(colors))
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -371,6 +396,27 @@ mod tests {
         device.set_colors(&[Rgb::WHITE; 6]).unwrap();
         assert_eq!(device.link.written.len(), 1);
         assert_eq!(device.link.written[0][33..36], [255, 255, 255]);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_sends_the_direct_packet() {
+        let mut device = Lift {
+            info: build_info(&node(Some(0)), None),
+            link: Scripted {
+                written: Vec::new(),
+                answers: Vec::new(),
+            },
+        };
+        let modes = device.modes();
+        let colors = [Rgb::new(1, 2, 3); 6];
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Direct", 0xFFFF));
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.link.written[0], device.link.written[1]);
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
     }
 
     #[test]

@@ -29,6 +29,16 @@
 //! bootrgb never sends; the colours only apply until the next power cycle or
 //! mode change.
 //!
+//! Lighting modes are OpenRGB's 18, the same for keyboard and keypad:
+//! "Custom" (per-key colours, `MODE_FLAG_MANUAL_SAVE` in OpenRGB, so no
+//! `AUTOMATIC_SAVE` here and never saved), then 17 firmware effects (eight
+//! "Reactive ..." effects, Breathing, Tricolor Radar, Wheel 1/2, Wave 1/2/3
+//! and Rainbow 1/2, all `AUTOMATIC_SAVE`). `set_mode` sends what
+//! `DeviceUpdateMode` sends: the brightness (`FE 05`), a 25 ms pause, then the
+//! mode (`FE 03 <mode hi> <mode lo> <speed>`), whose two mode bytes OpenRGB
+//! looks up from the mode and its direction. For "Custom" the colours follow
+//! as in `DeviceUpdateLEDs` (filter, rows, apply), never `FE F0`.
+//!
 //! The colour filter is the last LED of the device (zone "Color Filter"),
 //! a colour applied on top of the key colours. OpenRGB starts it as white,
 //! which leaves the colours as they are; configurations that give one colour
@@ -42,6 +52,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const LIGHTSALT_VID: u16 = 0x0483;
@@ -60,6 +71,37 @@ const DRAIN_LIMIT: usize = 64;
 /// OpenRGB's Custom mode: wire value 0, default brightness, no direction.
 const BRIGHTNESS_DEFAULT: u8 = 0x80;
 const SPEED: u8 = 0;
+
+/// OpenRGB `LIGHTSALT_SPEED_*` and `LIGHTSALT_BRIGHTNESS_*`.
+const SPEED_MIN: u32 = 0x01;
+const SPEED_MAX: u32 = 0x32;
+const SPEED_DEFAULT: u32 = 0x19;
+const BRIGHTNESS_MIN: u32 = 0x00;
+const BRIGHTNESS_MAX: u32 = 0xFF;
+
+/// OpenRGB's `mode_map`: the two mode bytes of every mode (rows, in the order
+/// of OpenRGB's `LIGHTSALT_MODE_*` values) for each direction value (columns:
+/// left, right, up, down, horizontal, vertical).
+const MODE_MAP: [[u16; 6]; 18] = [
+    [0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0100, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0400, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0700, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0A00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0D00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0E00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0F00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x1100, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0000, 0x0000, 0x0000, 0x0000, 0x3301, 0x3302],
+    [0x3402, 0x3401, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x3502, 0x3501, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x3602, 0x3601, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x3802, 0x3801, 0x0000, 0x0000, 0x0000, 0x0000],
+    [0x0000, 0x0000, 0x3901, 0x3902, 0x0000, 0x0000],
+    [0x0000, 0x0000, 0x3A01, 0x3A02, 0x0000, 0x0000],
+    [0x0000, 0x0000, 0x0000, 0x0000, 0x3702, 0x3701],
+    [0x3B02, 0x3B01, 0x0000, 0x0000, 0x0000, 0x0000],
+];
 
 const MANUFACTURER_MARK: &str = "Light&Salt";
 const CLASS_KEYBOARD: &str = "Light&Salt_keyboard1";
@@ -309,9 +351,123 @@ fn brightness_packet(brightness: u8) -> [u8; WRITE_LENGTH] {
     query_packet(&[0x05, brightness])
 }
 
+/// `SetMode` with the two mode bytes `actual_mode` and `speed`.
+fn mode_packet(actual_mode: u16, speed: u8) -> [u8; WRITE_LENGTH] {
+    let [high, low] = actual_mode.to_be_bytes();
+
+    query_packet(&[0x03, high, low, speed])
+}
+
 /// `SetMode` for the Custom mode.
 fn custom_mode_packet() -> [u8; WRITE_LENGTH] {
-    query_packet(&[0x03, 0x00, 0x00, SPEED])
+    mode_packet(0, SPEED)
+}
+
+/// OpenRGB's `mode_map[mode][direction]`; 0 for a combination it has none for.
+fn actual_mode(mode: u32, direction: Direction) -> u16 {
+    usize::try_from(mode)
+        .ok()
+        .and_then(|mode| MODE_MAP.get(mode))
+        .and_then(|row| row.get(direction.openrgb_value() as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// What the effect modes have in common: speed, brightness and the firmware
+/// saving every change.
+fn effect(name: &str, value: u32) -> ModeInfo {
+    ModeInfo::new(name, value)
+        .with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT)
+        .with_brightness(
+            BRIGHTNESS_MIN,
+            BRIGHTNESS_MAX,
+            u32::from(BRIGHTNESS_DEFAULT),
+        )
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+}
+
+/// OpenRGB's `SetupModes`; the keyboard and the keypad have the same list.
+fn mode_list() -> Vec<ModeInfo> {
+    let left_right =
+        |name, value| effect(name, value).with_directions(ModeFlags::DIRECTION_LR, Direction::Left);
+    let up_down =
+        |name, value| effect(name, value).with_directions(ModeFlags::DIRECTION_UD, Direction::Up);
+    let horizontal_vertical = |name, value| {
+        effect(name, value).with_directions(ModeFlags::DIRECTION_HV, Direction::Horizontal)
+    };
+
+    vec![
+        ModeInfo::new("Custom", 0)
+            .with_brightness(
+                BRIGHTNESS_MIN,
+                BRIGHTNESS_MAX,
+                u32::from(BRIGHTNESS_DEFAULT),
+            )
+            .with_per_led_colors(),
+        effect("Reactive Point", 1),
+        effect("Reactive Area", 2),
+        effect("Reactive Collapse", 3),
+        effect("Reactive Expand", 4),
+        effect("Reactive Explode", 5),
+        effect("Reactive Dart", 6),
+        effect("Reactive Flame", 7),
+        effect("Reactive Laser", 8),
+        horizontal_vertical("Breathing", 9),
+        left_right("Tricolor Radar", 10),
+        left_right("Wheel 1", 11),
+        left_right("Wheel 2", 12),
+        left_right("Wave 1", 13),
+        up_down("Wave 2", 14),
+        up_down("Wave 3", 15),
+        horizontal_vertical("Rainbow 1", 16),
+        left_right("Rainbow 2", 17),
+    ]
+}
+
+/// The reports that show `colors` (all keys, then the colour filter) in the
+/// Custom mode: filter, rows and apply (`DeviceUpdateLEDs`).
+fn color_packets(layout: &Layout, colors: &[Rgb]) -> Vec<[u8; WRITE_LENGTH]> {
+    let keys = layout.led_count();
+    let mut packets = vec![filter_packet(colors[keys])];
+
+    packets.extend(row_packets(layout, &colors[..keys]));
+    packets.push(apply_packet(layout.sets));
+    packets
+}
+
+/// The reports `set_colors` sends: OpenRGB's Custom mode (default brightness,
+/// then the mode with wire value 0), then the colours. Every call selects the
+/// Custom mode, so a running effect ends. OpenRGB pauses between the first
+/// two reports (`MODE_PAUSE`).
+fn custom_packets(layout: &Layout, colors: &[Rgb]) -> Vec<[u8; WRITE_LENGTH]> {
+    let mut packets = vec![brightness_packet(BRIGHTNESS_DEFAULT), custom_mode_packet()];
+
+    packets.extend(color_packets(layout, colors));
+    packets
+}
+
+/// The reports of `DeviceUpdateMode` (brightness, then the mode) for `mode`,
+/// followed by the colours of a per-key colour mode. OpenRGB pauses between
+/// the first two reports (`MODE_PAUSE`).
+fn mode_update_packets(
+    layout: &Layout,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Vec<[u8; WRITE_LENGTH]> {
+    let mut packets = vec![
+        brightness_packet(settings.brightness as u8),
+        mode_packet(
+            actual_mode(mode.value, settings.direction),
+            settings.speed as u8,
+        ),
+    ];
+
+    if settings.color_mode == ColorMode::PerLed {
+        packets.extend(color_packets(layout, colors));
+    }
+
+    packets
 }
 
 /// `SetFilter`.
@@ -581,18 +737,53 @@ impl Device for LightSaltDevice {
             )));
         }
 
-        // OpenRGB's Custom mode
-        self.send(&brightness_packet(BRIGHTNESS_DEFAULT))?;
-        thread::sleep(MODE_PAUSE);
-        self.send(&custom_mode_packet())?;
+        // OpenRGB's Custom mode, then the colours
+        for (number, packet) in custom_packets(self.layout, colors).iter().enumerate() {
+            self.send(packet)?;
 
-        self.send(&filter_packet(colors[keys]))?;
-
-        for packet in row_packets(self.layout, &colors[..keys]) {
-            self.send(&packet)?;
+            if number == 0 {
+                thread::sleep(MODE_PAUSE);
+            }
         }
 
-        self.send(&apply_packet(self.layout.sets))
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no such mode", self.info.name)))?;
+        let wanted = self.layout.led_count() + 1;
+
+        if settings.color_mode == ColorMode::PerLed && colors.len() != wanted {
+            return Err(Error::protocol(format!(
+                "{}: expected {wanted} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        let packets = mode_update_packets(self.layout, &mode, settings, colors);
+
+        for (number, packet) in packets.iter().enumerate() {
+            self.send(packet)?;
+
+            if number == 0 {
+                thread::sleep(MODE_PAUSE);
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -600,6 +791,7 @@ impl Device for LightSaltDevice {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -712,6 +904,194 @@ mod tests {
         assert_eq!(&apply_packet(1)[..5], &[0, 0xFE, 1, 3, 0]);
         assert_eq!(&query_packet(&[0xF5, 0x06])[..4], &[0, 0xFE, 0xF5, 6]);
         assert_eq!(&query_packet(&[0xFF])[..3], &[0, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn modes_match_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 18);
+        assert_eq!(modes.len(), MODE_MAP.len());
+        for (index, mode) in modes.iter().enumerate() {
+            assert_eq!(mode.value as usize, index);
+        }
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Reactive Point",
+                "Reactive Area",
+                "Reactive Collapse",
+                "Reactive Expand",
+                "Reactive Explode",
+                "Reactive Dart",
+                "Reactive Flame",
+                "Reactive Laser",
+                "Breathing",
+                "Tricolor Radar",
+                "Wheel 1",
+                "Wheel 2",
+                "Wave 1",
+                "Wave 2",
+                "Wave 3",
+                "Rainbow 1",
+                "Rainbow 2",
+            ]
+        );
+
+        // Custom: per-key colours, brightness only, never saved automatically
+        let custom = &modes[0];
+        assert_eq!(custom.color_modes(), vec![ColorMode::PerLed]);
+        assert!(custom.has_brightness() && !custom.has_speed());
+        assert!(!custom.saves_automatically());
+        assert_eq!(
+            (
+                custom.brightness_min,
+                custom.brightness_max,
+                custom.defaults.brightness
+            ),
+            (0, 255, 128)
+        );
+
+        for mode in &modes[1..] {
+            assert!(mode.saves_automatically(), "{}", mode.name);
+            assert!(mode.has_speed() && mode.has_brightness(), "{}", mode.name);
+            assert_eq!(
+                (mode.speed_min, mode.speed_max, mode.defaults.speed),
+                (1, 50, 25)
+            );
+            assert_eq!(mode.color_modes(), vec![ColorMode::None]);
+        }
+
+        assert!(modes[1..9].iter().all(|mode| mode.directions().is_empty()));
+        assert_eq!(
+            modes[9].directions(),
+            vec![Direction::Horizontal, Direction::Vertical]
+        );
+        assert_eq!(modes[9].defaults.direction, Direction::Horizontal);
+        assert_eq!(
+            modes[10].directions(),
+            vec![Direction::Left, Direction::Right]
+        );
+        assert_eq!(modes[14].directions(), vec![Direction::Up, Direction::Down]);
+        assert_eq!(modes[14].defaults.direction, Direction::Up);
+        assert_eq!(modes[16].defaults.direction, Direction::Horizontal);
+        assert_eq!(modes[17].defaults.direction, Direction::Left);
+    }
+
+    #[test]
+    fn every_offered_direction_has_a_mode_byte() {
+        for mode in mode_list() {
+            if mode.directions().is_empty() {
+                // the default direction is index 0
+                assert_eq!(mode.defaults.direction, Direction::Left);
+            }
+
+            if mode.name == "Custom" {
+                continue;
+            }
+
+            let mut offered = mode.directions();
+            if offered.is_empty() {
+                offered.push(Direction::Left);
+            }
+            for direction in offered {
+                assert_ne!(actual_mode(mode.value, direction), 0, "{}", mode.name);
+            }
+        }
+    }
+
+    #[test]
+    fn mode_bytes_follow_the_table() {
+        assert_eq!(actual_mode(0, Direction::Left), 0x0000);
+        assert_eq!(actual_mode(1, Direction::Left), 0x0100);
+        assert_eq!(actual_mode(8, Direction::Left), 0x1100);
+        assert_eq!(actual_mode(9, Direction::Horizontal), 0x3301);
+        assert_eq!(actual_mode(9, Direction::Vertical), 0x3302);
+        assert_eq!(actual_mode(10, Direction::Left), 0x3402);
+        assert_eq!(actual_mode(10, Direction::Right), 0x3401);
+        assert_eq!(actual_mode(14, Direction::Up), 0x3901);
+        assert_eq!(actual_mode(14, Direction::Down), 0x3902);
+        assert_eq!(actual_mode(16, Direction::Horizontal), 0x3702);
+        assert_eq!(actual_mode(16, Direction::Vertical), 0x3701);
+        assert_eq!(actual_mode(17, Direction::Right), 0x3B01);
+        // not in the table
+        assert_eq!(actual_mode(17, Direction::UpLeft), 0);
+        assert_eq!(actual_mode(18, Direction::Left), 0);
+    }
+
+    #[test]
+    fn effect_mode_sends_brightness_then_mode() {
+        let modes = mode_list();
+        let index = find_mode(&modes, "Wave 2").unwrap();
+        let mut settings = modes[index].defaults.clone();
+        settings.speed = 40;
+        settings.brightness = 200;
+        settings.direction = Direction::Down;
+        let packets = mode_update_packets(&KEYBOARD, &modes[index], &settings, &[]);
+
+        assert_eq!(packets.len(), 2);
+        assert_eq!(&packets[0][..4], &[0, 0xFE, 0x05, 200]);
+        assert_eq!(&packets[1][..6], &[0, 0xFE, 0x03, 0x39, 0x02, 40]);
+        assert!(packets[1][6..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn effect_without_direction_uses_the_first_column() {
+        let modes = mode_list();
+        let index = find_mode(&modes, "Reactive Dart").unwrap();
+        let packets = mode_update_packets(&KEYPAD, &modes[index], &modes[index].defaults, &[]);
+
+        assert_eq!(&packets[0][..4], &[0, 0xFE, 0x05, 0x80]);
+        assert_eq!(&packets[1][..6], &[0, 0xFE, 0x03, 0x0E, 0x00, 0x19]);
+    }
+
+    #[test]
+    fn custom_mode_matches_set_colors() {
+        let modes = mode_list();
+        let colors = vec![Rgb::new(10, 20, 30); KEYBOARD.led_count() + 1];
+        let packets = mode_update_packets(&KEYBOARD, &modes[0], &modes[0].defaults, &colors);
+
+        let mut expected = vec![brightness_packet(BRIGHTNESS_DEFAULT), custom_mode_packet()];
+        expected.push(filter_packet(Rgb::new(10, 20, 30)));
+        expected.extend(row_packets(&KEYBOARD, &colors[..83]));
+        expected.push(apply_packet(4));
+
+        assert_eq!(packets, expected);
+        // brightness, mode, filter, 36 rows, apply; never the save report
+        assert_eq!(packets.len(), 2 + 1 + 36 + 1);
+        assert!(packets.iter().all(|packet| packet[2] != 0xF0));
+    }
+
+    /// `set_colors` keeps no mode state: it always selects the Custom mode
+    /// before the colours, which is also what the Custom mode sends, so it
+    /// ends any effect. `LightSaltDevice` wraps a hidraw node, so the packet
+    /// builders it uses are tested for both layouts.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let modes = mode_list();
+
+        for layout in [&KEYBOARD, &KEYPAD] {
+            let colors = vec![Rgb::new(10, 20, 30); layout.led_count() + 1];
+            let colour_path = custom_packets(layout, &colors);
+
+            assert_eq!(colour_path[0], brightness_packet(BRIGHTNESS_DEFAULT));
+            assert_eq!(colour_path[1], custom_mode_packet());
+            assert_eq!(
+                colour_path,
+                mode_update_packets(layout, &modes[0], &modes[0].defaults, &colors)
+            );
+
+            for mode in modes.iter().skip(1) {
+                let effect = mode_update_packets(layout, mode, &mode.defaults, &colors);
+
+                assert_eq!(effect.len(), 2, "{}", mode.name);
+                assert_ne!(effect[1], colour_path[1], "{}", mode.name);
+            }
+        }
     }
 
     #[test]

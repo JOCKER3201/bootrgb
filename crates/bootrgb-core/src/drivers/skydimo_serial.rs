@@ -37,6 +37,10 @@
 //! convention) and three bytes R, G, B per LED. Nothing is stored in the
 //! device; there is no save command.
 //!
+//! Lighting modes: the single "Direct" mode of OpenRGB (value 0, per-LED
+//! colours). Its `DeviceUpdateMode()` is empty, so `set_mode` sends the same
+//! frame as [`Device::set_colors`]. The device has no hardware effects.
+//!
 //! Deviations from OpenRGB:
 //!
 //! - bootrgb exits after applying the configuration, so the device is not
@@ -54,6 +58,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use tty::{SerialPort, UsbSerialPort};
@@ -481,6 +486,14 @@ fn import_with(
     Some(config)
 }
 
+/// `direct_mode.value` of OpenRGB's `RGBController_SkydimoSerial`.
+const MODE_DIRECT: u32 = 0;
+
+/// The mode list of OpenRGB's `RGBController_SkydimoSerial` constructor.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+}
+
 /// A detected Skydimo device.
 struct SkydimoDevice<P: Port> {
     info: DeviceInfo,
@@ -513,6 +526,27 @@ impl<P: Port + Send> Device for SkydimoDevice<P> {
             .map_err(|err| Error::io(format!("writing a frame to {}", self.info.name), err))
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= mode_list().len() {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        }
+
+        // Direct: DeviceUpdateMode() is empty; the frame is the update
+        self.set_colors(colors)
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         let Some((min, max)) = self.resizable.filter(|_| zone == 0) else {
             return Err(Error::unsupported(format!(
@@ -536,6 +570,7 @@ impl<P: Port + Send> Device for SkydimoDevice<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb;
     use std::collections::{HashSet, VecDeque};
     use std::io;
@@ -761,6 +796,32 @@ mod tests {
             resizable: output.resizable,
             port: Fake::default(),
         }
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let mut dev = device("SK0801");
+        let modes = dev.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, crate::ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        // The same frame set_colors writes
+        let settings = modes[0].settings(&Default::default());
+        dev.set_mode(0, &settings, &[Rgb::new(10, 20, 30), Rgb::WHITE])
+            .unwrap();
+        assert_eq!(
+            dev.port.writes,
+            vec![vec![
+                0x41, 0x64, 0x61, 0x00, 0, 1, 10, 20, 30, 255, 255, 255
+            ]]
+        );
+        assert!(dev.set_mode(1, &settings, &[Rgb::WHITE; 2]).is_err());
+        assert_eq!(dev.port.writes.len(), 1);
     }
 
     #[test]

@@ -32,6 +32,10 @@
 //! scheme in `config::wait_for_devices`, which now treats `serial:` ids as
 //! present at once.
 //!
+//! Modes: OpenRGB lists only "Direct" (per-LED colours) and its
+//! `DeviceUpdateMode` sends nothing; `set_mode` writes the colours like
+//! `set_colors` does (OpenRGB's `DeviceUpdateLEDs`).
+//!
 //! Id: `serial:1d50:605e:<USB device name>` (for example `1-2.3`, the USB
 //! port path, so it does not depend on the `ttyACM` number).
 
@@ -45,6 +49,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::sysfs;
 
@@ -333,6 +338,25 @@ impl<S: Sink> Device for BlinkyTape<S> {
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         if zone != 0 {
             return Err(Error::unsupported(format!(
@@ -427,6 +451,22 @@ mod tests {
         tape.set_colors(&[Rgb::new(1, 2, 3); 3]).unwrap();
         assert_eq!(tape.sink.frames, [vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 0xFF]]);
         assert!(tape.set_colors(&[Rgb::WHITE]).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let mut tape = BlinkyTape::new(&port(), Recorder::default());
+        let modes = tape.modes();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        tape.resize_zone(0, 2).unwrap();
+        tape.set_mode(0, &modes[0].defaults, &[Rgb::new(9, 8, 7); 2])
+            .unwrap();
+        tape.set_colors(&[Rgb::new(9, 8, 7); 2]).unwrap();
+        assert_eq!(tape.sink.frames[0], tape.sink.frames[1]);
+        assert!(tape.set_mode(1, &modes[0].defaults, &[]).is_err());
     }
 
     #[test]

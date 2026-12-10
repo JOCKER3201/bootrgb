@@ -11,6 +11,9 @@
 //! one LED, set with OpenRGB's direct packet: 64 bytes, a leading report id
 //! of 0, then `24 01 <r> <g> <b> 00 64 80` and zeros. The protocol has no
 //! save command.
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); `DeviceUpdateMode()` sends the colour, so
+//! [`Device::set_mode`] does what [`Device::set_colors`] does.
 
 use std::io;
 
@@ -19,6 +22,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x04D8;
@@ -148,6 +152,12 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), NAME, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct Mouse<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -171,11 +181,32 @@ impl<T: Transport> Device for Mouse<T> {
             .write(&direct_packet(*color))
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -267,5 +298,45 @@ mod tests {
         let config = import_with(&controller, &nodes).unwrap();
         assert_eq!(config.id, "hid:04d8:fd0a:usb-0000:00:14.0-3");
         assert_eq!(config.colors, vec![Rgb::new(5, 6, 7)]);
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_direct_packet() {
+        let mut mouse = Mouse {
+            info: DeviceInfo {
+                id: "hid:04d8:fd0a:x".into(),
+                name: NAME.into(),
+                vendor: "Lexip".into(),
+                kind: DeviceKind::Mouse,
+                location: String::new(),
+                driver: "lexip_mouse".into(),
+                zones: vec![ZoneInfo::fixed("Mouse", 1)],
+            },
+            io: Fake::default(),
+        };
+        let modes = mouse.modes();
+
+        mouse
+            .set_mode(0, &modes[0].defaults, &[Rgb::new(1, 2, 3)])
+            .unwrap();
+        assert_eq!(
+            mouse.io.writes,
+            vec![direct_packet(Rgb::new(1, 2, 3)).to_vec()]
+        );
+        assert!(mouse
+            .set_mode(1, &modes[0].defaults, &[Rgb::BLACK])
+            .is_err());
+        assert_eq!(mouse.io.writes.len(), 1);
     }
 }

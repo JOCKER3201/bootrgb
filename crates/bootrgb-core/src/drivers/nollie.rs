@@ -32,6 +32,14 @@
 //!   with `id = packet index + channel * interval`, then the update report
 //!   `FF`.
 //!
+//! # Lighting modes
+//!
+//! OpenRGB's Nollie controller has exactly one mode, "Direct" (value
+//! 0xFFFF, per-LED colours); `DeviceUpdateMode()` just sends the LED
+//! colours. The firmware's own effects are not ported by OpenRGB, so there
+//! are none here either, and no save commands. `set_mode` therefore does
+//! what `set_colors` does.
+//!
 //! # Zone resizing
 //!
 //! Like `DeviceConfigureZone` in OpenRGB, a resize of zone 26 of a Nollie
@@ -52,6 +60,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use devices::{NollieDevice, NOLLIE1_PID, NOLLIE1_VID, NOLLIE32_PID, NOLLIE32_VID};
@@ -76,8 +85,16 @@ const FLAG_PAUSE: Duration = Duration::from_millis(8);
 const MOS_TRIGGER_ZONE: usize = 26;
 const MOS_TRIGGER_LEDS: usize = 20;
 
+/// OpenRGB's `value` of the only mode.
+const MODE_DIRECT: u32 = 0xFFFF;
+
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(Nollie)]
+}
+
+/// The modes of every Nollie controller: "Direct" only, as in OpenRGB.
+fn nollie_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
 }
 
 /// One report to write and how long to wait afterwards.
@@ -397,12 +414,31 @@ impl Device for NollieController {
         let frames = resize_frames(self.device, zone, leds);
         self.send(&frames)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        nollie_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= nollie_modes().len() {
+            return Err(Error::unsupported("no such mode"));
+        }
+
+        // "Direct": OpenRGB's `DeviceUpdateMode()` is `DeviceUpdateLEDs()`.
+        self.set_colors(colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb::OpenRgbZone;
 
     fn node(vid: u16, pid: u16, interface: Option<u8>, path: &str) -> HidDeviceInfo {
@@ -697,5 +733,17 @@ mod tests {
         renamed.name = "Nollie 32CH".into();
         assert!(import_with(&renamed, &nodes).is_none());
         assert!(import_with(&controller, &[]).is_none());
+    }
+
+    #[test]
+    fn only_direct_mode() {
+        let modes = nollie_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[0].flags.bits(), 1 << 5);
     }
 }

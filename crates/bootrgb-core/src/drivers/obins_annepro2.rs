@@ -29,6 +29,12 @@
 //! packet, like OpenRGB. The last packet is padded with zeros where OpenRGB
 //! reads past its buffer. There is no save command in OpenRGB and none is
 //! sent.
+//!
+//! # Modes
+//!
+//! One mode, "Direct" (value 0, per-LED colours), as in OpenRGB's
+//! `RGBController_AnnePro2`, whose `DeviceUpdateMode()` does nothing; the
+//! colours go out as in `set_colors`. No zone modes, no effects.
 
 use std::path::Path;
 use std::thread::sleep;
@@ -39,6 +45,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "obins_annepro2";
@@ -332,12 +339,35 @@ impl Device for AnnePro2Device {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // Direct: the per-LED colours, as set_colors sends them
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("Anne Pro 2: no such mode")),
+        }
+    }
+}
+
+/// OpenRGB's mode list: "Direct" only (value 0, per-LED colours).
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::path::PathBuf;
 
     fn node(vendor_id: u16, product_id: u16, interface: Option<u8>) -> HidDeviceInfo {
@@ -358,6 +388,18 @@ mod tests {
                 usage: 1,
             }],
         }
+    }
+
+    #[test]
+    fn mode_list_is_direct_only() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 
     #[test]

@@ -47,8 +47,10 @@
 //!   0, so entries sharing an endpoint would overwrite one another).
 //! - The sequence number counts 1-15 as the DDP specification asks
 //!   (OpenRGB counts 0-15, and 0 means "no sequencing").
-//! - OpenRGB's brightness slider (Direct mode, 0-100) does not exist; the
-//!   colours are sent as they are.
+//! - `set_colors` sends the colours as they are (brightness 100). The
+//!   "Direct" mode of `modes()` has OpenRGB's brightness slider (0-100,
+//!   initially 100); `set_mode` scales every colour channel by it, as
+//!   OpenRGB's `DeviceUpdateLEDs` does.
 //!
 //! Keepalive: OpenRGB resends the last frame every second from a thread,
 //! because controllers such as WLED leave their realtime mode when no data
@@ -76,6 +78,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "ddp";
@@ -471,20 +474,68 @@ impl DdpGroup {
     }
 }
 
+impl DdpGroup {
+    /// Stores `frame` as the colours to show and sends it.
+    fn send_frame(&mut self, frame: Vec<Rgb>) -> Result<(), Error> {
+        let result = {
+            let mut state = self.shared.lock();
+            state.frame = frame;
+            self.shared.send_locked(&mut state)
+        };
+
+        self.start_keepalive();
+        result.map_err(|err| Error::io(format!("sending to {}", self.info.location), err))
+    }
+}
+
+/// The brightness range of the "Direct" mode (OpenRGB `brightness_min`,
+/// `brightness_max`) and its initial value.
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 100;
+
+/// The only mode of OpenRGB's `RGBController_DDP`.
+fn ddp_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0)
+        .with_per_led_colors()
+        .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)]
+}
+
+/// OpenRGB `DeviceUpdateLEDs`: every channel times `brightness / 100`
+/// (single precision), truncated.
+fn scale_brightness(colors: &[Rgb], brightness: u32) -> Vec<Rgb> {
+    let scale = brightness as f32 / 100.0;
+    let apply = |channel: u8| (f32::from(channel) * scale) as u8;
+
+    colors
+        .iter()
+        .map(|color| Rgb::new(apply(color.r), apply(color.g), apply(color.b)))
+        .collect()
+}
+
 impl Device for DdpGroup {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        let result = {
-            let mut state = self.shared.lock();
-            state.frame = colors.to_vec();
-            self.shared.send_locked(&mut state)
-        };
+        self.send_frame(colors.to_vec())
+    }
 
-        self.start_keepalive();
-        result.map_err(|err| Error::io(format!("sending to {}", self.info.location), err))
+    fn modes(&self) -> Vec<ModeInfo> {
+        ddp_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(Error::unsupported(format!("no lighting mode {index}")));
+        }
+
+        self.send_frame(scale_brightness(colors, settings.brightness))
     }
 }
 
@@ -501,9 +552,77 @@ impl Drop for DdpGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
 
     fn settings(text: &str) -> Value {
         json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn modes_are_consistent() {
+        let modes = ddp_modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(modes[0].defaults.brightness, 100);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 100));
+    }
+
+    #[test]
+    fn brightness_scales_every_channel_and_truncates() {
+        let colors = [Rgb::new(255, 100, 3), Rgb::new(10, 0, 200)];
+
+        assert_eq!(scale_brightness(&colors, 100), colors.to_vec());
+        assert_eq!(
+            scale_brightness(&colors, 50),
+            vec![Rgb::new(127, 50, 1), Rgb::new(5, 0, 100)]
+        );
+        assert_eq!(scale_brightness(&colors, 0), vec![Rgb::BLACK, Rgb::BLACK]);
+    }
+
+    #[test]
+    fn brightness_scaled_frame_reaches_the_packet() {
+        let frame = scale_brightness(&[Rgb::new(200, 100, 50)], 50);
+        let packets = frame_packets(1, &[1], &frame);
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0][10..], &[100, 50, 25]);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_scaled_frame_over_udp() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let entry = DdpDevice {
+            name: "Test".into(),
+            ip: "127.0.0.1".into(),
+            port: receiver.local_addr().unwrap().port(),
+            num_leds: 2,
+        };
+        let mut device = DdpGroup::new(vec![entry], Duration::ZERO).unwrap();
+        let direct = device.modes().remove(0);
+        let mut chosen = direct.settings(&crate::mode::ModeChoice::new("Direct"));
+        chosen.brightness = 50;
+
+        device
+            .set_mode(0, &chosen, &[Rgb::new(200, 100, 50), Rgb::new(2, 4, 255)])
+            .unwrap();
+
+        let mut buffer = [0u8; 64];
+        let length = receiver.recv(&mut buffer).unwrap();
+
+        assert_eq!(length, 10 + 6);
+        assert_eq!(&buffer[10..16], &[100, 50, 25, 1, 2, 127]);
+        assert!(device.set_mode(1, &chosen, &[]).is_err());
     }
 
     #[test]

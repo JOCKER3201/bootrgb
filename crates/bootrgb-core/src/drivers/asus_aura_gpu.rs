@@ -22,6 +22,18 @@
 //! apply. bootrgb does the same. The "save/apply" register (0x0E) is never
 //! written: on some cards it stores the colour in flash, and OpenRGB itself
 //! treats the effect as unknown on all models but the Vega 64.
+//!
+//! # Lighting modes
+//!
+//! The six modes of OpenRGB's `RGBController_AuraGPU` are ported: Direct
+//! (static mode, no colour write beyond `set_colors`), Off (colour 0,0,0 in
+//! static mode, the firmware has no off mode), Static, Breathing, Flashing
+//! and Spectrum Cycle. OpenRGB's `DeviceUpdateMode` writes the mode register
+//! (0x07) and `DeviceUpdateLEDs` the colour registers; the per-LED colour
+//! modes get both, in that order. The `MODE_FLAG_MANUAL_SAVE` OpenRGB puts on
+//! the effects (its `SaveOnlyApplies()` is false for every model) is not
+//! ported, and neither is `DeviceSaveMode`: the apply/save register 0x0E is
+//! never written.
 
 use std::io;
 
@@ -30,6 +42,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::{ATI_VEN, NVIDIA_VEN};
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -46,7 +59,13 @@ const REG_RED: u8 = 0x04;
 const REG_GREEN: u8 = 0x05;
 const REG_BLUE: u8 = 0x06;
 const REG_MODE: u8 = 0x07;
+const MODE_OFF: u8 = 0;
 const MODE_STATIC: u8 = 1;
+const MODE_BREATHING: u8 = 2;
+const MODE_FLASHING: u8 = 3;
+const MODE_SPECTRUM_CYCLE: u8 = 4;
+/// OpenRGB's value of "Direct", which is not a firmware mode.
+const MODE_DIRECT: u8 = 5;
 
 /// Names of the AMD OEM buses that carry the lighting controller; a bus
 /// matches when its name starts with one of them.
@@ -671,6 +690,66 @@ fn write_color(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
     port.write_register(REG_BLUE, color.b)
 }
 
+/// The modes OpenRGB's `RGBController_AuraGPU` constructor pushes. The
+/// `MODE_FLAG_MANUAL_SAVE` it adds to all but Direct is not ported.
+fn aura_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        ModeInfo::new("Static", u32::from(MODE_STATIC)).with_per_led_colors(),
+        ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_per_led_colors(),
+        ModeInfo::new("Flashing", u32::from(MODE_FLASHING)).with_per_led_colors(),
+        ModeInfo::new("Spectrum Cycle", u32::from(MODE_SPECTRUM_CYCLE)),
+    ]
+}
+
+/// The colour registers only (OpenRGB `SetLEDColors`).
+fn write_rgb(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
+    port.write_register(REG_RED, color.r)?;
+    port.write_register(REG_GREEN, color.g)?;
+    port.write_register(REG_BLUE, color.b)
+}
+
+/// OpenRGB `DeviceUpdateMode` for `mode`, plus `DeviceUpdateLEDs` when the
+/// mode shows per-LED colours. Neither the apply register nor anything else
+/// that could store the mode is written.
+fn write_mode(
+    port: &mut dyn Port,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    match u8::try_from(mode.value) {
+        // "Direct" is the static mode with the colours written after it
+        Ok(MODE_DIRECT) => match colors {
+            [color] => write_color(port, *color),
+            _ => Err(io::Error::other("the card takes exactly one colour")),
+        },
+        // No off mode exists: black in static mode
+        Ok(MODE_OFF) => {
+            write_rgb(port, Rgb::BLACK)?;
+            port.write_register(REG_MODE, MODE_STATIC)
+        }
+        Ok(value) => {
+            let color = match (settings.color_mode, colors) {
+                (ColorMode::PerLed, [color]) => Some(*color),
+                (ColorMode::PerLed, _) => {
+                    return Err(io::Error::other("the card takes exactly one colour"));
+                }
+                _ => None,
+            };
+
+            port.write_register(REG_MODE, value)?;
+
+            match color {
+                Some(color) => write_rgb(port, color),
+                None => Ok(()),
+            }
+        }
+        Err(_) => Err(io::Error::other("unknown mode value")),
+    }
+}
+
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(AsusAuraGpu)]
 }
@@ -852,11 +931,41 @@ impl Device for AuraGpu {
         write_color(&mut port, *color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        aura_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = aura_modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: self.address,
+        };
+
+        write_mode(&mut port, mode, settings, colors).map_err(|err| {
+            Error::io(
+                format!("setting the {} mode of {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use crate::openrgb;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -946,6 +1055,117 @@ mod tests {
         assert!(port.writes.iter().all(|(register, _)| *register != 0x0E));
     }
 
+    fn run(name: &str, settings_of: impl Fn(&ModeInfo) -> ModeSettings, colors: &[Rgb]) -> Fake {
+        let modes = aura_modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        let mut port = Fake::default();
+        write_mode(
+            &mut port,
+            &modes[index],
+            &settings_of(&modes[index]),
+            colors,
+        )
+        .unwrap();
+        port
+    }
+
+    #[test]
+    fn mode_list_is_consistent_and_matches_openrgb() {
+        let modes = aura_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let summary: Vec<(&str, u32, ColorMode)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value, mode.defaults.color_mode))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Direct", 5, ColorMode::PerLed),
+                ("Off", 0, ColorMode::None),
+                ("Static", 1, ColorMode::PerLed),
+                ("Breathing", 2, ColorMode::PerLed),
+                ("Flashing", 3, ColorMode::PerLed),
+                ("Spectrum Cycle", 4, ColorMode::None),
+            ]
+        );
+        assert!(modes.iter().all(|mode| !mode.has_speed()
+            && !mode.has_brightness()
+            && !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn direct_mode_is_the_colour_write() {
+        let port = run("Direct", |mode| mode.defaults.clone(), &[Rgb::new(1, 2, 3)]);
+        assert_eq!(
+            port.writes,
+            vec![(0x07, 1), (0x04, 1), (0x05, 2), (0x06, 3)]
+        );
+    }
+
+    #[test]
+    fn off_writes_black_before_static() {
+        let port = run("Off", |mode| mode.defaults.clone(), &[Rgb::new(9, 9, 9)]);
+        assert_eq!(
+            port.writes,
+            vec![(0x04, 0), (0x05, 0), (0x06, 0), (0x07, 1)]
+        );
+    }
+
+    #[test]
+    fn per_led_effects_write_mode_then_colour() {
+        let port = run(
+            "Breathing",
+            |mode| mode.defaults.clone(),
+            &[Rgb::new(10, 20, 30)],
+        );
+        assert_eq!(
+            port.writes,
+            vec![(0x07, 2), (0x04, 10), (0x05, 20), (0x06, 30)]
+        );
+
+        let port = run(
+            "Flashing",
+            |mode| mode.defaults.clone(),
+            &[Rgb::new(1, 1, 1)],
+        );
+        assert_eq!(port.writes[0], (0x07, 3));
+        assert_eq!(port.writes.len(), 4);
+
+        let port = run("Static", |mode| mode.defaults.clone(), &[Rgb::new(1, 1, 1)]);
+        assert_eq!(port.writes[0], (0x07, 1));
+    }
+
+    #[test]
+    fn spectrum_cycle_writes_only_the_mode_and_nothing_is_saved() {
+        let port = run(
+            "Spectrum Cycle",
+            |mode| mode.defaults.clone(),
+            &[Rgb::WHITE],
+        );
+        assert_eq!(port.writes, vec![(0x07, 4)]);
+
+        for name in [
+            "Direct",
+            "Off",
+            "Static",
+            "Breathing",
+            "Flashing",
+            "Spectrum Cycle",
+        ] {
+            let port = run(name, |mode| mode.defaults.clone(), &[Rgb::WHITE]);
+            assert!(port.writes.iter().all(|(register, _)| *register != 0x0E));
+        }
+    }
+
+    #[test]
+    fn effects_reject_a_wrong_colour_count() {
+        let modes = aura_modes();
+        let mut port = Fake::default();
+        let settings = modes[3].defaults.clone();
+        assert!(write_mode(&mut port, &modes[3], &settings, &[]).is_err());
+    }
+
     #[test]
     fn parses_locations_with_and_without_prefix() {
         assert_eq!(
@@ -1005,5 +1225,24 @@ mod tests {
 
         assert_eq!(config.colors, vec![Rgb::new(0, 0, 255)]);
         assert_eq!(config.id, "i2c-pci:10de:1c81:1043:85d8:0x29");
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The Device is bound to a real SMBus handle, so this exercises the
+        // two register sequences it sends: set_mode's `write_mode` and
+        // set_colors' `write_color`. The latter is stateless and starts with
+        // the static mode register, which replaces any running effect.
+        let colors = [Rgb::new(4, 5, 6)];
+        for name in ["Breathing", "Flashing", "Spectrum Cycle", "Off"] {
+            let mut port = run(name, |mode| mode.defaults.clone(), &colors);
+            let before = port.writes.len();
+            write_color(&mut port, colors[0]).unwrap();
+
+            let mut fresh = Fake::default();
+            write_color(&mut fresh, colors[0]).unwrap();
+            assert_eq!(port.writes[before..], fresh.writes[..], "{name}");
+            assert_eq!(fresh.writes[0], (0x07, 1));
+        }
     }
 }

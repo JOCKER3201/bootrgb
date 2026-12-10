@@ -21,6 +21,7 @@ use super::hsv;
 use super::keycodes;
 use super::{drain, RawHid};
 use crate::device::Rgb;
+use crate::mode::{ColorMode, ModeSettings};
 
 pub const KEYCHRON_VID: u16 = 0x3434;
 pub const PACKET_SIZE: usize = 32;
@@ -30,7 +31,10 @@ const QMK_VIA_CMD_GET_PROTOCOL_VERSION: u8 = 0x01;
 const QMK_VIA_CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04;
 const QMK_VIA_CMD_CUSTOM_SET_VALUE: u8 = 0x07;
 const QMK_VIA_RGB_MATRIX_CHANNEL: u8 = 3;
+const QMK_VIA_RGB_MATRIX_BRIGHTNESS: u8 = 1;
 const QMK_VIA_RGB_MATRIX_EFFECT: u8 = 2;
+const QMK_VIA_RGB_MATRIX_EFFECT_SPEED: u8 = 3;
+const QMK_VIA_RGB_MATRIX_COLOR: u8 = 4;
 
 const KC_GET_PROTOCOL_VERSION: u8 = 0xA0;
 const KC_GET_FIRMWARE_VERSION: u8 = 0xA1;
@@ -312,6 +316,69 @@ pub fn write_colors<T: RawHid>(io: &mut T, colors: &[Rgb]) -> Result<(), String>
     }
 
     Ok(())
+}
+
+/// OpenRGB's `SetMode` for an effect that is not Direct, four VIA "set
+/// value" commands that apply without saving: the RGB matrix effect, the
+/// colour (hue and saturation), the brightness and the speed. Effects with
+/// a colour of their own take hue, saturation and brightness from it; the
+/// others send hue 0, saturation 255 and the mode's brightness. Effects
+/// that have no brightness (`has_brightness` false, only "Digital Rain")
+/// send the maximum, 255: OpenRGB sends 0 there, which would leave the
+/// RGB matrix dark for the colours that follow, since [`write_colors`]
+/// does not write the brightness. Keychron's save command
+/// (`KEYCHRON_RGB_SAVE`) is never sent.
+pub fn write_mode<T: RawHid>(
+    io: &mut T,
+    effect: u8,
+    settings: &ModeSettings,
+    has_brightness: bool,
+) -> Result<(), String> {
+    let (hue, saturation, value) = if settings.color_mode == ColorMode::ModeSpecific {
+        let hsv = hsv::rgb_to_hsv(settings.colors.first().copied().unwrap_or(Rgb::BLACK));
+        (hsv::hue_to_byte_256(hsv), hsv.saturation, hsv.value)
+    } else if has_brightness {
+        (0, 255, settings.brightness as u8)
+    } else {
+        (0, 255, u8::MAX)
+    };
+
+    let set_value =
+        |io: &mut T, data: &[u8]| via_command(io, QMK_VIA_CMD_CUSTOM_SET_VALUE, data).map(|_| ());
+
+    set_value(
+        io,
+        &[
+            QMK_VIA_RGB_MATRIX_CHANNEL,
+            QMK_VIA_RGB_MATRIX_EFFECT,
+            effect,
+        ],
+    )?;
+    set_value(
+        io,
+        &[
+            QMK_VIA_RGB_MATRIX_CHANNEL,
+            QMK_VIA_RGB_MATRIX_COLOR,
+            hue,
+            saturation,
+        ],
+    )?;
+    set_value(
+        io,
+        &[
+            QMK_VIA_RGB_MATRIX_CHANNEL,
+            QMK_VIA_RGB_MATRIX_BRIGHTNESS,
+            value,
+        ],
+    )?;
+    set_value(
+        io,
+        &[
+            QMK_VIA_RGB_MATRIX_CHANNEL,
+            QMK_VIA_RGB_MATRIX_EFFECT_SPEED,
+            settings.speed as u8,
+        ],
+    )
 }
 
 #[cfg(test)]

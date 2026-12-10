@@ -32,6 +32,18 @@
 //! Only frames with different colours use the direct stream. Before the
 //! first colour the lighting is switched on (`CF 02 02 01 00`), as OpenRGB
 //! does for its Direct mode.
+//!
+//! # Lighting modes
+//!
+//! OpenRGB's five modes are ported: Direct (same as `set_colors`), Static
+//! (one colour in slot 1 and a brightness of 1-12), Spectrum Cycle and
+//! Rainbow Wave (brightness 1-12) and Off. `LGMonitorController::SetMode`
+//! sends, in this order, for Static the slot-1 mode, the brightness and the
+//! slot colour, for the two cycles the mode and the brightness, and for Off
+//! the power-off command. Like OpenRGB, none of them switches the lighting
+//! on first: after Off, only a Direct frame (or `set_colors`) does. OpenRGB
+//! marks all but Direct `MODE_FLAG_AUTOMATIC_SAVE`: the monitor keeps them
+//! itself, and no save command exists.
 
 use std::io;
 use std::path::Path;
@@ -41,6 +53,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x043E;
@@ -73,7 +86,11 @@ const BRIGHTNESS_CTL: u8 = 0x01;
 
 const MODE_DIRECT: u8 = 0x08;
 const MODE_STATIC_SLOT_1: u8 = 0x01;
-/// The Static mode's brightness range is 1-12.
+const MODE_SPECTRUM_CYCLE: u8 = 0x05;
+const MODE_RAINBOW: u8 = 0x06;
+const MODE_OFF: u8 = 0x00;
+/// The brightness range of the modes with one is 1-12.
+const BRIGHTNESS_MIN: u8 = 1;
 const BRIGHTNESS_MAX: u8 = 12;
 
 /// XOR of `data[start..end]`.
@@ -194,6 +211,71 @@ fn show(sink: &mut dyn Sink, state: &mut State, colors: &[Rgb; LED_COUNT]) -> io
         sink.send(packet)?;
     }
 
+    Ok(())
+}
+
+/// The modes OpenRGB's `RGBController_LGMonitor` constructor pushes. Its
+/// `Static.colors.resize(1)` starts with one black colour.
+fn monitor_modes() -> Vec<ModeInfo> {
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            u32::from(BRIGHTNESS_MIN),
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+        brightness(
+            ModeInfo::new("Static", u32::from(MODE_STATIC_SLOT_1)).with_mode_colors(
+                1,
+                1,
+                &[Rgb::BLACK],
+            ),
+        ),
+        brightness(ModeInfo::new(
+            "Spectrum Cycle",
+            u32::from(MODE_SPECTRUM_CYCLE),
+        )),
+        brightness(ModeInfo::new("Rainbow Wave", u32::from(MODE_RAINBOW))),
+        ModeInfo::new("Off", u32::from(MODE_OFF)).with_flags(ModeFlags::AUTOMATIC_SAVE),
+    ]
+}
+
+/// OpenRGB `LGMonitorController::SetMode` for the firmware modes: Off turns
+/// the lighting off, Static activates slot 1, sets the brightness and the
+/// slot colour, the cycles activate the mode and set the brightness.
+fn set_firmware_mode(
+    sink: &mut dyn Sink,
+    state: &mut State,
+    mode: u8,
+    brightness: u8,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    match mode {
+        MODE_OFF => {
+            sink.send(&power_packet(false))?;
+            state.on = false;
+        }
+        MODE_STATIC_SLOT_1 => {
+            let color = colors
+                .first()
+                .ok_or_else(|| io::Error::other("the Static mode needs a colour"))?;
+
+            sink.send(&mode_packet(MODE_STATIC_SLOT_1))?;
+            sink.send(&brightness_packet(brightness))?;
+            sink.send(&slot_color_packet(MODE_STATIC_SLOT_1, *color))?;
+        }
+        MODE_SPECTRUM_CYCLE | MODE_RAINBOW => {
+            sink.send(&mode_packet(mode))?;
+            sink.send(&brightness_packet(brightness))?;
+        }
+        _ => {}
+    }
+
+    state.direct = false;
     Ok(())
 }
 
@@ -318,12 +400,50 @@ impl Device for Monitor {
         show(self.sink.as_mut(), &mut self.state, frame)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        monitor_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = monitor_modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let value = u8::try_from(mode.value).unwrap_or(MODE_OFF);
+
+        if value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        let brightness = u8::try_from(settings.brightness).unwrap_or(BRIGHTNESS_MAX);
+
+        set_firmware_mode(
+            self.sink.as_mut(),
+            &mut self.state,
+            value,
+            brightness,
+            &settings.colors,
+        )
+        .map_err(|err| {
+            Error::io(
+                format!("setting the {} mode of {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ColorMode};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -436,6 +556,104 @@ mod tests {
         assert!(data[153..].iter().all(|byte| *byte == 0));
     }
 
+    fn run_mode(name: &str, change: impl FnOnce(&mut ModeSettings)) -> (Recorder, State) {
+        let modes = monitor_modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut settings = modes[index].defaults.clone();
+        change(&mut settings);
+
+        let mut sink = Recorder::default();
+        let mut state = State {
+            on: true,
+            direct: true,
+        };
+        set_firmware_mode(
+            &mut sink,
+            &mut state,
+            modes[index].value as u8,
+            settings.brightness as u8,
+            &settings.colors,
+        )
+        .unwrap();
+        (sink, state)
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = monitor_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Direct", 0x08),
+                ("Static", 0x01),
+                ("Spectrum Cycle", 0x05),
+                ("Rainbow Wave", 0x06),
+                ("Off", 0x00),
+            ]
+        );
+
+        assert!(!modes[0].saves_automatically());
+        assert!(modes[1..].iter().all(ModeInfo::saves_automatically));
+
+        let stat = &modes[1];
+        assert_eq!(stat.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((stat.colors_min, stat.colors_max), (1, 1));
+        assert_eq!(stat.defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!(
+            (
+                stat.brightness_min,
+                stat.brightness_max,
+                stat.defaults.brightness
+            ),
+            (1, 12, 12)
+        );
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::None);
+        assert!(!modes[4].has_brightness());
+    }
+
+    #[test]
+    fn static_mode_sends_slot_mode_brightness_and_colour() {
+        let (sink, state) = run_mode("Static", |settings| {
+            settings.brightness = 7;
+            settings.colors = vec![Rgb::new(0x11, 0x22, 0x33)];
+        });
+
+        assert_eq!(
+            sink.packets,
+            vec![
+                mode_packet(1),
+                brightness_packet(7),
+                slot_color_packet(1, Rgb::new(0x11, 0x22, 0x33)),
+            ]
+        );
+        assert_eq!(&sink.packets[0][3..8], &[0xCA, 0x02, 0x02, 0x03, 0x01]);
+        assert_eq!(&sink.packets[1][3..8], &[0xCF, 0x02, 0x02, 0x01, 0x07]);
+        assert!(!state.direct && state.on);
+    }
+
+    #[test]
+    fn cycles_send_the_mode_and_the_brightness() {
+        let (sink, _) = run_mode("Spectrum Cycle", |settings| settings.brightness = 3);
+        assert_eq!(sink.packets, vec![mode_packet(5), brightness_packet(3)]);
+
+        let (sink, _) = run_mode("Rainbow Wave", |_| {});
+        assert_eq!(sink.packets, vec![mode_packet(6), brightness_packet(12)]);
+    }
+
+    #[test]
+    fn off_powers_down_and_forgets_the_power_state() {
+        let (sink, state) = run_mode("Off", |_| {});
+        assert_eq!(sink.packets, vec![power_packet(false)]);
+        assert_eq!(sink.packets[0][6], 0x02);
+        assert!(!state.on && !state.direct);
+    }
+
     #[test]
     fn uniform_frames_use_the_static_mode() {
         let mut sink = Recorder::default();
@@ -473,5 +691,36 @@ mod tests {
         show(&mut sink, &mut state, &[Rgb::WHITE; LED_COUNT]).unwrap();
         show(&mut sink, &mut state, &colors).unwrap();
         assert_eq!(sink.packets.len(), 3 + 1 + 3);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // `Monitor` owns a hidraw node, so this drives `set_firmware_mode`
+        // (set_mode) and `show` (set_colors) on one `State`, as the device
+        // does. The state starts as after a direct frame.
+        let mut mixed = [Rgb::BLACK; LED_COUNT];
+        mixed[3] = Rgb::WHITE;
+        let uniform = [Rgb::new(9, 8, 7); LED_COUNT];
+
+        let mut fresh_mixed = Recorder::default();
+        show(&mut fresh_mixed, &mut State::default(), &mixed).unwrap();
+        let mut fresh_uniform = Recorder::default();
+        show(&mut fresh_uniform, &mut State::default(), &uniform).unwrap();
+
+        for name in ["Static", "Spectrum Cycle", "Rainbow Wave", "Off"] {
+            let (mut sink, mut state) = run_mode(name, |_| {});
+            sink.packets.clear();
+            show(&mut sink, &mut state, &mixed).unwrap();
+
+            // Always the direct mode switch and the frame; the power-on
+            // command first when the mode (Off) powered the lighting down.
+            let skip = if name == "Off" { 0 } else { 1 };
+            assert_eq!(sink.packets[..], fresh_mixed.packets[skip..], "{name}");
+
+            let (mut sink, mut state) = run_mode(name, |_| {});
+            sink.packets.clear();
+            show(&mut sink, &mut state, &uniform).unwrap();
+            assert_eq!(sink.packets[..], fresh_uniform.packets[skip..], "{name}");
+        }
     }
 }

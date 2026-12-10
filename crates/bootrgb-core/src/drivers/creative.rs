@@ -17,7 +17,12 @@
 //! 3. `5A 3A 09 0A 00 03 01 01 <brightness> <B> <G> <R>`, with the full
 //!    brightness 0xFF that is OpenRGB's default.
 //!
-//! The logo is a single LED. OpenRGB's "Direct" mode is the only mode.
+//! The logo is a single LED. OpenRGB's "Direct" mode is the only mode: value
+//! 0, per-LED colours and a brightness from 0x00 to 0xFF (initially 0xFF).
+//! OpenRGB writes `MODE_COLORS_PER_LED` into the mode's flags as well, which
+//! equals the "has speed" bit by accident; the mode has no speed range, so
+//! that bit is not ported. `set_mode` sends the same three reports as
+//! `set_colors`, with the mode's brightness; there is no save command.
 //!
 //! Skipped: the Creative Sound Blaster AE-5 (`CreativeSoundBlasterAE5`).
 //! OpenRGB only builds it on Windows (`*_Windows.cpp`): it talks to the HD
@@ -32,6 +37,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "creative";
@@ -43,6 +49,10 @@ const INTERFACE: u8 = 4;
 
 /// OpenRGB `XG6_BRIGHTNESS_MAX`, the brightness of its Direct mode.
 const BRIGHTNESS: u8 = 0xFF;
+/// OpenRGB `XG6_BRIGHTNESS_MIN`.
+const BRIGHTNESS_MIN: u8 = 0x00;
+/// OpenRGB's value of the "Direct" mode.
+const MODE_DIRECT: u32 = 0;
 const REPORT_LEN: usize = 64;
 
 fn is_candidate(info: &HidDeviceInfo) -> bool {
@@ -112,6 +122,19 @@ impl<S: Sink> SoundBlasterG6<S> {
             sink,
         }
     }
+
+    /// Sends the three reports that show the first colour at `brightness`.
+    fn show(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
+        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+        for report in color_reports(color, brightness) {
+            self.sink
+                .write(&report)
+                .map_err(|err| Error::io("Sound BlasterX G6 write", err))?;
+        }
+
+        Ok(())
+    }
 }
 
 impl<S: Sink> Device for SoundBlasterG6<S> {
@@ -120,15 +143,33 @@ impl<S: Sink> Device for SoundBlasterG6<S> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+        self.show(colors, BRIGHTNESS)
+    }
 
-        for report in color_reports(color, BRIGHTNESS) {
-            self.sink
-                .write(&report)
-                .map_err(|err| Error::io("Sound BlasterX G6 write", err))?;
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT)
+            .with_brightness(
+                u32::from(BRIGHTNESS_MIN),
+                u32::from(BRIGHTNESS),
+                u32::from(BRIGHTNESS),
+            )
+            .with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(Error::unsupported("no such mode"));
         }
 
-        Ok(())
+        // OpenRGB's DeviceUpdateMode() is DeviceUpdateLEDs(): the colour at
+        // the mode's brightness.
+        let brightness = settings.brightness.min(u32::from(BRIGHTNESS)) as u8;
+        self.show(colors, brightness)
     }
 }
 
@@ -204,6 +245,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
 
     #[derive(Default)]
     struct Recorder(Vec<Vec<u8>>);
@@ -242,6 +284,57 @@ mod tests {
 
         assert_eq!(device.sink.0.len(), 3);
         assert_eq!(device.sink.0[2][10..13], [3, 2, 1]);
+    }
+
+    #[test]
+    fn mode_list_is_openrgbs() {
+        let device = SoundBlasterG6::new("hid:test".into(), String::new(), Recorder::default());
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::PER_LED_COLOR
+        );
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 255));
+        assert_eq!(modes[0].defaults.brightness, 255);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
+    }
+
+    #[test]
+    fn direct_mode_sends_the_brightness() {
+        let mut device = SoundBlasterG6::new("hid:test".into(), String::new(), Recorder::default());
+        let mode = device.modes()[0].clone();
+        let settings = mode.settings(&ModeChoice {
+            brightness: Some(0x80),
+            ..ModeChoice::new("Direct")
+        });
+
+        device
+            .set_mode(0, &settings, &[Rgb::new(0x11, 0x22, 0x33)])
+            .unwrap();
+
+        let sent = &device.sink.0;
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0][..7], [0, 0x5A, 0x3A, 0x02, 0x06, 0x01, 0]);
+        assert_eq!(
+            sent[2][..13],
+            [0, 0x5A, 0x3A, 0x09, 0x0A, 0, 0x03, 0x01, 0x01, 0x80, 0x33, 0x22, 0x11]
+        );
+        assert!(device.set_mode(1, &settings, &[]).is_err());
+
+        // The default brightness is what set_colors sends.
+        device.sink.0.clear();
+        let defaults = mode.settings(&ModeChoice::new("Direct"));
+        device.set_mode(0, &defaults, &[Rgb::new(1, 2, 3)]).unwrap();
+        let by_mode = device.sink.0.clone();
+        device.sink.0.clear();
+        device.set_colors(&[Rgb::new(1, 2, 3)]).unwrap();
+        assert_eq!(by_mode, device.sink.0);
     }
 
     #[test]

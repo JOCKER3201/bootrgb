@@ -47,6 +47,11 @@
 //! The query is the only thing sent during detection; it reads. LIFX
 //! lights have no flash settings that these messages write.
 //!
+//! Lighting modes: the only mode is OpenRGB's `Direct` (value 0, per-LED
+//! colours); the controller has no hardware effects and OpenRGB's
+//! `DeviceUpdateMode()` is empty. `set_mode` for it sends the colours like
+//! `set_colors` does.
+//!
 //! Differences from OpenRGB:
 //! - More than 82 zones are sent as several extended messages (OpenRGB's
 //!   single message overflows its buffer); only the last one asks the light
@@ -71,6 +76,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "lifx";
@@ -451,6 +457,22 @@ impl<L: Link> Device for LifxLight<L> {
         Ok(())
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("no such mode")),
+        }
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         match self.info.zones.get_mut(zone) {
             Some(info) => match info.resizable {
@@ -470,6 +492,11 @@ impl<L: Link> Device for LifxLight<L> {
             None => Err(Error::unsupported("no such zone")),
         }
     }
+}
+
+/// OpenRGB's mode list: `Direct` only.
+fn modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 fn build_info(endpoint: &Endpoint, zone_count: usize) -> DeviceInfo {
@@ -580,6 +607,7 @@ impl Driver for Lifx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::sync::{Arc, Mutex};
 
     type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -744,6 +772,31 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert_eq!(&sent.lock().unwrap()[0][32..34], &[102, 0]);
         assert!(light.set_colors(&[]).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let (mut bulb, sent) = light(false, false, 1);
+        let modes = bulb.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        bulb.set_mode(0, &modes[0].defaults, &[Rgb::new(0, 0, 255)])
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(&sent.lock().unwrap()[0][32..34], &[102, 0]);
+        assert!(bulb.set_mode(1, &modes[0].defaults, &[Rgb::BLACK]).is_err());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let (mut strip, sent) = light(true, true, 3);
+        strip
+            .set_mode(0, &strip.modes()[0].defaults, &[Rgb::WHITE; 3])
+            .unwrap();
+        assert_eq!(&sent.lock().unwrap()[0][32..34], &[0xFE, 0x01]);
     }
 
     #[test]

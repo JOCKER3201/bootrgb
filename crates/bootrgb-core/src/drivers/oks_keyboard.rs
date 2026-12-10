@@ -20,6 +20,14 @@
 //! [`OPTICAL_LED_NAMES`] / [`KB87_LED_NAMES`] hold the key names (empty names
 //! of matrix holes are called "Unused"). Nothing is ever saved to the
 //! keyboard.
+//!
+//! Lighting modes: OpenRGB's six modes, "Direct" (value 0) and "User mode1"
+//! to "User mode5" (values 1-5). All offer brightness 0-5 and per-LED
+//! colours. Each mode change sends the 0x15 command with the mode's
+//! brightness, value, speed and direction (speed and direction have no
+//! flags in OpenRGB, so they cannot be changed: Direct runs at speed 2,
+//! direction right, the user modes at speed 0, direction left), followed
+//! by the LED upload, as `DeviceUpdateMode()` and `DeviceUpdateLEDs()` do.
 
 use std::io;
 use std::thread;
@@ -30,6 +38,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{Direction, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const OKS_VID: u16 = 0x1C4F;
@@ -61,6 +70,14 @@ const MODE_DIRECT: u8 = 0x00;
 const DIRECT_BRIGHTNESS: u8 = 2;
 const DIRECT_SPEED: u8 = 2;
 const DIRECT_DIRECTION: u8 = 1;
+
+/// `UP_RGB_MODES_UDEF1`..`UDEF5` follow the Direct value.
+const USER_MODES: u32 = 5;
+/// OpenRGB's brightness range of every mode.
+const BRIGHTNESS_MAX: u32 = 5;
+/// `OKS_SPEED_FASTEST` and `OKS_SPEED_SLOWEST`.
+const SPEED_FASTEST: u32 = 6;
+const SPEED_SLOWEST: u32 = 0;
 
 const FRAME_DELAY: Duration = Duration::from_millis(5);
 const PACKET_DELAY: Duration = Duration::from_millis(2);
@@ -473,6 +490,33 @@ fn direct_mode_reports() -> Vec<Report> {
     )
 }
 
+/// The modes `RGBController_OKSKeyboard` pushes: Direct, then five copies
+/// of it with the values 1-5, direction left and speed 0.
+fn oks_modes() -> Vec<ModeInfo> {
+    let mut direct = ModeInfo::new("Direct", u32::from(MODE_DIRECT))
+        .with_brightness(0, BRIGHTNESS_MAX, u32::from(DIRECT_BRIGHTNESS))
+        .with_per_led_colors();
+
+    // OpenRGB sets speed and direction without offering them as flags
+    direct.speed_min = SPEED_FASTEST;
+    direct.speed_max = SPEED_SLOWEST;
+    direct.defaults.speed = u32::from(DIRECT_SPEED);
+    direct.defaults.direction = Direction::Right;
+
+    let mut modes = vec![direct.clone()];
+
+    for number in 1..=USER_MODES {
+        let mut user = direct.clone();
+        user.name = format!("User mode{number}");
+        user.value = number;
+        user.defaults.direction = Direction::Left;
+        user.defaults.speed = 0;
+        modes.push(user);
+    }
+
+    modes
+}
+
 struct OksKeyboard;
 
 impl Driver for OksKeyboard {
@@ -584,27 +628,91 @@ impl Device for Keyboard {
             )));
         }
 
-        let context = format!("writing the colours to {}", self.info.name);
         let mut reports = Vec::new();
 
         if !self.initialized {
             reports.extend(direct_mode_reports().into_iter().map(|r| (r, PACKET_DELAY)));
         }
 
+        reports.extend(self.upload_with_delays(colors));
+        self.send_all(
+            reports,
+            format!("writing the colours to {}", self.info.name),
+        )?;
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        oks_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = oks_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        if colors.len() != self.info.led_count() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.info.led_count(),
+                colors.len()
+            )));
+        }
+
+        // DeviceUpdateMode(): SendKeyboardModeEx, then DeviceUpdateLEDs()
+        let pack = mode_pack(
+            settings.brightness as u8,
+            mode.value as u8,
+            settings.speed as u8,
+            settings.direction.openrgb_value() as u8,
+        );
+        let mut reports: Vec<(Report, Duration)> = reports_for(&pack.bytes())
+            .into_iter()
+            .map(|report| (report, PACKET_DELAY))
+            .collect();
+
+        reports.extend(self.upload_with_delays(colors));
+        self.send_all(
+            reports,
+            format!("setting mode {} on {}", mode.name, self.info.name),
+        )?;
+
+        // set_colors goes back to Direct unless Direct is running
+        self.initialized = mode.value == u32::from(MODE_DIRECT);
+        Ok(())
+    }
+}
+
+impl Keyboard {
+    /// The colour upload with OpenRGB's 5 ms pause after the whole frame.
+    fn upload_with_delays(&self, colors: &[Rgb]) -> Vec<(Report, Duration)> {
         let upload = upload_reports(self.layout, colors);
         let last = upload.len().saturating_sub(1);
-        reports.extend(upload.into_iter().enumerate().map(|(index, report)| {
-            // OpenRGB pauses 5 ms after the whole frame
-            (
-                report,
-                if index == last {
+
+        upload
+            .into_iter()
+            .enumerate()
+            .map(|(index, report)| {
+                let delay = if index == last {
                     FRAME_DELAY
                 } else {
                     Duration::ZERO
-                },
-            )
-        }));
+                };
 
+                (report, delay)
+            })
+            .collect()
+    }
+
+    fn send_all(&mut self, reports: Vec<(Report, Duration)>, context: String) -> Result<(), Error> {
         for (report, delay) in reports {
             self.io
                 .send(&report)
@@ -615,7 +723,6 @@ impl Device for Keyboard {
             }
         }
 
-        self.initialized = true;
         Ok(())
     }
 }
@@ -780,6 +887,147 @@ mod tests {
         assert_eq!(sent[0][3], 0x15);
         assert_eq!(sent[1][3], 0x17);
         assert_eq!(sent[10][3], 0x17);
+    }
+
+    fn keyboard(recorder: &Recorder) -> Keyboard {
+        Keyboard {
+            info: DeviceInfo {
+                id: "hid:1c4f:ee88:x".into(),
+                name: NAME.into(),
+                vendor: "OKS".into(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: "oks_keyboard".into(),
+                zones: vec![ZoneInfo::fixed("Keyboard", 126)],
+            },
+            layout: Layout::Optical,
+            io: Box::new(recorder.clone()),
+            initialized: false,
+        }
+    }
+
+    /// After a user mode `set_colors` selects the Direct mode again before the
+    /// upload, with the same traffic as on a fresh keyboard; after Direct it
+    /// only uploads.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(3, 2, 1); 126];
+
+        let fresh = Recorder::default();
+        keyboard(&fresh).set_colors(&colors).unwrap();
+        let expected = fresh.0.lock().unwrap().clone();
+        assert_eq!(expected.len(), 1 + 9);
+        assert_eq!(expected[0][3], CMD_WRGB);
+        assert_eq!(expected[0][9], MODE_DIRECT);
+
+        for (index, mode) in oks_modes().iter().enumerate() {
+            let recorder = Recorder::default();
+            let mut device = keyboard(&recorder);
+            device.set_mode(index, &mode.defaults, &colors).unwrap();
+            let before = recorder.0.lock().unwrap().len();
+            device.set_colors(&colors).unwrap();
+
+            let sent = recorder.0.lock().unwrap();
+
+            if mode.value == u32::from(MODE_DIRECT) {
+                assert_eq!(sent[before..], expected[1..], "after {}", mode.name);
+            } else {
+                assert_eq!(sent[before..], expected[..], "after {}", mode.name);
+            }
+        }
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = oks_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "User mode1",
+                "User mode2",
+                "User mode3",
+                "User mode4",
+                "User mode5"
+            ]
+        );
+
+        for (index, mode) in modes.iter().enumerate() {
+            assert_eq!(mode.value, index as u32);
+            // per-LED colours and brightness only
+            assert_eq!(mode.flags.bits(), (1 << 4) | (1 << 5));
+            assert_eq!(
+                (
+                    mode.brightness_min,
+                    mode.brightness_max,
+                    mode.defaults.brightness
+                ),
+                (0, 5, 2)
+            );
+            assert_eq!((mode.speed_min, mode.speed_max), (6, 0));
+        }
+
+        assert_eq!(modes[0].defaults.speed, 2);
+        assert_eq!(modes[0].defaults.direction, Direction::Right);
+        assert_eq!(modes[3].defaults.speed, 0);
+        assert_eq!(modes[3].defaults.direction, Direction::Left);
+    }
+
+    #[test]
+    fn direct_mode_matches_the_set_colors_path() {
+        let recorder = Recorder::default();
+        let mut keyboard = keyboard(&recorder);
+        let modes = keyboard.modes();
+        let colors = vec![Rgb::new(9, 8, 7); 126];
+
+        keyboard.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        keyboard.set_colors(&colors).unwrap();
+
+        let sent = recorder.0.lock().unwrap();
+        // The mode command, then the frame; no second mode command after
+        // Direct was selected
+        assert_eq!(sent.len(), 1 + 9 + 9);
+        assert_eq!(sent[0], direct_mode_reports()[0]);
+        assert_eq!(sent[1..10], sent[10..19]);
+    }
+
+    #[test]
+    fn user_mode_sends_brightness_value_speed_direction_then_colours() {
+        let recorder = Recorder::default();
+        let mut keyboard = keyboard(&recorder);
+        let modes = keyboard.modes();
+        let mut settings = modes[3].defaults.clone();
+        settings.brightness = 4;
+        let colors = vec![Rgb::new(1, 2, 3); 126];
+
+        assert!(keyboard.set_mode(6, &settings, &colors).is_err());
+        assert!(keyboard.set_mode(3, &settings, &colors[..5]).is_err());
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        keyboard.set_mode(3, &settings, &colors).unwrap();
+
+        {
+            let sent = recorder.0.lock().unwrap();
+            assert_eq!(sent.len(), 1 + 9);
+
+            // kb2M_wrgb(4, 3, 0, MODE_DIRECTION_LEFT = 0)
+            let report = &sent[0];
+            assert_eq!(report[..4], [0x04, 0x5C, 9, 0x15]);
+            assert_eq!(report[5..9], [4, 0, 0, 0]);
+            assert_eq!(report[9..14], [3, 0, 0, 0xFF, 0xFF]);
+            // 0x35 + 0x5C + 9 + 0x15 + 0xFF
+            assert_eq!(report[4], 0xAE);
+            assert!(report[14..].iter().all(|&byte| byte == 0));
+            assert_eq!(sent[1][3], 0x17);
+            assert_eq!(sent[1][5..9], [0, 1, 2, 3]);
+        }
+
+        // After a user mode, set_colors selects Direct again
+        keyboard.set_colors(&colors).unwrap();
+        assert_eq!(recorder.0.lock().unwrap()[10][3], 0x15);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! | `lenovo_m300` | `LenovoM300Controller` | [`m300`] |
 //!
 //! Each submodule documents its detection traffic, the reports `set_colors`
-//! sends and where it deviates from OpenRGB. Common to all of them: the
+//! and `set_mode` send and where they deviate from OpenRGB. Common to all of them: the
 //! hidraw node is opened shared, the device id is
 //! [`HidDeviceInfo::stable_id`], and nothing is ever sent on drop (OpenRGB
 //! hands the old Legion keyboards back to the firmware with 0xB1 when it
@@ -38,6 +38,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{DeviceInfo, DeviceKind, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::ModeInfo;
 use crate::openrgb::OpenRgbController;
 
 /// ITE Tech, the keyboard controller of the Legion and IdeaPad laptops.
@@ -225,6 +226,14 @@ fn write_output(io: &mut dyn HidIo, data: &[u8], what: &str) -> Result<(), Error
     }
 
     Ok(())
+}
+
+/// Mode `index` of `modes`, or an error naming the device.
+fn mode_at(info: &DeviceInfo, modes: Vec<ModeInfo>, index: usize) -> Result<ModeInfo, Error> {
+    modes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", info.name)))
 }
 
 /// The colour count check every `set_colors` starts with.

@@ -16,6 +16,7 @@ use super::hsv;
 use super::keycodes;
 use super::{drain, RawHid};
 use crate::device::Rgb;
+use crate::mode::{ColorMode, ModeSettings};
 
 pub const MSG_LEN: usize = 32;
 pub const READ_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -297,6 +298,28 @@ pub fn write_colors<T: RawHid>(io: &mut T, probed: &Probed, colors: &[Rgb]) -> R
     }
 
     Err("the keyboard supports neither the Direct nor the Solid Color effect".to_string())
+}
+
+/// OpenRGB's `DeviceUpdateMode` for an effect that is not Direct:
+/// `VIALRGB_SET_MODE` with the effect id, the speed (0 for effects without
+/// one) and, for effects with a colour of their own, its HSV value (all
+/// zero otherwise). VialRGB applies it without writing EEPROM.
+pub fn write_mode<T: RawHid>(
+    io: &mut T,
+    effect: u16,
+    settings: &ModeSettings,
+) -> Result<(), String> {
+    let (hue, saturation, value) = if settings.color_mode == ColorMode::ModeSpecific {
+        let hsv = hsv::rgb_to_hsv(settings.colors.first().copied().unwrap_or(Rgb::BLACK));
+        (hsv::hue_to_byte_256(hsv), hsv.saturation, hsv.value)
+    } else {
+        (0, 0, 0)
+    };
+
+    set_mode(
+        io,
+        &set_mode_data(effect, settings.speed as u8, hue, saturation, value),
+    )
 }
 
 fn set_mode<T: RawHid>(io: &mut T, data: &[u8; 6]) -> Result<(), String> {

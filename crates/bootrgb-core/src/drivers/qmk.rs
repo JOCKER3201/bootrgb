@@ -39,6 +39,14 @@
 //! every request, because the QMK raw HID interface is shared with other
 //! programs and with VIA/Vial.
 //!
+//! Detection traffic of the QMK OpenRGB family depends on the protocol
+//! revision. Revision 9 has no "list the enabled modes" request, so
+//! detection sends one read-only `GET_ENABLED_MODES` request per mode of
+//! OpenRGB's revision 9 list (42 of them, besides the version, the device
+//! info and one LED info request per LED); `modes()` may not do I/O and
+//! needs the complete list, and OpenRGB 1.1 sends the same requests.
+//! Revisions B and later read the whole list with a single request.
+//!
 //! # Writing colours
 //!
 //! - QMK OpenRGB: `SET_MODE` to Direct with save = 0, then
@@ -52,6 +60,20 @@
 //! Never sent: QMK OpenRGB save = 1, VIA `CUSTOM_SAVE` (0x09), `EEPROM_RESET`,
 //! keymap writes, Keychron `KEYCHRON_RGB_SAVE`, Vial unlock commands.
 //!
+//! # Lighting modes
+//!
+//! Each family lists OpenRGB's modes ([`modes`]) and runs them with the
+//! `set_mode` packets of OpenRGB's `DeviceUpdateMode`, never with a save:
+//!
+//! - QMK OpenRGB: the firmware modes the keyboard has enabled (numbered
+//!   like OpenRGB does), `SET_MODE` with save = 0;
+//! - VialRGB: the effects the keyboard supports, `VIALRGB_SET_MODE`;
+//! - Keychron: OpenRGB's fixed list of 23 effects, four VIA "set value"
+//!   commands (effect, colour, brightness, speed), no `KEYCHRON_RGB_SAVE`.
+//!
+//! "Direct" shows the colours like `set_colors`. The firmware stores none
+//! of these modes by itself (no mode has `AUTOMATIC_SAVE`).
+//!
 //! # LED names
 //!
 //! Keyboard matrices become plain zones ("Keyboard", "Underglow"); the
@@ -62,6 +84,7 @@
 mod hsv;
 mod keychron;
 mod keycodes;
+mod modes;
 mod openrgb_protocol;
 pub mod settings;
 mod vialrgb;
@@ -76,6 +99,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use self::settings::QmkSettings;
@@ -216,6 +240,20 @@ fn check_color_count(info: &DeviceInfo, colors: &[Rgb]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Mode `index` of `modes` and whether it is the per-LED "Direct" mode,
+/// which shows the colours like `set_colors` does.
+fn mode_at<'a>(
+    info: &DeviceInfo,
+    modes: &'a [ModeInfo],
+    index: usize,
+) -> Result<(&'a ModeInfo, bool), Error> {
+    let mode = modes.get(index).ok_or_else(|| {
+        Error::unsupported(format!("{}: there is no lighting mode {index}", info.name))
+    })?;
+
+    Ok((mode, mode.flags.contains(ModeFlags::PER_LED_COLOR)))
+}
+
 /// A keyboard running the QMK OpenRGB protocol.
 pub struct QmkOpenRgbDevice {
     info: DeviceInfo,
@@ -224,6 +262,7 @@ pub struct QmkOpenRgbDevice {
     leds_per_update: usize,
     delay: Duration,
     led_names: Vec<String>,
+    modes: Vec<ModeInfo>,
 }
 
 impl QmkOpenRgbDevice {
@@ -254,6 +293,26 @@ impl Device for QmkOpenRgbDevice {
         )
         .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let (mode, direct) = mode_at(&self.info, &self.modes, index)?;
+
+        if direct {
+            return self.set_colors(colors);
+        }
+
+        openrgb_protocol::write_mode(&mut self.io, mode.value as u8, mode.has_speed(), settings)
+            .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
+    }
 }
 
 /// A Vial keyboard with VialRGB.
@@ -261,6 +320,7 @@ pub struct VialRgbDevice {
     info: DeviceInfo,
     io: Box<dyn RawHid>,
     probed: vialrgb::Probed,
+    modes: Vec<ModeInfo>,
 }
 
 impl VialRgbDevice {
@@ -295,6 +355,26 @@ impl Device for VialRgbDevice {
         vialrgb::write_colors(&mut self.io, &self.probed, colors)
             .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let (mode, direct) = mode_at(&self.info, &self.modes, index)?;
+
+        if direct {
+            return self.set_colors(colors);
+        }
+
+        vialrgb::write_mode(&mut self.io, mode.value as u16, settings)
+            .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
+    }
 }
 
 /// A Keychron keyboard with Keychron's RGB protocol.
@@ -302,6 +382,7 @@ pub struct KeychronDevice {
     info: DeviceInfo,
     io: Box<dyn RawHid>,
     probed: keychron::Probed,
+    modes: Vec<ModeInfo>,
 }
 
 impl KeychronDevice {
@@ -341,6 +422,31 @@ impl Device for KeychronDevice {
         check_color_count(&self.info, colors)?;
         keychron::write_colors(&mut self.io, colors)
             .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let (mode, direct) = mode_at(&self.info, &self.modes, index)?;
+
+        if direct {
+            return self.set_colors(colors);
+        }
+
+        keychron::write_mode(
+            &mut self.io,
+            mode.value as u8,
+            settings,
+            mode.has_brightness(),
+        )
+        .map_err(|message| Error::protocol(format!("{}: {message}", self.info.name)))
     }
 }
 
@@ -385,6 +491,8 @@ fn openrgb_device(
     };
     let leds_per_update = settings.leds_per_update(probed.revision.max_leds_per_update());
 
+    let modes = modes::openrgb_modes(probed.revision, &probed.enabled_modes);
+
     Ok(QmkOpenRgbDevice {
         info: keyboard_info(node, name, vendor, zones),
         io,
@@ -392,6 +500,7 @@ fn openrgb_device(
         delay: Duration::from_millis(settings.delay_ms),
         probed,
         led_names,
+        modes,
     })
 }
 
@@ -413,6 +522,8 @@ fn vialrgb_device(
         .find(|&&(vid, pid, _)| node.matches(vid, pid))
         .map_or("VialRGB keyboard", |&(_, _, name)| name);
 
+    let modes = modes::vialrgb_modes(&probed.effects);
+
     Ok(VialRgbDevice {
         info: keyboard_info(
             node,
@@ -422,6 +533,7 @@ fn vialrgb_device(
         ),
         io,
         probed,
+        modes,
     })
 }
 
@@ -449,6 +561,7 @@ fn keychron_device(
         ),
         io,
         probed,
+        modes: modes::keychron_modes(),
     })
 }
 
@@ -654,6 +767,7 @@ mod tests {
     use super::*;
     use crate::dmi::DmiInfo;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -947,5 +1061,488 @@ mod tests {
             ..controller
         };
         assert!(import_with(&other, &nodes).is_none());
+    }
+
+    // ---- lighting modes ----
+
+    fn fake_io(handler: fn(&[u8]) -> Option<Vec<u8>>) -> (Box<dyn RawHid>, Written) {
+        let written: Written = Arc::new(Mutex::new(Vec::new()));
+        let io = FakeNode {
+            handler,
+            written: Arc::clone(&written),
+            queue: VecDeque::new(),
+        };
+
+        (Box::new(io), written)
+    }
+
+    /// Runs the mode called `name` with `choice` and `colors`.
+    fn run_mode(device: &mut dyn Device, name: &str, choice: ModeChoice, colors: &[Rgb]) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).expect(name);
+        let settings = modes[index].settings(&choice);
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    fn choice(speed: Option<u32>, brightness: Option<u32>, color: Option<Rgb>) -> ModeChoice {
+        ModeChoice {
+            speed,
+            brightness,
+            colors: color.map(|color| vec![color]),
+            ..ModeChoice::new("")
+        }
+    }
+
+    const BLUE: Rgb = Rgb::new(0, 0, 255);
+
+    fn detect_openrgb(written: &Written, io: Box<dyn RawHid>) -> Box<dyn Device> {
+        let io = Mutex::new(Some(io));
+        let open = move |_: &HidDeviceInfo| -> io::Result<Box<dyn RawHid>> {
+            Ok(io.lock().unwrap().take().unwrap())
+        };
+        let mut ctx = DetectContext::with_parts(
+            Vec::new(),
+            vec![node(0x03A8, 0xA4F9, 1, "/dev/hidraw2")],
+            DmiInfo::default(),
+            true,
+        );
+        let mut devices = detect_with(&mut ctx, &settings_with_openrgb(0x03A8, 0xA4F9), &open);
+        assert_eq!(devices.len(), 1, "{:?}", ctx.messages());
+        written.lock().unwrap().clear();
+        devices.remove(0)
+    }
+
+    #[test]
+    fn qmk_openrgb_lists_the_enabled_modes() {
+        let (io, written) = fake_io(qmk_openrgb_handler);
+        let device = detect_openrgb(&written, io);
+        let modes = device.modes();
+
+        // revision D, enabled: Static (2), Cycle All (13), Direct (1);
+        // numbered in firmware order, Direct shown first
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(listed, [("Direct", 3), ("Static", 1), ("Cycle All", 2)]);
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(
+            modes[1].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR,
+            "no MANUAL_SAVE bit"
+        );
+        assert_eq!(modes[2].flags, ModeFlags::SPEED);
+        assert_eq!(
+            (
+                modes[2].speed_min,
+                modes[2].speed_max,
+                modes[2].defaults.speed
+            ),
+            (0, 255, 127)
+        );
+        assert_eq!(modes[1].defaults.colors.len(), 1);
+    }
+
+    #[test]
+    fn qmk_openrgb_sends_modes_without_saving() {
+        let (io, written) = fake_io(qmk_openrgb_handler);
+        let mut device = detect_openrgb(&written, io);
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+        // Static with a colour: hue 240 * 255 / 359 = 170, speed 127
+        run_mode(
+            &mut *device,
+            "Static",
+            choice(None, None, Some(BLUE)),
+            &colors,
+        );
+        // Cycle All (no colours): {0, 255, 255} and the chosen speed
+        run_mode(
+            &mut *device,
+            "Cycle All",
+            choice(Some(200), None, None),
+            &colors,
+        );
+        // Direct: SET_MODE to Direct (value 3, speed 127), then the colours
+        run_mode(&mut *device, "Direct", choice(None, None, None), &colors);
+
+        let writes = written.lock().unwrap();
+        assert_eq!(&writes[0][..8], &[0, 7, 170, 255, 255, 1, 127, 0]);
+        assert_eq!(&writes[1][..8], &[0, 7, 0, 255, 255, 2, 200, 0]);
+        assert_eq!(&writes[2][..8], &[0, 7, 0, 255, 255, 3, 127, 0]);
+        assert_eq!(
+            &writes[3][..15],
+            &[0, 9, 3, 1, 1, 2, 3, 2, 4, 5, 6, 0, 7, 8, 9]
+        );
+        assert_eq!(writes.len(), 4);
+        assert!(
+            writes.iter().all(|packet| packet[7] == 0 || packet[1] == 9),
+            "the save byte stays 0"
+        );
+    }
+
+    #[test]
+    fn qmk_openrgb_mode_lists_are_consistent() {
+        use openrgb_protocol::Revision::{Rev9, RevB, RevC, RevD, RevE};
+
+        for (revision, count) in [(Rev9, 42), (RevB, 42), (RevC, 42), (RevD, 42), (RevE, 45)] {
+            let enabled: Vec<u8> = modes::openrgb_mode_ids(revision).collect();
+            let list = modes::openrgb_modes(revision, &enabled);
+            assert_eq!(list.len(), count, "{revision:?}");
+            assert!(check_modes(&list).is_empty(), "{revision:?}");
+            assert_eq!(list[0].name, "Direct");
+            assert_eq!(list.iter().map(|mode| mode.value).max(), Some(count as u32));
+            assert!(list.iter().all(|mode| !mode.saves_automatically()));
+        }
+
+        let all = |revision| {
+            let enabled: Vec<u8> = modes::openrgb_mode_ids(revision).collect();
+            modes::openrgb_modes(revision, &enabled)
+        };
+        let by_name = |list: &[ModeInfo], name: &str| {
+            list.iter().find(|mode| mode.name == name).cloned().unwrap()
+        };
+
+        // revision 9: Direct is the first firmware mode; later ones: the last
+        assert_eq!(by_name(&all(Rev9), "Direct").value, 1);
+        assert_eq!(by_name(&all(RevB), "Direct").value, 42);
+        assert_eq!(by_name(&all(RevE), "Direct").value, 45);
+        // revision differences in the tables
+        assert!(by_name(&all(RevB), "Alpha Mod").has_speed());
+        assert!(!by_name(&all(RevE), "Alpha Mod").has_speed());
+        assert!(!by_name(&all(RevB), "Dual Beacon").has_mode_colors());
+        assert!(by_name(&all(RevE), "Dual Beacon").has_mode_colors());
+        assert_eq!(by_name(&all(RevE), "Pixel Fractal").value, 44);
+        assert_eq!(
+            by_name(&all(RevE), "Rainbow Moving Chevron").value,
+            15,
+            "revision E numbers the chevron before Cycle Out In"
+        );
+        assert_eq!(by_name(&all(RevB), "Cycle Out In").value, 15);
+    }
+
+    fn vialrgb_device(effects: Vec<u16>) -> (VialRgbDevice, Written) {
+        let (io, written) = fake_io(|_| None);
+        let node = node(0x2E8A, 0x0011, 3, "/dev/hidraw5");
+        let probed = vialrgb::Probed {
+            via_protocol: 9,
+            vial_protocol: 6,
+            vialrgb_protocol: 1,
+            maximum_brightness: 255,
+            effects,
+            led_names: vec!["Key: A".to_string(), "Key: B".to_string()],
+        };
+        let device = super::vialrgb_device(&node, io, probed).unwrap();
+
+        (device, written)
+    }
+
+    #[test]
+    fn vialrgb_lists_the_supported_effects() {
+        // 45 is outside OpenRGB's name table; 6 is listed twice
+        let (device, _) = vialrgb_device(vec![0, 1, 2, 6, 13, 6, 45]);
+        let modes = device.modes();
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Off", 0),
+                ("Direct", 1),
+                ("Static", 2),
+                ("Breathing", 6),
+                ("Cycle All", 13)
+            ]
+        );
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes[0].flags, ModeFlags::NONE);
+        assert_eq!(modes[1].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[2].flags, ModeFlags::MODE_SPECIFIC_COLOR);
+        assert_eq!(
+            modes[3].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::SPEED
+        );
+        assert_eq!(
+            (
+                modes[3].speed_min,
+                modes[3].speed_max,
+                modes[3].defaults.speed
+            ),
+            (0, 255, 128)
+        );
+
+        let every: Vec<u16> = (0..45).collect();
+        let (device, _) = vialrgb_device(every);
+        let modes = device.modes();
+        assert_eq!(modes.len(), 45);
+        assert!(check_modes(&modes).is_empty());
+    }
+
+    #[test]
+    fn vialrgb_sends_modes_without_saving() {
+        let (mut device, written) = vialrgb_device(vec![0, 1, 2, 6, 13]);
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+
+        run_mode(&mut device, "Off", choice(None, None, None), &colors);
+        run_mode(
+            &mut device,
+            "Static",
+            choice(None, None, Some(BLUE)),
+            &colors,
+        );
+        run_mode(
+            &mut device,
+            "Breathing",
+            choice(Some(200), None, Some(BLUE)),
+            &colors,
+        );
+        run_mode(
+            &mut device,
+            "Cycle All",
+            choice(Some(50), None, Some(Rgb::new(255, 0, 0))),
+            &colors,
+        );
+        run_mode(&mut device, "Direct", choice(None, None, None), &colors);
+
+        let writes = written.lock().unwrap();
+        assert_eq!(&writes[0][..9], &[0, 7, 0x41, 0, 0, 0, 0, 0, 0]);
+        // Static has no speed: 0
+        assert_eq!(&writes[1][..9], &[0, 7, 0x41, 2, 0, 0, 170, 255, 255]);
+        assert_eq!(&writes[2][..9], &[0, 7, 0x41, 6, 0, 200, 170, 255, 255]);
+        assert_eq!(&writes[3][..9], &[0, 7, 0x41, 13, 0, 50, 0, 255, 255]);
+        // Direct: the mode with everything zero, then DIRECT_FASTSET
+        assert_eq!(&writes[4][..9], &[0, 7, 0x41, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            &writes[5][..12],
+            &[0, 7, 0x42, 0, 0, 2, 149, 168, 3, 149, 84, 6]
+        );
+        assert_eq!(writes.len(), 6);
+        assert!(writes.iter().all(|packet| packet.len() == 33));
+        assert!(writes.iter().all(|packet| packet[1] == 7));
+    }
+
+    #[test]
+    fn keychron_lists_the_fixed_effects() {
+        let list = modes::keychron_modes();
+        assert_eq!(list.len(), 23);
+        assert!(check_modes(&list).is_empty());
+
+        assert_eq!((list[0].name.as_str(), list[0].value), ("Direct", 0xFFFF));
+        assert_eq!(list[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(list[1].name, "Solid Color");
+        assert_eq!(list[1].flags, ModeFlags::MODE_SPECIFIC_COLOR);
+        assert_eq!(list[1].defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!(
+            list[4].flags,
+            ModeFlags::RANDOM_COLOR | ModeFlags::SPEED | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(list[4].defaults.color_mode, crate::mode::ColorMode::Random);
+        assert_eq!(
+            (list[4].speed_min, list[4].speed_max, list[4].defaults.speed),
+            (0, 255, 127)
+        );
+        assert_eq!(
+            (
+                list[4].brightness_min,
+                list[4].brightness_max,
+                list[4].defaults.brightness
+            ),
+            (0, 255, 255)
+        );
+        assert_eq!(list[14].name, "Jellybean Raindrops");
+        assert_eq!(
+            list[14].flags,
+            ModeFlags::RANDOM_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(list[17].name, "Digital Rain");
+        assert_eq!(list[17].flags, ModeFlags::RANDOM_COLOR | ModeFlags::SPEED);
+        assert_eq!(list[22].name, "Solid Splash");
+    }
+
+    #[test]
+    fn keychron_sends_modes_without_saving() {
+        let (io, written) = fake_io(keychron_handler);
+        let node = node(0x3434, 0x0B10, 1, "/dev/hidraw4");
+        let probed = keychron::Probed {
+            via_protocol: 9,
+            keychron_protocol: 1,
+            rgb_protocol: 1,
+            firmware: "1.0.0".to_string(),
+            dongle_firmware: None,
+            features: 0x80,
+            led_names: vec![String::new(); 3],
+        };
+        let mut device = keychron_device(&node, io, probed).unwrap();
+        let colors = [Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), BLUE];
+
+        run_mode(
+            &mut device,
+            "Breathing",
+            choice(Some(200), None, Some(BLUE)),
+            &colors,
+        );
+        run_mode(
+            &mut device,
+            "Cycle All",
+            choice(Some(50), Some(100), None),
+            &colors,
+        );
+        // OpenRGB sends brightness 0 for effects that have no brightness;
+        // bootrgb sends 255 so that the colours afterwards stay visible
+        run_mode(
+            &mut device,
+            "Digital Rain",
+            choice(Some(9), None, None),
+            &colors,
+        );
+        run_mode(&mut device, "Direct", choice(None, None, None), &colors);
+
+        let writes = written.lock().unwrap();
+        let sent: Vec<&[u8]> = writes.iter().map(|packet| &packet[..6]).collect();
+        let expected: [&[u8]; 13] = [
+            // Breathing: effect, hue/saturation from the colour, brightness
+            // from its value, speed
+            &[0, 7, 3, 2, 2, 0],
+            &[0, 7, 3, 4, 170, 255],
+            &[0, 7, 3, 1, 255, 0],
+            &[0, 7, 3, 3, 200, 0],
+            // Cycle All: random colours, mode brightness
+            &[0, 7, 3, 2, 4, 0],
+            &[0, 7, 3, 4, 0, 255],
+            &[0, 7, 3, 1, 100, 0],
+            &[0, 7, 3, 3, 50, 0],
+            // Digital Rain
+            &[0, 7, 3, 2, 17, 0],
+            &[0, 7, 3, 4, 0, 255],
+            &[0, 7, 3, 1, 255, 0],
+            &[0, 7, 3, 3, 9, 0],
+            // Direct: the per-key effect, then the type
+            &[0, 7, 3, 2, 23, 0],
+        ];
+        assert_eq!(sent[..13], expected);
+        assert_eq!(&writes[13][..4], &[0, 0xA8, 0x08, 0]);
+        assert_eq!(writes.len(), 13 + 1 + 1);
+        assert!(writes.iter().all(|packet| packet.len() == 33));
+        assert!(
+            writes
+                .iter()
+                .all(|packet| packet[1] != 0x09 && packet[2] != 0x07),
+            "no save command"
+        );
+    }
+
+    /// The packets `set_colors` sends right after `name` ran on a device,
+    /// next to those it sends on a fresh one (the closure builds a device
+    /// and returns it with its traffic log).
+    fn colors_after_mode<F>(build: F, name: &str, choice: ModeChoice, colors: &[Rgb])
+    where
+        F: Fn() -> (Box<dyn Device>, Written),
+    {
+        let (mut fresh, fresh_log) = build();
+        fresh_log.lock().unwrap().clear();
+        fresh.set_colors(colors).unwrap();
+        let expected = fresh_log.lock().unwrap().clone();
+        assert!(!expected.is_empty());
+
+        let (mut device, log) = build();
+        run_mode(&mut *device, name, choice, colors);
+        log.lock().unwrap().clear();
+        device.set_colors(colors).unwrap();
+
+        assert_eq!(*log.lock().unwrap(), expected, "{name}");
+    }
+
+    #[test]
+    fn qmk_openrgb_set_colors_after_mode_ends_the_effect() {
+        let build = || {
+            let (io, written) = fake_io(qmk_openrgb_handler);
+            (detect_openrgb(&written, io), written)
+        };
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+        for name in ["Static", "Cycle All"] {
+            colors_after_mode(build, name, choice(Some(200), None, Some(BLUE)), &colors);
+        }
+
+        // The first packet is the SET_MODE to Direct, which ends the effect
+        let (mut device, written) = build();
+        run_mode(&mut *device, "Cycle All", choice(None, None, None), &colors);
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(
+            &written.lock().unwrap()[0][..8],
+            &[0, 7, 0, 255, 255, 3, 0x7F, 0]
+        );
+    }
+
+    #[test]
+    fn vialrgb_set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let build = || {
+            let (device, written) = vialrgb_device(vec![0, 1, 2, 6, 13]);
+            (Box::new(device) as Box<dyn Device>, written)
+        };
+
+        for name in ["Off", "Static", "Breathing", "Cycle All"] {
+            colors_after_mode(build, name, choice(Some(50), None, Some(BLUE)), &colors);
+        }
+
+        // Without the Direct effect the colour path is Solid Color
+        let solid_only = || {
+            let (device, written) = vialrgb_device(vec![0, 2, 6]);
+            (Box::new(device) as Box<dyn Device>, written)
+        };
+        colors_after_mode(
+            solid_only,
+            "Breathing",
+            choice(Some(50), None, Some(BLUE)),
+            &[Rgb::WHITE],
+        );
+    }
+
+    #[test]
+    fn keychron_set_colors_after_mode_ends_the_effect() {
+        let node = node(0x3434, 0x0B10, 1, "/dev/hidraw4");
+        let build = || {
+            let (io, written) = fake_io(keychron_handler);
+            let probed = keychron::Probed {
+                via_protocol: 9,
+                keychron_protocol: 1,
+                rgb_protocol: 1,
+                firmware: "1.0.0".to_string(),
+                dongle_firmware: None,
+                features: 0x80,
+                led_names: vec![String::new(); 3],
+            };
+            let device = keychron_device(&node, io, probed).unwrap();
+            (Box::new(device) as Box<dyn Device>, written)
+        };
+        let colors = [Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), BLUE];
+
+        for name in ["Breathing", "Cycle All", "Digital Rain"] {
+            colors_after_mode(build, name, choice(Some(9), None, Some(BLUE)), &colors);
+
+            // `set_colors` writes no brightness, so the one the effect left
+            // must not dim the colours: the last RGB matrix brightness
+            // written is the maximum
+            let (mut device, written) = build();
+            run_mode(
+                &mut *device,
+                name,
+                choice(Some(9), None, Some(BLUE)),
+                &colors,
+            );
+            device.set_colors(&colors).unwrap();
+            let writes = written.lock().unwrap();
+            let brightness = writes
+                .iter()
+                .rev()
+                .find(|packet| packet[1..4] == [7, 3, 1])
+                .map(|packet| packet[4]);
+            assert_eq!(brightness, Some(255), "{name}");
+        }
     }
 }

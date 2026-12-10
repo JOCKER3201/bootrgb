@@ -5,8 +5,10 @@
 //! Origins Core, Eve 1800 and Origins 2 65.
 //!
 //! Ported from OpenRGB release 1.1, `Controllers/HyperXKeyboardController`
-//! (eight controller families). Only the "Direct" (per-LED) path exists
-//! here; the per-LED names are in `hyperx_keyboard/layouts.rs`.
+//! (eight controller families). The per-LED names are in
+//! `hyperx_keyboard/layouts.rs`; the lighting modes (Direct for every
+//! family, plus the Alloy Elite's Static, Wave and Breathing and the Origins
+//! Core and Eve 1800 brightness) are in `hyperx_keyboard/effects.rs`.
 //!
 //! # Detection
 //!
@@ -60,22 +62,31 @@
 //!
 //! # Differences from OpenRGB
 //!
-//! - Only "Direct". The Alloy Elite's Static/Wave/Breathing modes write the
-//!   keyboard's onboard profile 1 (packets 0x02 and 0x06, flagged
-//!   `MODE_FLAG_AUTOMATIC_SAVE` by OpenRGB), which is a persistent write,
-//!   so they are not ported.
-//! - No brightness command (Origins Core `A7`, Eve 1800 `40 01`): OpenRGB
-//!   only sends it when the user changes the Direct brightness, which
-//!   defaults to the maximum.
+//! - `set_colors` is the Direct path only. The Alloy Elite's
+//!   Static/Wave/Breathing modes write the keyboard's onboard profile 1
+//!   (packets 0x02 and 0x06, flagged `MODE_FLAG_AUTOMATIC_SAVE` by
+//!   OpenRGB), which is a persistent write; they are only sent by
+//!   `set_mode`, see `effects.rs`.
+//! - `set_colors` sends no brightness command (Origins Core `A7`, Eve 1800
+//!   `40 01`): OpenRGB only sends it when the mode is applied, and the
+//!   Direct brightness defaults to the maximum. `set_mode` sends it.
 //! - No keepalive. OpenRGB resends the frame every 50 ms (Alloy Elite 2:
 //!   every second) from a thread, because these keyboards fall back to
 //!   their onboard profile a few seconds after the last direct frame. A
 //!   one-shot `bootrgb apply` therefore only shows its colours briefly on
 //!   these keyboards; see [`keepalive_interval`] for the interval a
 //!   long-running caller has to resend at.
+//! - An Alloy Elite effect (Wave, Breathing, Static) lives in the onboard
+//!   profile, which `bootrgb` never rewrites from `set_colors`: the next
+//!   `set_colors` shows its colours with live direct frames in place of the
+//!   effect, but the keyboard falls back to the effect a few seconds after
+//!   the last frame (see the keepalive note above). Ending the effect for
+//!   good would mean rewriting the stored profile, which only `set_mode`
+//!   does (`MODE_FLAG_AUTOMATIC_SAVE`), so it is not done at boot.
 //! - The Alloy Elite's light-bar report is built from a zeroed buffer;
 //!   OpenRGB leaves the unused bytes of that buffer uninitialised.
 
+mod effects;
 mod layouts;
 
 use std::path::Path;
@@ -87,6 +98,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR: &str = "HyperX";
@@ -422,8 +434,15 @@ pub fn build_frame(model: Model, layout: CoreLayout, colors: &[Rgb]) -> Vec<Step
     colors.resize(count, Rgb::BLACK);
 
     match model {
-        Model::AlloyElite => elite_frame(&colors, true, Duration::from_millis(5)),
-        Model::AlloyFps => elite_frame(&colors, false, Duration::from_millis(10)),
+        Model::AlloyElite => {
+            elite_frame(EliteTarget::Direct, &colors, true, Duration::from_millis(5))
+        }
+        Model::AlloyFps => elite_frame(
+            EliteTarget::Direct,
+            &colors,
+            false,
+            Duration::from_millis(10),
+        ),
         Model::AlloyElite2 => elite_2_frame(&colors),
         Model::AlloyOrigins => origins_frame(&colors, &ORIGINS_SKIP, 0x09, 9),
         Model::AlloyOrigins60 | Model::AlloyOrigins65 => origins_frame(&colors, &[], 0x05, 5),
@@ -433,18 +452,40 @@ pub fn build_frame(model: Model, layout: CoreLayout, colors: &[Rgb]) -> Vec<Step
     }
 }
 
-fn elite_header(channel: u8) -> Vec<u8> {
+/// Where an Alloy Elite colour report goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EliteTarget {
+    /// The direct (live) colour packet `07 16 <channel> A0`.
+    Direct,
+    /// The colours of onboard profile 1 (`07 06 01 <channel>`), which the
+    /// Static mode writes (see `effects`).
+    Profile,
+}
+
+fn elite_header(target: EliteTarget, channel: u8) -> Vec<u8> {
     let mut report = vec![0u8; ELITE_REPORT_LEN];
     report[0] = ELITE_REPORT_ID;
-    report[1] = ELITE_PACKET_DIRECT;
-    report[2] = channel;
-    report[3] = 0xA0;
+
+    match target {
+        EliteTarget::Direct => {
+            report[1] = ELITE_PACKET_DIRECT;
+            report[2] = channel;
+            report[3] = 0xA0;
+        }
+        EliteTarget::Profile => {
+            report[1] = effects::ELITE_PACKET_SET_COLOR;
+            report[2] = effects::ELITE_PROFILE;
+            report[3] = channel;
+        }
+    }
+
     report
 }
 
 /// Alloy Elite / FPS `SendDirect` for the three channels, plus the Elite's
-/// `SendDirectExtended`.
-fn elite_frame(colors: &[Rgb], extended: bool, pause: Duration) -> Vec<Step> {
+/// `SendDirectExtended` (or, for [`EliteTarget::Profile`], `SendColor` and
+/// `SendExtendedColor`).
+fn elite_frame(target: EliteTarget, colors: &[Rgb], extended: bool, pause: Duration) -> Vec<Step> {
     type Channel = (u8, fn(&Rgb) -> u8);
     let channels: [Channel; 3] = [
         (ELITE_CHANNEL_RED, |c| c.r),
@@ -458,7 +499,7 @@ fn elite_frame(colors: &[Rgb], extended: bool, pause: Duration) -> Vec<Step> {
             steps.push(Step::Pause(pause));
         }
 
-        let mut report = elite_header(*channel);
+        let mut report = elite_header(target, *channel);
         for (offset, color) in ELITE_KEY_OFFSETS.iter().zip(colors) {
             report[*offset] = value(color);
         }
@@ -466,7 +507,7 @@ fn elite_frame(colors: &[Rgb], extended: bool, pause: Duration) -> Vec<Step> {
     }
 
     if extended {
-        let mut report = elite_header(ELITE_CHANNEL_EXTENDED);
+        let mut report = elite_header(target, ELITE_CHANNEL_EXTENDED);
         let extra = colors
             .iter()
             .skip(ELITE_KEY_COUNT)
@@ -660,13 +701,10 @@ struct HyperxKeyboard {
     device: HidDevice,
 }
 
-impl Device for HyperxKeyboard {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        for step in build_frame(self.model, self.layout, colors) {
+impl HyperxKeyboard {
+    /// Sends `steps` in order.
+    fn run(&mut self, steps: Vec<Step>) -> Result<(), Error> {
+        for step in steps {
             match step {
                 Step::Feature(report) => {
                     self.device.send_feature_report(&report).map_err(|err| {
@@ -683,6 +721,35 @@ impl Device for HyperxKeyboard {
         }
 
         Ok(())
+    }
+}
+
+impl Device for HyperxKeyboard {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.run(build_frame(self.model, self.layout, colors))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        effects::mode_list(self.model)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = effects::mode_list(self.model)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no such mode", self.info.name)))?;
+        let steps = effects::mode_steps(self.model, self.layout, &mode, settings, colors)?;
+
+        self.run(steps)
     }
 }
 

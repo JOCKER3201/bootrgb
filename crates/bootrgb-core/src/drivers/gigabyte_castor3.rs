@@ -30,8 +30,20 @@
 //!
 //! Black uses OpenRGB's `Off` mode instead (`C9 01 00 0A 02 01`, `CD 00 00
 //! 00`, `B6`). OpenRGB does not mark the Castor3 modes as saved, and bootrgb
-//! sends nothing else (no palette registers, no other effects); whether the
-//! firmware keeps the last effect over a power cycle is not documented.
+//! sends nothing else for colours (no palette registers, no other effects);
+//! whether the firmware keeps the last effect over a power cycle is not
+//! documented.
+//!
+//! # Lighting modes
+//!
+//! `modes()` lists OpenRGB's 13 modes (Off, Static, Pulse, Flash, Double
+//! Flash, Spectrum Cycle, Gradient, Color Shift, Wave, Rainbow, Tri-Color,
+//! Spin, Switch). `set_mode` sends what `DeviceUpdateMode()` sends: the
+//! `C9` effect select, then either the `CD` colour (single-colour effects)
+//! or the four palette registers `B0` to `B3` (palette effects, padded to
+//! eight colours with the last one), then the `B6` apply. There is no
+//! per-LED colour mode, no zone mode, no save command and no automatic-save
+//! flag. "Off" is `Off` (style 0xFF is OpenRGB's own sentinel).
 
 use std::path::PathBuf;
 
@@ -40,6 +52,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "gigabyte_castor3";
@@ -69,8 +82,200 @@ const BRIGHTNESS_DEFAULT: u8 = 10;
 const EFFECT_B4: u8 = 0x02;
 const EFFECT_B5: u8 = 0x01;
 
+const CMD_PALETTE: [u8; 4] = [0xB0, 0xB1, 0xB2, 0xB3];
+
+const STYLE_PULSE: u8 = 0x02;
+const STYLE_CYCLE: u8 = 0x03;
+const STYLE_FLASH: u8 = 0x04;
+const STYLE_DOUBLE_FLASH: u8 = 0x05;
+const STYLE_GRADIENT: u8 = 0x06;
+const STYLE_COLOR_SHIFT: u8 = 0x07;
+const STYLE_WAVE: u8 = 0x08;
+const STYLE_RAINBOW: u8 = 0x0A;
+const STYLE_TRI_COLOR: u8 = 0x0B;
+const STYLE_SPIN: u8 = 0x0C;
+const STYLE_SWITCH: u8 = 0x0D;
+/// OpenRGB's sentinel value of the "Off" mode (not a wire value).
+const MODE_OFF: u32 = 0xFF;
+
+const SPEED_MIN: u32 = 1;
+const SPEED_MAX: u32 = 5;
+const BRIGHTNESS_MIN: u32 = 1;
+const BRIGHTNESS_MAX: u32 = 10;
+
+/// How an effect takes its colours (OpenRGB `castor3_color_type`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColorType {
+    None,
+    Single,
+    Palette,
+}
+
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(GigabyteCastor3)]
+}
+
+/// An effect with speed and brightness (OpenRGB's constructor).
+fn effect(name: &str, style: u8) -> ModeInfo {
+    ModeInfo::new(name, u32::from(style))
+        .with_speed(SPEED_MIN, SPEED_MAX, u32::from(SPEED_DEFAULT))
+        .with_brightness(
+            BRIGHTNESS_MIN,
+            BRIGHTNESS_MAX,
+            u32::from(BRIGHTNESS_DEFAULT),
+        )
+}
+
+/// The modes of the Castor3, in OpenRGB's order.
+fn castor_modes() -> Vec<ModeInfo> {
+    let single = [Rgb::BLACK];
+    let color_shift = [
+        Rgb::new(0xFF, 0x00, 0x00),
+        Rgb::new(0xFF, 0x72, 0x00),
+        Rgb::new(0xFF, 0xFF, 0x00),
+        Rgb::new(0x00, 0xFF, 0x00),
+        Rgb::new(0x00, 0xFF, 0xFF),
+        Rgb::new(0x00, 0x00, 0xFF),
+        Rgb::new(0xFF, 0x00, 0xFF),
+        Rgb::new(0xFF, 0x80, 0x80),
+    ];
+
+    vec![
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Static", u32::from(STYLE_STATIC))
+            .with_brightness(
+                BRIGHTNESS_MIN,
+                BRIGHTNESS_MAX,
+                u32::from(BRIGHTNESS_DEFAULT),
+            )
+            .with_mode_colors(1, 1, &single),
+        effect("Pulse", STYLE_PULSE).with_mode_colors(1, 1, &single),
+        effect("Flash", STYLE_FLASH).with_mode_colors(1, 1, &single),
+        effect("Double Flash", STYLE_DOUBLE_FLASH).with_mode_colors(1, 1, &single),
+        effect("Spectrum Cycle", STYLE_CYCLE),
+        effect("Gradient", STYLE_GRADIENT).with_mode_colors(1, 1, &single),
+        effect("Color Shift", STYLE_COLOR_SHIFT).with_mode_colors(1, 8, &color_shift),
+        effect("Wave", STYLE_WAVE),
+        effect("Rainbow", STYLE_RAINBOW),
+        effect("Tri-Color", STYLE_TRI_COLOR).with_mode_colors(
+            1,
+            3,
+            &[
+                Rgb::new(0x00, 0x00, 0xFF),
+                Rgb::new(0x7D, 0x00, 0xFF),
+                Rgb::new(0xFF, 0x00, 0xFF),
+            ],
+        ),
+        effect("Spin", STYLE_SPIN).with_mode_colors(
+            1,
+            3,
+            &[
+                Rgb::new(0xFF, 0x00, 0xFE),
+                Rgb::new(0x00, 0xFF, 0xFB),
+                Rgb::new(0xFF, 0xFF, 0x00),
+            ],
+        ),
+        effect("Switch", STYLE_SWITCH).with_mode_colors(
+            1,
+            2,
+            &[Rgb::new(0xFF, 0x00, 0xFE), Rgb::new(0x00, 0xFF, 0xFB)],
+        ),
+    ]
+}
+
+/// The `b4`, `b5` bytes and colour type of a style (OpenRGB
+/// `DeviceUpdateMode`); `brightness` is the Gradient's `b4`.
+fn style_layout(style: u8, brightness: u8) -> (u8, u8, ColorType) {
+    match style {
+        STYLE_STATIC | STYLE_PULSE | STYLE_FLASH | STYLE_DOUBLE_FLASH => {
+            (EFFECT_B4, EFFECT_B5, ColorType::Single)
+        }
+        STYLE_GRADIENT => (brightness, EFFECT_B5, ColorType::Single),
+        STYLE_CYCLE | STYLE_WAVE | STYLE_RAINBOW => (EFFECT_B4, EFFECT_B5, ColorType::None),
+        STYLE_COLOR_SHIFT => (0x08, 0x02, ColorType::Palette),
+        _ => (EFFECT_B4, EFFECT_B5, ColorType::Palette),
+    }
+}
+
+/// The reports of OpenRGB `SetEffect`.
+fn effect_reports(
+    style: u8,
+    speed: u8,
+    brightness: u8,
+    layout: (u8, u8, ColorType),
+    colors: &[Rgb],
+) -> Vec<Vec<u8>> {
+    let (b4, b5, color_type) = layout;
+    let mut reports = vec![report(&[
+        CMD_EFFECT,
+        style,
+        speed.wrapping_mul(20),
+        brightness,
+        b4,
+        b5,
+    ])];
+
+    match color_type {
+        ColorType::Single => {
+            let color = colors
+                .first()
+                .copied()
+                .unwrap_or(Rgb::new(0xFF, 0x66, 0x00));
+            reports.push(report(&[CMD_COLOR, color.r, color.g, color.b]));
+        }
+        ColorType::Palette => {
+            let fallback = Rgb::new(0xFF, 0x00, 0x00);
+            let palette: Vec<Rgb> = (0..8)
+                .map(|index| {
+                    colors
+                        .get(index)
+                        .or(colors.last())
+                        .copied()
+                        .unwrap_or(fallback)
+                })
+                .collect();
+
+            for (register, pair) in CMD_PALETTE.iter().zip(palette.chunks(2)) {
+                reports.push(report(&[
+                    *register, style, pair[0].r, pair[0].g, pair[0].b, pair[1].r, pair[1].g,
+                    pair[1].b, 0x00,
+                ]));
+            }
+        }
+        ColorType::None => {}
+    }
+
+    reports.push(report(&[CMD_APPLY]));
+    reports
+}
+
+/// The reports `set_mode` sends for `mode` (OpenRGB `DeviceUpdateMode`).
+fn mode_reports(mode: &ModeInfo, settings: &ModeSettings) -> Vec<Vec<u8>> {
+    if mode.value == MODE_OFF {
+        // OpenRGB `SetOff`: Static, speed 0, black.
+        return static_reports(Rgb::BLACK);
+    }
+
+    let style = mode.value as u8;
+    // Modes without a parameter use OpenRGB's defaults.
+    let speed = if mode.has_speed() {
+        settings.speed as u8
+    } else {
+        SPEED_DEFAULT
+    };
+    let brightness = if mode.has_brightness() {
+        settings.brightness as u8
+    } else {
+        BRIGHTNESS_DEFAULT
+    };
+
+    effect_reports(
+        style,
+        speed,
+        brightness,
+        style_layout(style, brightness),
+        &settings.colors,
+    )
 }
 
 /// One 6144-byte output report carrying `payload`.
@@ -233,12 +438,37 @@ impl Device for CastorDevice {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        castor_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = castor_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        for data in mode_reports(&mode, settings) {
+            self.io
+                .write(&data)
+                .map_err(|err| Error::io(format!("writing to {}", self.info.location), err))?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::check_modes;
     use crate::openrgb::{OpenRgbMode, OpenRgbZone};
 
     fn node(path: &str, interface: Option<u8>, usages: &[(u16, u16)]) -> HidDeviceInfo {
@@ -372,5 +602,168 @@ mod tests {
         assert_eq!(info.kind, DeviceKind::Cooler);
         assert_eq!(info.location, "HID: /dev/hidraw3");
         assert_eq!(info.driver, "gigabyte_castor3");
+    }
+
+    fn mode_named(name: &str) -> (usize, ModeInfo) {
+        let modes = castor_modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (index, modes[index].clone())
+    }
+
+    fn payload(data: &[u8], len: usize) -> Vec<u8> {
+        assert_eq!(data.len(), 6144);
+        assert_eq!(data[0], 0x99);
+        data[1..=len].to_vec()
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = castor_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Off",
+                "Static",
+                "Pulse",
+                "Flash",
+                "Double Flash",
+                "Spectrum Cycle",
+                "Gradient",
+                "Color Shift",
+                "Wave",
+                "Rainbow",
+                "Tri-Color",
+                "Spin",
+                "Switch"
+            ]
+        );
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn static_mode_sends_colour_with_brightness() {
+        let (_, mode) = mode_named("Static");
+        let mut settings = mode.defaults.clone();
+        settings.brightness = 4;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports.len(), 3);
+        // A mode without a speed parameter uses the default speed 5.
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x01, 100, 4, 0x02, 0x01]);
+        assert_eq!(payload(&reports[1], 4), [0xCD, 1, 2, 3]);
+        assert_eq!(payload(&reports[2], 1), [0xB6]);
+    }
+
+    #[test]
+    fn pulse_uses_speed_and_brightness() {
+        let (_, mode) = mode_named("Pulse");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 3;
+        settings.brightness = 7;
+        settings.colors = vec![Rgb::new(9, 8, 7)];
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x02, 60, 7, 0x02, 0x01]);
+        assert_eq!(payload(&reports[1], 4), [0xCD, 9, 8, 7]);
+    }
+
+    #[test]
+    fn spectrum_cycle_sends_no_colour() {
+        let (_, mode) = mode_named("Spectrum Cycle");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 1;
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x03, 20, 10, 0x02, 0x01]);
+        assert_eq!(payload(&reports[1], 1), [0xB6]);
+    }
+
+    #[test]
+    fn gradient_puts_brightness_in_b4() {
+        let (_, mode) = mode_named("Gradient");
+        let mut settings = mode.defaults.clone();
+        settings.brightness = 6;
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x06, 100, 6, 6, 0x01]);
+        assert_eq!(payload(&reports[1], 4), [0xCD, 0, 0, 0]);
+    }
+
+    #[test]
+    fn color_shift_sends_palette_padded_with_last_colour() {
+        let (_, mode) = mode_named("Color Shift");
+        let mut settings = mode.defaults.clone();
+        settings.colors = vec![Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), Rgb::new(3, 3, 3)];
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports.len(), 6);
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x07, 100, 10, 0x08, 0x02]);
+        assert_eq!(payload(&reports[1], 9), [0xB0, 7, 1, 1, 1, 2, 2, 2, 0]);
+        assert_eq!(payload(&reports[2], 9), [0xB1, 7, 3, 3, 3, 3, 3, 3, 0]);
+        assert_eq!(payload(&reports[3], 9), [0xB2, 7, 3, 3, 3, 3, 3, 3, 0]);
+        assert_eq!(payload(&reports[4], 9), [0xB3, 7, 3, 3, 3, 3, 3, 3, 0]);
+        assert_eq!(payload(&reports[5], 1), [0xB6]);
+    }
+
+    #[test]
+    fn switch_default_palette() {
+        let (_, mode) = mode_named("Switch");
+        let reports = mode_reports(&mode, &mode.defaults);
+
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x0D, 100, 10, 0x02, 0x01]);
+        assert_eq!(
+            payload(&reports[1], 9),
+            [0xB0, 0x0D, 0xFF, 0x00, 0xFE, 0x00, 0xFF, 0xFB, 0]
+        );
+        assert_eq!(
+            payload(&reports[4], 9),
+            [0xB3, 0x0D, 0x00, 0xFF, 0xFB, 0x00, 0xFF, 0xFB, 0]
+        );
+    }
+
+    /// `set_colors` keeps no mode state: it always sends the effect select of
+    /// the Static style, the colour and the apply report, so it replaces any
+    /// effect. `CastorDevice` wraps a hidraw node, so the report builders it
+    /// uses are tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(1, 2, 3);
+        let colour_path = static_reports(color);
+        assert_eq!(colour_path.len(), 3);
+        assert_eq!(
+            payload(&colour_path[0], 6),
+            [0xC9, 0x01, 100, 10, 0x02, 0x01]
+        );
+        assert_eq!(payload(&colour_path[1], 4), [0xCD, 1, 2, 3]);
+        assert_eq!(payload(&colour_path[2], 1), [0xB6]);
+
+        // The Static mode is the colour path
+        let (_, static_mode) = mode_named("Static");
+        let mut settings = static_mode.defaults.clone();
+        settings.colors = vec![color];
+        assert_eq!(mode_reports(&static_mode, &settings), colour_path);
+
+        for mode in castor_modes()
+            .iter()
+            .filter(|mode| mode.value != u32::from(STYLE_STATIC))
+        {
+            let effect = mode_reports(mode, &mode.defaults);
+            // Off is Static with speed 0 and black, the others another style
+            assert_ne!(effect[0], colour_path[0], "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn off_mode_matches_set_off() {
+        let (_, mode) = mode_named("Off");
+        let reports = mode_reports(&mode, &mode.defaults);
+
+        assert_eq!(reports, static_reports(Rgb::BLACK));
+        assert_eq!(payload(&reports[0], 6), [0xC9, 0x01, 0, 10, 0x02, 0x01]);
     }
 }

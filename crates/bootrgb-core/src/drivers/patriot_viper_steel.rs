@@ -12,6 +12,10 @@
 //! - the controller only has direct colours: five LED registers from 0x17,
 //!   written as in the Viper protocol, with no mode selection and no apply.
 //!
+//! Lighting modes: OpenRGB's `RGBController_PatriotViperSteel` has just
+//! "Direct" (value 0xFFFF, per-LED colours) and its `DeviceUpdateMode` does
+//! nothing, so that is the only mode here; it does what `set_colors` does.
+//!
 //! As OpenRGB, the controller is found at 0x77 with an SMBus quick write; here
 //! that write is only sent after a module matched the SPD checks.
 
@@ -24,7 +28,7 @@ const JEDEC_PATRIOT_STEEL: u16 = 0xFF7E;
 
 const REG_LED0_DIRECT_COLOR: u8 = 0x17;
 
-const STEEL: ViperFamily = ViperFamily {
+pub(super) const STEEL: ViperFamily = ViperFamily {
     driver: "patriot_viper_steel",
     product: "Patriot Viper Steel RGB",
     zone: "Patriot Viper Steel RGB",
@@ -32,6 +36,7 @@ const STEEL: ViperFamily = ViperFamily {
     signature: [0x50, 0x44, 0x41, 0x31, 0x00, 0x00, 0x00, 0x00],
     led_register: REG_LED0_DIRECT_COLOR,
     select_direct: false,
+    effects: false,
 };
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {

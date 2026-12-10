@@ -38,6 +38,18 @@
 //! selection and brightness packets (OpenRGB's controller has them, but its
 //! RGB controller does not use them), and any profile or brightness write.
 //!
+//! # Modes
+//!
+//! Surge, FPS Pro, Core, Haste and Raid have only OpenRGB's "Direct" mode
+//! (what `set_colors` sends). The Raid's "Direct" carries a brightness
+//! setting that OpenRGB's controller never sends; it is listed as OpenRGB
+//! lists it and has no effect. The Dart has four modes (Direct, Breathing,
+//! Spectrum Cycle, Reactive) that use the same `D2` packet with another mode
+//! value, brightness and speed; modes without per-LED colours light both
+//! LEDs with the scroll wheel colour (LED id 0x20). OpenRGB's
+//! `MODE_FLAG_MANUAL_SAVE` on those modes and the Dart's save packet
+//! (`00 DE FF`) are not ported. No mode has zone-specific modes.
+//!
 //! OpenRGB re-sends the colours from a keepalive thread (every 50 ms for
 //! Surge, FPS Pro and Haste, every second for the Raid, which "will reset
 //! to default (flash)" otherwise). The boot service writes once; a mouse
@@ -53,6 +65,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "hyperx_mouse";
@@ -79,10 +92,25 @@ const HASTE_PACKET_SETUP: u8 = 0x04;
 const HASTE_PACKET_COLOR: u8 = 0x81;
 const DART_PACKET_DIRECT: u8 = 0xD2;
 const DART_MODE_STATIC: u8 = 0x00;
+const DART_MODE_CYCLE: u8 = 0x12;
+const DART_MODE_BREATHING: u8 = 0x20;
+const DART_MODE_REACTIVE: u8 = 0x30;
+const DART_BRIGHTNESS_MIN: u32 = 0x00;
 const DART_BRIGHTNESS_MAX: u8 = 0x64;
+const DART_SPEED_MIN: u32 = 0x64;
+const DART_SPEED_MAX: u32 = 0x00;
+const DART_SPEED_MED: u32 = 0x32;
 const DART_SPEED_NONE: u8 = 0x00;
 const DART_LED_LOGO: u8 = 0x00;
 const DART_LED_SCROLL: u8 = 0x10;
+const DART_LED_ALL: u8 = 0x20;
+
+/// `Direct` value of the Surge, FPS Pro and Haste in OpenRGB.
+const DIRECT_VALUE: u32 = 0xFFFF;
+/// `Direct` value of the Raid in OpenRGB.
+const RAID_DIRECT_VALUE: u32 = 0x00;
+const RAID_BRIGHTNESS_MIN: u32 = 0x00;
+const RAID_BRIGHTNESS_MAX: u32 = 0x64;
 
 const DART_PAUSE: Duration = Duration::from_millis(2);
 const RAID_PAUSE: Duration = Duration::from_millis(10);
@@ -122,6 +150,52 @@ impl Model {
             Model::Surge => SURGE_STRIP_LEDS + 1,
             Model::FpsPro | Model::Haste => 1,
             Model::Dart | Model::Raid => 2,
+        }
+    }
+
+    /// The modes of OpenRGB's `RGBController_HyperXPulsefire*`.
+    fn modes(self) -> Vec<ModeInfo> {
+        match self {
+            Model::Surge | Model::FpsPro | Model::Haste => {
+                vec![ModeInfo::new("Direct", DIRECT_VALUE).with_per_led_colors()]
+            }
+            Model::Raid => vec![ModeInfo::new("Direct", RAID_DIRECT_VALUE)
+                .with_per_led_colors()
+                .with_brightness(
+                    RAID_BRIGHTNESS_MIN,
+                    RAID_BRIGHTNESS_MAX,
+                    RAID_BRIGHTNESS_MAX,
+                )],
+            Model::Dart => {
+                let brightness = |mode: ModeInfo| {
+                    mode.with_brightness(
+                        DART_BRIGHTNESS_MIN,
+                        u32::from(DART_BRIGHTNESS_MAX),
+                        u32::from(DART_BRIGHTNESS_MAX),
+                    )
+                };
+                let speed = |mode: ModeInfo| {
+                    mode.with_speed(DART_SPEED_MIN, DART_SPEED_MAX, DART_SPEED_MED)
+                };
+
+                vec![
+                    brightness(
+                        ModeInfo::new("Direct", u32::from(DART_MODE_STATIC)).with_per_led_colors(),
+                    ),
+                    brightness(speed(
+                        ModeInfo::new("Breathing", u32::from(DART_MODE_BREATHING))
+                            .with_per_led_colors(),
+                    )),
+                    brightness(speed(ModeInfo::new(
+                        "Spectrum Cycle",
+                        u32::from(DART_MODE_CYCLE),
+                    ))),
+                    brightness(speed(
+                        ModeInfo::new("Reactive", u32::from(DART_MODE_REACTIVE))
+                            .with_per_led_colors(),
+                    )),
+                ]
+            }
         }
     }
 }
@@ -369,12 +443,12 @@ fn haste_color_report(color: Rgb) -> Vec<u8> {
     buf
 }
 
-/// Dart direct packet for one LED (static mode, full brightness).
-fn dart_report(led: u8, color: Rgb) -> Vec<u8> {
+/// Dart packet for one LED (or all, `DART_LED_ALL`) in a mode.
+fn dart_report(led: u8, color: Rgb, mode: u8, brightness: u8, speed: u8) -> Vec<u8> {
     let mut buf = vec![0u8; SHORT_REPORT_LEN];
     buf[0x01] = DART_PACKET_DIRECT;
     buf[0x02] = led;
-    buf[0x03] = DART_MODE_STATIC;
+    buf[0x03] = mode;
     buf[0x04] = 0x08; // 8 bytes follow
     buf[0x05] = color.r;
     buf[0x06] = color.g;
@@ -382,9 +456,27 @@ fn dart_report(led: u8, color: Rgb) -> Vec<u8> {
     buf[0x08] = color.r;
     buf[0x09] = color.g;
     buf[0x0A] = color.b;
-    buf[0x0B] = DART_BRIGHTNESS_MAX;
-    buf[0x0C] = DART_SPEED_NONE;
+    buf[0x0B] = brightness;
+    buf[0x0C] = speed;
     buf
+}
+
+/// The Dart packets of a mode: scroll wheel then logo with their own
+/// colours, or one packet for all LEDs with the first colour.
+fn dart_packets(colors: &[Rgb], mode: u8, brightness: u8, speed: u8, per_led: bool) -> Vec<Packet> {
+    let leds: Vec<(u8, Rgb)> = if per_led {
+        vec![(DART_LED_SCROLL, colors[0]), (DART_LED_LOGO, colors[1])]
+    } else {
+        vec![(DART_LED_ALL, colors[0])]
+    };
+
+    leds.into_iter()
+        .map(|(led, color)| Packet {
+            channel: Channel::Output,
+            data: dart_report(led, color, mode, brightness, speed),
+            pause: DART_PAUSE,
+        })
+        .collect()
 }
 
 /// Raid direct packet: scroll wheel and logo.
@@ -418,14 +510,13 @@ fn packets(model: Model, colors: &[Rgb]) -> Vec<Packet> {
             feature(haste_setup_report(), Duration::ZERO),
             feature(haste_color_report(colors[0]), Duration::ZERO),
         ],
-        Model::Dart => [(DART_LED_SCROLL, colors[0]), (DART_LED_LOGO, colors[1])]
-            .iter()
-            .map(|&(led, color)| Packet {
-                channel: Channel::Output,
-                data: dart_report(led, color),
-                pause: DART_PAUSE,
-            })
-            .collect(),
+        Model::Dart => dart_packets(
+            colors,
+            DART_MODE_STATIC,
+            DART_BRIGHTNESS_MAX,
+            DART_SPEED_NONE,
+            true,
+        ),
         Model::Raid => vec![feature(raid_report(colors[0], colors[1]), RAID_PAUSE)],
     }
 }
@@ -462,6 +553,50 @@ impl<T: Transport> Device for HyperxDevice<T> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.check_colors(colors)?;
+        self.send(packets(self.model, colors))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.model.modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+        self.check_colors(colors)?;
+
+        if self.model != Model::Dart {
+            // Only "Direct": what set_colors sends
+            return self.send(packets(self.model, colors));
+        }
+
+        // `check_modes`-validated ranges: brightness 0..=100, speed 0..=100
+        let packets = dart_packets(
+            colors,
+            mode.value as u8,
+            settings.brightness as u8,
+            if mode.has_speed() {
+                settings.speed as u8
+            } else {
+                DART_SPEED_NONE
+            },
+            settings.color_mode == ColorMode::PerLed,
+        );
+        self.send(packets)
+    }
+}
+
+impl<T: Transport> HyperxDevice<T> {
+    fn check_colors(&self, colors: &[Rgb]) -> Result<(), Error> {
         if colors.len() != self.model.led_count() {
             return Err(Error::config(format!(
                 "{} takes {} colours, got {}",
@@ -471,7 +606,11 @@ impl<T: Transport> Device for HyperxDevice<T> {
             )));
         }
 
-        for packet in packets(self.model, colors) {
+        Ok(())
+    }
+
+    fn send(&mut self, packets: Vec<Packet>) -> Result<(), Error> {
+        for packet in packets {
             let result = match packet.channel {
                 Channel::Feature => self.io.send_feature(&packet.data),
                 Channel::Output => self.io.write_output(&packet.data),
@@ -614,6 +753,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ModeFlags};
     use crate::openrgb;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -677,6 +817,16 @@ mod tests {
                 model,
             },
             sent,
+        )
+    }
+
+    fn static_dart(led: u8, color: Rgb) -> Vec<u8> {
+        dart_report(
+            led,
+            color,
+            DART_MODE_STATIC,
+            DART_BRIGHTNESS_MAX,
+            DART_SPEED_NONE,
         )
     }
 
@@ -863,7 +1013,13 @@ mod tests {
 
     #[test]
     fn dart_packet_layout() {
-        let buf = dart_report(DART_LED_SCROLL, Rgb::new(0x11, 0x22, 0x33));
+        let buf = dart_report(
+            DART_LED_SCROLL,
+            Rgb::new(0x11, 0x22, 0x33),
+            DART_MODE_STATIC,
+            DART_BRIGHTNESS_MAX,
+            DART_SPEED_NONE,
+        );
         assert_eq!(buf.len(), 65);
         assert_eq!(
             &buf[..14],
@@ -896,9 +1052,9 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(
             sent[0],
-            (Channel::Output, dart_report(DART_LED_SCROLL, RED))
+            (Channel::Output, static_dart(DART_LED_SCROLL, RED))
         );
-        assert_eq!(sent[1], (Channel::Output, dart_report(DART_LED_LOGO, BLUE)));
+        assert_eq!(sent[1], (Channel::Output, static_dart(DART_LED_LOGO, BLUE)));
         drop(sent);
 
         // Raid: one feature report with both colours
@@ -913,6 +1069,224 @@ mod tests {
         let (mut surge, sent) = device(Model::Surge);
         surge.set_colors(&[GREEN; 33]).unwrap();
         assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    const ALL_MODELS: [Model; 5] = [
+        Model::Surge,
+        Model::FpsPro,
+        Model::Haste,
+        Model::Dart,
+        Model::Raid,
+    ];
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for model in ALL_MODELS {
+            let modes = model.modes();
+            assert!(check_modes(&modes).is_empty(), "{model:?}");
+            assert_eq!(modes[0].name, "Direct");
+        }
+    }
+
+    #[test]
+    fn mode_lists_match_openrgb() {
+        for model in [Model::Surge, Model::FpsPro, Model::Haste] {
+            let modes = model.modes();
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].value, 0xFFFF);
+            assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        }
+
+        let raid = Model::Raid.modes();
+        assert_eq!(raid.len(), 1);
+        assert_eq!(raid[0].value, 0);
+        assert_eq!(
+            raid[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!((raid[0].brightness_min, raid[0].brightness_max), (0, 0x64));
+        assert_eq!(raid[0].defaults.brightness, 0x64);
+
+        let dart = Model::Dart.modes();
+        let names: Vec<&str> = dart.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names, ["Direct", "Breathing", "Spectrum Cycle", "Reactive"]);
+        let values: Vec<u32> = dart.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x00, 0x20, 0x12, 0x30]);
+        let brightness = ModeFlags::BRIGHTNESS;
+        let speed = ModeFlags::SPEED;
+        let led = ModeFlags::PER_LED_COLOR;
+        assert_eq!(dart[0].flags, led | brightness);
+        assert_eq!(dart[1].flags, led | brightness | speed);
+        assert_eq!(dart[2].flags, brightness | speed);
+        assert_eq!(dart[3].flags, led | brightness | speed);
+        assert_eq!(dart[2].defaults.color_mode, ColorMode::None);
+        assert_eq!((dart[1].speed_min, dart[1].speed_max), (0x64, 0x00));
+        assert_eq!(dart[1].defaults.speed, 0x32);
+        assert_eq!(dart[1].defaults.brightness, 0x64);
+        assert!(dart.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn single_mode_models_send_what_set_colors_sends() {
+        for (model, colors) in [
+            (Model::Surge, vec![RED; 33]),
+            (Model::FpsPro, vec![GREEN]),
+            (Model::Haste, vec![BLUE]),
+            (Model::Raid, vec![RED, BLUE]),
+        ] {
+            let (mut direct, direct_sent) = device(model);
+            direct.set_colors(&colors).unwrap();
+            let (mut moded, moded_sent) = device(model);
+            let settings = model.modes()[0].defaults.clone();
+            moded.set_mode(0, &settings, &colors).unwrap();
+            assert_eq!(*direct_sent.lock().unwrap(), *moded_sent.lock().unwrap());
+            assert!(moded.set_mode(1, &settings, &colors).is_err());
+        }
+    }
+
+    #[test]
+    fn dart_modes_send_openrgb_packets() {
+        let dart = Model::Dart.modes();
+
+        // Direct with default brightness = set_colors
+        let (mut device_a, sent_a) = device(Model::Dart);
+        device_a
+            .set_mode(0, &dart[0].defaults, &[RED, BLUE])
+            .unwrap();
+        let (mut device_b, sent_b) = device(Model::Dart);
+        device_b.set_colors(&[RED, BLUE]).unwrap();
+        assert_eq!(*sent_a.lock().unwrap(), *sent_b.lock().unwrap());
+
+        // Direct with reduced brightness
+        let (mut dev, sent) = device(Model::Dart);
+        let mut settings = dart[0].defaults.clone();
+        settings.brightness = 0x20;
+        dev.set_mode(0, &settings, &[RED, BLUE]).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent[0].1,
+            dart_report(DART_LED_SCROLL, RED, 0x00, 0x20, 0x00)
+        );
+        assert_eq!(
+            sent[1].1,
+            dart_report(DART_LED_LOGO, BLUE, 0x00, 0x20, 0x00)
+        );
+        drop(sent);
+
+        // Breathing: per-LED colours, speed and brightness
+        let (mut dev, sent) = device(Model::Dart);
+        let mut settings = dart[1].defaults.clone();
+        settings.speed = 0x10;
+        settings.brightness = 0x40;
+        dev.set_mode(1, &settings, &[RED, BLUE]).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0],
+            (
+                Channel::Output,
+                dart_report(DART_LED_SCROLL, RED, 0x20, 0x40, 0x10)
+            )
+        );
+        assert_eq!(
+            sent[1],
+            (
+                Channel::Output,
+                dart_report(DART_LED_LOGO, BLUE, 0x20, 0x40, 0x10)
+            )
+        );
+        drop(sent);
+
+        // Spectrum Cycle: no per-LED colours, one packet for all LEDs with colour 0
+        let (mut dev, sent) = device(Model::Dart);
+        dev.set_mode(2, &dart[2].defaults, &[GREEN, BLUE]).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            (
+                Channel::Output,
+                dart_report(DART_LED_ALL, GREEN, 0x12, 0x64, 0x32)
+            )
+        );
+        drop(sent);
+
+        // Reactive
+        let (mut dev, sent) = device(Model::Dart);
+        dev.set_mode(3, &dart[3].defaults, &[RED, BLUE]).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent[0].1,
+            dart_report(DART_LED_SCROLL, RED, 0x30, 0x64, 0x32)
+        );
+        assert_eq!(
+            sent[1].1,
+            dart_report(DART_LED_LOGO, BLUE, 0x30, 0x64, 0x32)
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The Dart is the only model with effects. Every packet carries its
+        // mode value, so set_colors sends the same static packets whatever
+        // ran before and the effect stops.
+        let dart = Model::Dart.modes();
+        let (mut fresh, fresh_sent) = device(Model::Dart);
+
+        fresh.set_colors(&[RED, BLUE]).unwrap();
+
+        let expected = fresh_sent.lock().unwrap().clone();
+
+        assert_eq!(
+            expected,
+            vec![
+                (Channel::Output, static_dart(DART_LED_SCROLL, RED)),
+                (Channel::Output, static_dart(DART_LED_LOGO, BLUE)),
+            ]
+        );
+
+        for (index, mode) in dart.iter().enumerate().skip(1) {
+            let (mut dev, sent) = device(Model::Dart);
+
+            dev.set_mode(index, &mode.defaults, &[GREEN, GREEN])
+                .unwrap();
+
+            let effect = sent.lock().unwrap().clone();
+
+            assert!(
+                effect.iter().all(|packet| packet.1[3] == mode.value as u8),
+                "{}",
+                mode.name
+            );
+            sent.lock().unwrap().clear();
+
+            dev.set_colors(&[RED, BLUE]).unwrap();
+            assert_eq!(*sent.lock().unwrap(), expected, "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn dart_mode_packets_are_never_save_packets() {
+        let dart = Model::Dart.modes();
+        let (mut dev, sent) = device(Model::Dart);
+
+        for (index, mode) in dart.iter().enumerate() {
+            dev.set_mode(index, &mode.defaults, &[RED, BLUE]).unwrap();
+        }
+
+        let sent = sent.lock().unwrap();
+        assert!(sent
+            .iter()
+            .all(|(channel, data)| *channel == Channel::Output && data[1] == DART_PACKET_DIRECT));
+    }
+
+    #[test]
+    fn set_mode_rejects_wrong_colour_count() {
+        let (mut dart, sent) = device(Model::Dart);
+        let settings = Model::Dart.modes()[0].defaults.clone();
+        assert!(dart.set_mode(0, &settings, &[RED]).is_err());
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     #[test]

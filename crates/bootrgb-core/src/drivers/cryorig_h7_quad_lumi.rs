@@ -19,9 +19,16 @@
 //! arrives, which never ends when the cooler is silent); bootrgb does not
 //! need the version and skips that request, so detection is read-only.
 //!
-//! The effect modes of OpenRGB (Fading, Rainbow Wave, Marquee, Cover
-//! Marquee, Alternating, Pulsing, Breathing) are not used, because bootrgb
-//! only sets plain colours. The cooler has no save request.
+//! Lighting modes, as `RGBController_CryorigH7QuadLumi`: Direct (the Fixed
+//! mode above, `REQUIRES_ENTIRE_DEVICE`), Fading, Rainbow Wave, Marquee,
+//! Cover Marquee, Alternating, Pulsing and Breathing. Every effect is also a
+//! zone mode of both zones ("Logo" and "Underglow"), so each zone can run its
+//! own effect. An effect is one report per channel (`SetChannelEffect`): the
+//! mode, the speed (0 slowest to 4 fastest), the direction bit (set for
+//! "left") and, per mode colour, one report that carries the colour index and
+//! the colour in all five LED slots of the channel. Per-LED colours are not
+//! sent for an effect (OpenRGB's `DeviceUpdateZoneLEDs` only sends them in the
+//! Fixed mode). The cooler has no save request.
 
 use std::io;
 
@@ -30,6 +37,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "cryorig_h7_quad_lumi";
@@ -45,6 +53,21 @@ pub const ZONE_NAMES: [&str; 2] = ["Logo", "Underglow"];
 
 /// Fixed colours mode, OpenRGB `CRYORIG_H7_QUAD_LUMI_MODE_FIXED`.
 pub const MODE_FIXED: u8 = 0x00;
+/// Effect modes, OpenRGB `CRYORIG_H7_QUAD_LUMI_MODE_*`.
+pub const MODE_FADING: u8 = 0x01;
+pub const MODE_SPECTRUM: u8 = 0x02;
+pub const MODE_MARQUEE: u8 = 0x03;
+pub const MODE_COVER_MARQUEE: u8 = 0x04;
+pub const MODE_ALTERNATING: u8 = 0x05;
+pub const MODE_BREATHING: u8 = 0x06;
+pub const MODE_PULSING: u8 = 0x07;
+
+/// Effect speeds, OpenRGB `CRYORIG_H7_QUAD_LUMI_SPEED_*`.
+pub const SPEED_SLOWEST: u32 = 0x00;
+pub const SPEED_NORMAL: u32 = 0x02;
+pub const SPEED_FASTEST: u32 = 0x04;
+/// Most mode colours an effect takes (the colour index has three bits).
+const MAX_EFFECT_COLORS: usize = 8;
 
 /// Builds one RGB report (OpenRGB `SendPacket`). `color_data` holds the
 /// colours as G, R, B and is copied to `5 + channel * 15`; at most the bytes
@@ -80,6 +103,123 @@ pub fn channel_leds_packet(channel: u8, colors: &[Rgb]) -> [u8; REPORT_LEN] {
         .collect();
 
     build_packet(channel, MODE_FIXED, false, 0, 0, &data)
+}
+
+/// OpenRGB `SetChannelEffect`: the reports that start `mode` on `channel`.
+/// No colours: one report without colour data. Otherwise one report per
+/// colour (at most eight), each with the colour index and the colour in the
+/// channel's five LED slots (G, R, B).
+pub fn channel_effect_packets(
+    channel: u8,
+    mode: u8,
+    speed: u8,
+    direction_left: bool,
+    colors: &[Rgb],
+) -> Vec<[u8; REPORT_LEN]> {
+    if colors.is_empty() {
+        return vec![build_packet(channel, mode, direction_left, 0, speed, &[])];
+    }
+
+    colors
+        .iter()
+        .take(MAX_EFFECT_COLORS)
+        .enumerate()
+        .map(|(index, color)| {
+            let data: Vec<u8> = (0..LEDS_PER_ZONE)
+                .flat_map(|_| [color.g, color.r, color.b])
+                .collect();
+
+            build_packet(channel, mode, direction_left, index as u8, speed, &data)
+        })
+        .collect()
+}
+
+/// The reports `set_colors` sends: the Fixed mode packet of every channel
+/// with its five LED colours (missing colours are black). Every packet
+/// carries the Fixed mode byte, so it ends an effect running on that
+/// channel.
+fn colors_packets(colors: &[Rgb]) -> Vec<[u8; REPORT_LEN]> {
+    (0..ZONE_NAMES.len())
+        .map(|channel| {
+            let start = channel * LEDS_PER_ZONE;
+            let mut zone = [Rgb::BLACK; LEDS_PER_ZONE];
+
+            for (led, slot) in zone.iter_mut().enumerate() {
+                if let Some(color) = colors.get(start + led) {
+                    *slot = *color;
+                }
+            }
+
+            channel_leds_packet(channel as u8, &zone)
+        })
+        .collect()
+}
+
+/// The effect modes: OpenRGB pushes them to the device and to both zones
+/// (after Direct, which is a device mode only).
+fn effect_modes() -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let direction =
+        |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Right);
+    let black = |count: usize| vec![Rgb::BLACK; count];
+
+    vec![
+        speed(ModeInfo::new("Fading", u32::from(MODE_FADING))).with_mode_colors(1, 8, &black(2)),
+        direction(speed(ModeInfo::new(
+            "Rainbow Wave",
+            u32::from(MODE_SPECTRUM),
+        ))),
+        direction(speed(ModeInfo::new("Marquee", u32::from(MODE_MARQUEE)))).with_mode_colors(
+            1,
+            1,
+            &black(1),
+        ),
+        direction(speed(ModeInfo::new(
+            "Cover Marquee",
+            u32::from(MODE_COVER_MARQUEE),
+        )))
+        .with_mode_colors(1, 8, &black(2)),
+        direction(speed(ModeInfo::new(
+            "Alternating",
+            u32::from(MODE_ALTERNATING),
+        )))
+        .with_mode_colors(1, 2, &black(2)),
+        speed(ModeInfo::new("Pulsing", u32::from(MODE_PULSING))).with_mode_colors(1, 8, &black(2)),
+        speed(ModeInfo::new("Breathing", u32::from(MODE_BREATHING)))
+            .with_mode_colors(1, 8, &black(2))
+            .with_per_led_colors(),
+    ]
+}
+
+/// The device modes: Direct, then the effects.
+fn cooler_modes() -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Direct", u32::from(MODE_FIXED))
+        .with_per_led_colors()
+        .with_flags(ModeFlags::REQUIRES_ENTIRE_DEVICE)];
+
+    modes.extend(effect_modes());
+    modes
+}
+
+/// The reports of one effect on one channel with checked settings.
+fn effect_packets(
+    channel: usize,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+) -> Vec<[u8; REPORT_LEN]> {
+    let colors: &[Rgb] = if mode.has_mode_colors() {
+        &settings.colors
+    } else {
+        &[]
+    };
+
+    channel_effect_packets(
+        channel as u8,
+        mode.value as u8,
+        settings.speed as u8,
+        settings.direction == Direction::Left,
+        colors,
+    )
 }
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
@@ -193,17 +333,65 @@ impl Device for Cooler {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        for report in colors_packets(colors) {
+            self.write(&report)?;
+        }
+
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        cooler_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+
+        // OpenRGB's DeviceUpdateMode: the Fixed mode sends the LED colours,
+        // an effect runs on every channel
+        if mode.value == u32::from(MODE_FIXED) {
+            return self.set_colors(colors);
+        }
+
         for channel in 0..ZONE_NAMES.len() {
-            let start = channel * LEDS_PER_ZONE;
-            let mut zone = [Rgb::BLACK; LEDS_PER_ZONE];
-
-            for (led, slot) in zone.iter_mut().enumerate() {
-                if let Some(color) = colors.get(start + led) {
-                    *slot = *color;
-                }
+            for report in effect_packets(channel, mode, settings) {
+                self.write(&report)?;
             }
+        }
 
-            let report = channel_leds_packet(channel as u8, &zone);
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone < ZONE_NAMES.len() {
+            effect_modes()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let _ = colors;
+        let modes = self.zone_modes(zone);
+        let mode = modes.get(index).ok_or_else(|| {
+            Error::unsupported(format!("zone {zone} has no lighting mode {index}"))
+        })?;
+
+        for report in effect_packets(zone, mode, settings) {
             self.write(&report)?;
         }
 
@@ -215,6 +403,7 @@ impl Device for Cooler {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use std::path::PathBuf;
 
     fn node(vendor_id: u16, product_id: u16) -> HidDeviceInfo {
@@ -285,6 +474,64 @@ mod tests {
     }
 
     #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The cooler keeps no state: set_colors sends the Fixed mode packet
+        // of both channels whatever ran before, which ends every effect
+        let colors: Vec<Rgb> = (0..10u8).map(|led| Rgb::new(led, 20 + led, 40)).collect();
+        let fixed = colors_packets(&colors);
+
+        assert_eq!(fixed.len(), 2);
+        assert_eq!(fixed[0], channel_leds_packet(0, &colors[..5]));
+        assert_eq!(fixed[1], channel_leds_packet(1, &colors[5..]));
+
+        for report in &fixed {
+            assert_eq!(report[3], MODE_FIXED);
+        }
+
+        for mode in cooler_modes().iter().skip(1) {
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+            for channel in 0..2 {
+                let effect = effect_packets(channel, mode, &settings);
+
+                assert!(!effect.is_empty(), "{}", mode.name);
+                assert!(
+                    effect.iter().all(|report| report[3] == mode.value as u8),
+                    "{}",
+                    mode.name
+                );
+                assert!(
+                    effect.iter().all(|report| !fixed.contains(report)),
+                    "{}",
+                    mode.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_ends_the_effect() {
+        // A zone effect runs on one channel only; set_colors still sends the
+        // Fixed mode packet to that channel
+        let colors = vec![Rgb::new(9, 8, 7); 10];
+        let fixed = colors_packets(&colors);
+
+        for mode in effect_modes() {
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+            for (zone, fixed_report) in fixed.iter().enumerate() {
+                let effect = effect_packets(zone, &mode, &settings);
+
+                assert!(effect
+                    .iter()
+                    .all(|report| report[2] & 0x0F == zone as u8 + 1 && report[3] != MODE_FIXED));
+                assert_eq!(fixed_report[2] & 0x0F, zone as u8 + 1);
+                assert_eq!(fixed_report[3], MODE_FIXED);
+            }
+        }
+    }
+
+    #[test]
     fn info_and_import() {
         let node = node(0x1E71, 0x1712);
         let info = build_info(&node);
@@ -306,5 +553,159 @@ mod tests {
 
         assert_eq!(config.id, "hid:1e71:1712:ABC123");
         assert_eq!(config.colors.len(), 10);
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        assert!(check_modes(&cooler_modes()).is_empty());
+        assert!(check_modes(&effect_modes()).is_empty());
+    }
+
+    #[test]
+    fn modes_follow_openrgb() {
+        let modes = cooler_modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Fading",
+                "Rainbow Wave",
+                "Marquee",
+                "Cover Marquee",
+                "Alternating",
+                "Pulsing",
+                "Breathing"
+            ]
+        );
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 7, 6]
+        );
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::REQUIRES_ENTIRE_DEVICE
+        );
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        // Fading: speed and 1-8 mode colours, two black by default
+        assert_eq!(
+            modes[1].flags,
+            ModeFlags::SPEED | ModeFlags::MODE_SPECIFIC_COLOR
+        );
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (0, 4));
+        assert_eq!(modes[1].defaults.speed, 2);
+        assert_eq!((modes[1].colors_min, modes[1].colors_max), (1, 8));
+        assert_eq!(modes[1].defaults.colors, vec![Rgb::BLACK; 2]);
+
+        // Rainbow Wave: no colours, direction right
+        assert_eq!(modes[2].flags, ModeFlags::SPEED | ModeFlags::DIRECTION_LR);
+        assert_eq!(modes[2].defaults.direction, Direction::Right);
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::None);
+
+        // Marquee: exactly one colour; Alternating: at most two
+        assert_eq!((modes[3].colors_min, modes[3].colors_max), (1, 1));
+        assert_eq!(modes[3].defaults.colors.len(), 1);
+        assert_eq!((modes[5].colors_min, modes[5].colors_max), (1, 2));
+
+        // Breathing offers per-LED colours too, but starts with mode colours
+        assert_eq!(
+            modes[7].flags,
+            ModeFlags::SPEED | ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::PER_LED_COLOR
+        );
+        assert_eq!(modes[7].defaults.color_mode, ColorMode::ModeSpecific);
+    }
+
+    #[test]
+    fn zone_modes_are_the_effects_of_both_zones() {
+        let device_modes = cooler_modes();
+        let effects = effect_modes();
+
+        assert_eq!(effects.len(), device_modes.len() - 1);
+        assert_eq!(effects, device_modes[1..].to_vec());
+        assert!(effects.iter().all(|mode| !mode.requires_entire_device()));
+        assert!(!effects.iter().any(|mode| mode.name == "Direct"));
+    }
+
+    #[test]
+    fn rainbow_wave_sends_one_report_without_colours() {
+        let modes = cooler_modes();
+        let right = modes[2].settings(&ModeChoice::new("Rainbow Wave"));
+        let left = modes[2].settings(&ModeChoice {
+            speed: Some(4),
+            direction: Some(Direction::Left),
+            ..ModeChoice::new("Rainbow Wave")
+        });
+
+        let reports = effect_packets(0, &modes[2], &right);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(&reports[0][..5], &[0x02, 0x4C, 0x01, 0x02, 0x02]);
+        assert!(reports[0][5..].iter().all(|&byte| byte == 0));
+
+        // Left sets bit 4 of the channel byte; speed is in the low bits
+        let reports = effect_packets(1, &modes[2], &left);
+        assert_eq!(&reports[0][..5], &[0x02, 0x4C, 0x02 | 0x10, 0x02, 0x04]);
+    }
+
+    #[test]
+    fn mode_colours_get_one_report_each_with_their_index() {
+        let modes = cooler_modes();
+        let settings = modes[1].settings(&ModeChoice {
+            speed: Some(3),
+            colors: Some(vec![
+                Rgb::new(1, 2, 3),
+                Rgb::new(4, 5, 6),
+                Rgb::new(7, 8, 9),
+            ]),
+            ..ModeChoice::new("Fading")
+        });
+
+        let reports = effect_packets(1, &modes[1], &settings);
+
+        assert_eq!(reports.len(), 3);
+        for (index, report) in reports.iter().enumerate() {
+            let [r, g, b] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]][index];
+
+            // Fading has no direction, so OpenRGB's initial direction
+            // (left, value 0) still sets the direction bit
+            assert_eq!(report[2], 0x02 | 0x10);
+            assert_eq!(report[3], 0x01);
+            assert_eq!(report[4], ((index as u8) << 5) | 3);
+            // Channel 1 starts at byte 20; five LEDs as G, R, B
+            assert!(report[5..20].iter().all(|&byte| byte == 0));
+            for led in 0..5 {
+                assert_eq!(&report[20 + led * 3..23 + led * 3], &[g, r, b]);
+            }
+            assert!(report[35..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn marquee_and_breathing_packets() {
+        let modes = cooler_modes();
+        let marquee = modes[3].settings(&ModeChoice {
+            colors: Some(vec![Rgb::new(0xAA, 0xBB, 0xCC)]),
+            direction: Some(Direction::Left),
+            ..ModeChoice::new("Marquee")
+        });
+        let reports = effect_packets(0, &modes[3], &marquee);
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(&reports[0][..5], &[0x02, 0x4C, 0x11, 0x03, 0x02]);
+        assert_eq!(&reports[0][5..8], &[0xBB, 0xAA, 0xCC]);
+        assert_eq!(&reports[0][17..20], &[0xBB, 0xAA, 0xCC]);
+        assert!(reports[0][20..].iter().all(|&byte| byte == 0));
+
+        // Per-LED colour mode of Breathing still sends the mode colours
+        let breathing = modes[7].settings(&ModeChoice {
+            color_mode: Some(ColorMode::PerLed),
+            ..ModeChoice::new("Breathing")
+        });
+        let reports = effect_packets(0, &modes[7], &breathing);
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0][3], 0x06);
+        assert_eq!(reports[1][4], (1 << 5) | 2);
     }
 }

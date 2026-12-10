@@ -26,6 +26,11 @@
 //! Colours: every enabled channel is one single-LED zone, set with command
 //! 0x10 in the firmware's static mode (1) at full brightness. This
 //! controller has no saving command and none is sent.
+//!
+//! Modes: OpenRGB offers exactly one, "Direct" (value 0, per-LED colours);
+//! its `DeviceUpdateMode()` just calls `DeviceUpdateLEDs()`, so
+//! [`Device::set_mode`] does what [`Device::set_colors`] does. The firmware
+//! effects of the card (SignalRGB's plugin has none either) are not ported.
 
 use std::io;
 use std::thread;
@@ -35,6 +40,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::ATI_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -394,6 +400,15 @@ impl Driver for AsrockGpu {
     }
 }
 
+/// OpenRGB's `Direct` mode value and its position in the list.
+const MODE_DIRECT_VALUE: u32 = 0;
+const MODE_DIRECT_INDEX: usize = 0;
+
+/// The card's only mode (OpenRGB `RGBController_ASRockGPUSMBus`).
+fn direct_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT_VALUE).with_per_led_colors()]
+}
+
 /// A detected card.
 struct AsrockCard {
     info: DeviceInfo,
@@ -425,11 +440,32 @@ impl Device for AsrockCard {
         write_channels(&mut port, &self.channels, colors)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != MODE_DIRECT_INDEX {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        }
+
+        self.set_colors(colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use crate::openrgb;
 
     /// A scripted card: answers reads in order and records writes.
@@ -649,5 +685,65 @@ mod tests {
             ]
         );
         assert_eq!(result.skipped.len(), 1);
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = direct_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+
+        let direct = &modes[0];
+        assert_eq!(direct.name, "Direct");
+        assert_eq!(direct.value, 0);
+        assert_eq!(direct.flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert!(!direct.saves_automatically());
+    }
+
+    #[test]
+    fn direct_mode_sends_the_colour_packets() {
+        // `set_mode` forwards to `set_colors`, which is `write_channels`
+        let channels = [Channel { index: 6, leds: 1 }, Channel { index: 7, leds: 1 }];
+        let mut fake = Fake::default();
+        write_channels(
+            &mut fake,
+            &channels,
+            &[Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            fake.writes,
+            [
+                color_packet(6, Rgb::new(9, 8, 7)).to_vec(),
+                color_packet(7, Rgb::new(6, 5, 4)).to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_mode_checks_its_arguments_before_touching_the_bus() {
+        let mut card = AsrockCard {
+            info: DeviceInfo {
+                id: "i2c-pci:test".into(),
+                name: "ASRock Test".into(),
+                vendor: "ASRock".into(),
+                kind: DeviceKind::Gpu,
+                location: String::new(),
+                driver: "asrock_gpu".into(),
+                zones: vec![ZoneInfo::fixed("Fan", 1)],
+            },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(
+                Bus::open(std::path::Path::new("/dev/null"), false)
+                    .expect("/dev/null opens for reading and writing"),
+            )),
+            channels: vec![Channel { index: 7, leds: 1 }],
+        };
+        let settings = card.modes()[0].defaults.clone();
+
+        assert!(card.set_mode(1, &settings, &[Rgb::WHITE]).is_err());
+        // One colour per channel is required, as for `set_colors`
+        assert!(card.set_mode(0, &settings, &[]).is_err());
     }
 }

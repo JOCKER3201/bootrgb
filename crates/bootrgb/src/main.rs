@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bootrgb_core::config::{self, Config};
-use bootrgb_core::{detect_configured, detect_configured_each, drivers, openrgb, profiles};
+use bootrgb_core::config::{self, Config, DeviceConfig};
+use bootrgb_core::mode::{find_mode, ColorMode, Direction, ModeChoice, ModeInfo, ModeSettings};
+use bootrgb_core::{
+    detect_configured, detect_configured_each, drivers, openrgb, profiles, Device, DeviceInfo, Rgb,
+};
 
 const DEFAULT_WAIT_SECS: u64 = 10;
 const DEFAULT_SYNC_UID: u32 = 1000;
@@ -25,6 +28,15 @@ Commands:
   set-option ID KEY VALUE Change a device option right away, for example
                           `lighting_source card` (list shows the options);
                           the boot configuration stays as it is
+  modes ID                Show a device's lighting modes and their
+                          parameters
+  set-mode ID NAME [mode options]
+                          Run lighting mode NAME on a device right away
+                          (modes shows the names); the boot configuration
+                          stays as it is
+  set-mode ID --clear [--zone N]
+                          Show the device's configured colours (or, with
+                          --zone, the device mode on that zone) again
   detect-leds ID          Ask a device how many LEDs hang on its headers
                           (ARGB Gen2 devices only), then show its
                           configured colours again; the configuration
@@ -45,16 +57,33 @@ Options:
   -w, --wait SECONDS      apply: wait up to SECONDS for the configured
                           devices' buses to appear (default: 10)
   -n, --dry-run           Write nothing that changes device state: no
-                          address remapping, no options and no colours
-  -f, --force             apply, list, set-option: run even while OpenRGB
-                          is running
+                          address remapping, no options, no modes and no
+                          colours
+  -f, --force             apply, list, modes, set-option, set-mode: run
+                          even while OpenRGB is running
                           (both talk to the same devices without a common
                           lock, so their register writes can mix); without
                           it a dry run then skips the I2C/SMBus and Super
-                          I/O devices and a real run is refused
-  -v, --verbose           Print detection messages
+                          I/O devices and a real run is refused.
+                          set-mode: also write a mode the firmware saves to
+                          its flash on every change; apply: also send the
+                          configured modes the firmware keeps itself (left
+                          alone by default, so a boot does not rewrite them)
+  -v, --verbose           Print detection messages; list: mode details
   -h, --help              Show this help
   -V, --version           Show the version
+
+Mode options (set-mode only; unset parameters take the mode's defaults):
+  --zone N                Set a zone mode of zone N (its number from 0, or
+                          its name) instead of the device mode
+  --speed N               Speed within the mode's range (see modes)
+  --brightness N          Brightness within the mode's range
+  --direction D           left, right, up, down, horizontal, vertical,
+                          up-left, up-right, down-left or down-right
+  --color-mode M          none, per-led, mode-specific or random
+  --colors RRGGBB[,...]   The mode's own colours (mode-specific; default:
+                          the device's configured colours, each once)
+  --clear                 Drop the mode instead of setting one
 
 Profiles live in ~/.config/bootrgb/profiles/<name>.json and belong to
 BootRGB alone; the current configuration is ~/.config/bootrgb/config.json.
@@ -82,6 +111,13 @@ enum Command {
         value: String,
     },
     DetectLeds(String),
+    Modes(String),
+    SetMode {
+        id: String,
+        /// `None` with `--clear`.
+        name: Option<String>,
+        args: ModeArgs,
+    },
     Profile(ProfileCommand),
     Sync,
 }
@@ -91,6 +127,38 @@ enum ProfileCommand {
     Save(String),
     Load(String),
     Delete(String),
+}
+
+/// The options of `set-mode`.
+#[derive(Debug, Default, PartialEq)]
+struct ModeArgs {
+    /// Zone number or name.
+    zone: Option<String>,
+    speed: Option<u32>,
+    brightness: Option<u32>,
+    direction: Option<Direction>,
+    color_mode: Option<ColorMode>,
+    colors: Option<Vec<Rgb>>,
+    clear: bool,
+}
+
+impl ModeArgs {
+    /// Whether any mode parameter (not `--zone` or `--clear`) is set.
+    fn has_parameters(&self) -> bool {
+        self.speed.is_some()
+            || self.brightness.is_some()
+            || self.direction.is_some()
+            || self.color_mode.is_some()
+            || self.colors.is_some()
+    }
+}
+
+fn parse_colors(text: &str) -> Result<Vec<Rgb>, String> {
+    text.split(',')
+        .map(|part| {
+            Rgb::parse(part.trim()).ok_or_else(|| format!("`{part}` is not an RRGGBB colour"))
+        })
+        .collect()
 }
 
 struct Options {
@@ -116,7 +184,9 @@ fn parse_args(args: Vec<String>) -> Result<Parsed, String> {
     let mut dry_run = false;
     let mut force = false;
     let mut verbose = false;
-    let mut iter = args.into_iter();
+    let mut mode_args = ModeArgs::default();
+    let mut mode_args_given = false;
+    let mut iter = args.into_iter().peekable();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -143,6 +213,40 @@ fn parse_args(args: Vec<String>) -> Result<Parsed, String> {
                     .parse()
                     .map_err(|_| format!("`{seconds}` is not a number of seconds"))?;
                 wait = Duration::from_secs(seconds);
+            }
+            "--zone" | "--speed" | "--brightness" | "--direction" | "--color-mode" | "--colors" => {
+                let flag = arg.as_str();
+                let value = iter.next().ok_or(format!("{flag} needs a value"))?;
+                let number = || {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("{flag}: `{value}` is not a whole number"))
+                };
+                match flag {
+                    "--zone" => mode_args.zone = Some(value.clone()),
+                    "--speed" => mode_args.speed = Some(number()?),
+                    "--brightness" => mode_args.brightness = Some(number()?),
+                    "--direction" => {
+                        mode_args.direction = Some(Direction::parse(&value).ok_or_else(|| {
+                            let names: Vec<&str> =
+                                Direction::ALL.iter().map(|known| known.as_str()).collect();
+                            format!("unknown direction `{value}` (use {})", names.join(", "))
+                        })?)
+                    }
+                    "--color-mode" => {
+                        mode_args.color_mode = Some(ColorMode::parse(&value).ok_or_else(|| {
+                            let names: Vec<&str> =
+                                ColorMode::ALL.iter().map(|known| known.as_str()).collect();
+                            format!("unknown colour mode `{value}` (use {})", names.join(", "))
+                        })?)
+                    }
+                    _ => mode_args.colors = Some(parse_colors(&value)?),
+                }
+                mode_args_given = true;
+            }
+            "--clear" => {
+                mode_args.clear = true;
+                mode_args_given = true;
             }
             "apply" if command.is_none() => command = Some(Command::Apply),
             "list" if command.is_none() => command = Some(Command::List),
@@ -173,6 +277,21 @@ fn parse_args(args: Vec<String>) -> Result<Parsed, String> {
                 let id = iter.next().ok_or("detect-leds needs a device id")?;
                 command = Some(Command::DetectLeds(id));
             }
+            "modes" if command.is_none() => {
+                let id = iter.next().ok_or("modes needs a device id")?;
+                command = Some(Command::Modes(id));
+            }
+            "set-mode" if command.is_none() => {
+                let id = iter
+                    .next()
+                    .ok_or("set-mode needs a device id and a mode name (or --clear)")?;
+                let name = iter.next_if(|next| !next.starts_with('-'));
+                command = Some(Command::SetMode {
+                    id,
+                    name,
+                    args: ModeArgs::default(),
+                });
+            }
             "set-option" if command.is_none() => {
                 let mut next = || {
                     iter.next()
@@ -188,8 +307,34 @@ fn parse_args(args: Vec<String>) -> Result<Parsed, String> {
         }
     }
 
+    let mut command = command.ok_or("no command given")?;
+
+    match &mut command {
+        Command::SetMode { name, args, .. } => {
+            match (name.is_some(), mode_args.clear) {
+                (false, false) => return Err("set-mode needs a mode name or --clear".into()),
+                (true, true) => {
+                    return Err("set-mode takes a mode name or --clear, not both".into())
+                }
+                (false, true) if mode_args.has_parameters() => {
+                    return Err("--clear takes no mode parameters besides --zone".into())
+                }
+                _ => {}
+            }
+            *args = mode_args;
+        }
+        _ if mode_args_given => {
+            return Err(
+                "--zone, --speed, --brightness, --direction, --color-mode, --colors \
+                 and --clear only go with set-mode"
+                    .into(),
+            )
+        }
+        _ => {}
+    }
+
     Ok(Parsed::Run(Options {
-        command: command.ok_or("no command given")?,
+        command,
         config,
         output,
         wait,
@@ -283,6 +428,7 @@ fn apply(options: &Options) -> Result<(), String> {
     let exclude = check_openrgb(options)?;
 
     if options.dry_run {
+        let force = options.force;
         let (devices, messages) = detect_configured(true, &config, exclude);
         print_messages(&messages, options.verbose);
 
@@ -307,17 +453,26 @@ fn apply(options: &Options) -> Result<(), String> {
                         }
                     }
 
+                    let saved = config::saved_modes(&**device, entry);
+
                     match device.external_control() {
                         Some(reason) if !option_changes => {
-                            note!("dry run: {} gets no colours: {reason}", entry.id)
+                            note!("dry run: {} gets nothing: {reason}", entry.id)
                         }
+                        _ if !saved.is_empty() && !force => note!(
+                            "dry run: {} would get nothing: the firmware keeps {} itself \
+                             (--force sends it again)",
+                            entry.id,
+                            saved.join(", ")
+                        ),
                         _ => {
-                            let colors: Vec<String> = entry
-                                .colors_for(device.info().led_count())
-                                .iter()
-                                .map(|color| color.to_hex())
-                                .collect();
-                            note!("dry run: {} would get {}", entry.id, colors.join(" "));
+                            let colors = entry.colors_for(device.info().led_count());
+                            if entry.mode.is_none() && !colors.is_empty() {
+                                note!("dry run: {} would get {}", entry.id, hex_list(&colors));
+                            }
+                            for line in planned_modes(&**device, entry) {
+                                note!("dry run: {line}");
+                            }
                         }
                     }
                 }
@@ -332,16 +487,28 @@ fn apply(options: &Options) -> Result<(), String> {
     // later, slow or network driver hangs or the service times out.
     let mut report = config::ApplyReport::default();
     let (devices, messages) = detect_configured_each(false, &config, exclude, |found| {
-        let part = config::apply_found(&config, found);
+        let part = config::apply_found(&config, found, options.force);
 
         for change in &part.options_set {
             note!("{change}");
         }
         for id in &part.applied {
-            note!("{id}: colours set");
+            let prefix = format!("{id}: mode = ");
+            if !part.modes_set.iter().any(|line| line.starts_with(&prefix)) {
+                note!("{id}: colours set");
+            }
+        }
+        for line in &part.modes_set {
+            note!("{line}");
+        }
+        for (target, reason) in &part.modes_skipped {
+            note!("{target}: {reason}");
         }
         for (id, reason) in &part.skipped {
-            note!("{id}: no colours sent: {reason}");
+            note!("{id}: nothing sent: {reason}");
+        }
+        for (id, warning) in &part.warnings {
+            note!("{id}: warning: {warning}");
         }
         for (id, err) in &part.failed {
             note!("{id}: {err}");
@@ -351,6 +518,9 @@ fn apply(options: &Options) -> Result<(), String> {
         report.failed.extend(part.failed);
         report.options_set.extend(part.options_set);
         report.skipped.extend(part.skipped);
+        report.modes_set.extend(part.modes_set);
+        report.modes_skipped.extend(part.modes_skipped);
+        report.warnings.extend(part.warnings);
     });
     print_messages(&messages, options.verbose);
 
@@ -433,6 +603,27 @@ fn list(options: &Options) -> Result<(), String> {
             );
         }
 
+        let modes = device.modes();
+        if !modes.is_empty() {
+            println!("    modes:    {}", mode_names(&modes));
+            if options.verbose {
+                print_modes(&modes, "              ");
+            }
+        }
+        for (zone, info) in info.zones.iter().enumerate() {
+            let modes = device.zone_modes(zone);
+            if !modes.is_empty() {
+                println!(
+                    "    zone {zone} ({}) modes: {}",
+                    info.name,
+                    mode_names(&modes)
+                );
+                if options.verbose {
+                    print_modes(&modes, "              ");
+                }
+            }
+        }
+
         if let Some(reason) = device.external_control() {
             println!("    note:     no colours are sent: {reason}");
         }
@@ -499,6 +690,439 @@ fn set_option(options: &Options, id: &str, key: &str, value: &str) -> Result<(),
         "the boot configuration is unchanged; to keep this at boot, choose it in \
          BootRGB's window or put it under \"options\" in the device's entry"
     );
+    Ok(())
+}
+
+/// The configuration `list`, `modes` and the commands that change one
+/// device detect with: the given or boot configuration (for endpoints and
+/// driver settings), with every driver enabled.
+fn detection_config(options: &Options) -> Result<Config, String> {
+    let path = options
+        .config
+        .clone()
+        .unwrap_or_else(config::system_config_path);
+    let mut config = if path.is_file() {
+        Config::load(&path).map_err(|err| err.to_string())?
+    } else {
+        Config::default()
+    };
+    config.disabled_drivers.clear();
+    Ok(config)
+}
+
+fn mode_names(modes: &[ModeInfo]) -> String {
+    modes
+        .iter()
+        .map(|mode| mode.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn hex_list(colors: &[Rgb]) -> String {
+    colors
+        .iter()
+        .map(|color| color.to_hex())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The parameters of `mode`, one line each.
+fn describe_mode(mode: &ModeInfo) -> Vec<String> {
+    let defaults = &mode.defaults;
+    let mut lines = Vec::new();
+
+    if mode.has_speed() {
+        lines.push(format!(
+            "speed:       {} (slow) to {} (fast), default {}",
+            mode.speed_min, mode.speed_max, defaults.speed
+        ));
+    }
+    if mode.has_brightness() {
+        lines.push(format!(
+            "brightness:  {} to {}, default {}",
+            mode.brightness_min, mode.brightness_max, defaults.brightness
+        ));
+    }
+    let directions = mode.directions();
+    if !directions.is_empty() {
+        let names: Vec<&str> = directions.iter().map(|known| known.as_str()).collect();
+        lines.push(format!(
+            "directions:  {}, default {}",
+            names.join(", "),
+            defaults.direction
+        ));
+    }
+    let color_modes = mode.color_modes();
+    if color_modes != [ColorMode::None] {
+        let names: Vec<&str> = color_modes.iter().map(|known| known.as_str()).collect();
+        lines.push(format!(
+            "colours:     {}, default {}",
+            names.join(", "),
+            defaults.color_mode
+        ));
+    }
+    if mode.has_mode_colors() {
+        let count = if mode.colors_max == 0 {
+            format!("at least {}", mode.colors_min)
+        } else if mode.colors_min == mode.colors_max {
+            mode.colors_min.to_string()
+        } else {
+            format!("{} to {}", mode.colors_min, mode.colors_max)
+        };
+        let initial = if defaults.colors.is_empty() {
+            "none".to_string()
+        } else {
+            hex_list(&defaults.colors)
+        };
+        lines.push(format!("mode colours: {count}, default {initial}"));
+    }
+    if mode.requires_entire_device() {
+        lines.push("covers the whole device: zone modes do not apply while it runs".into());
+    }
+    if mode.saves_automatically() {
+        lines.push(
+            "warning: the firmware saves this mode to its flash on every change; \
+             set-mode needs --force"
+                .into(),
+        );
+    }
+
+    lines
+}
+
+fn print_modes(modes: &[ModeInfo], indent: &str) {
+    for mode in modes {
+        println!("{indent}{}", mode.name);
+        for line in describe_mode(mode) {
+            println!("{indent}    {line}");
+        }
+    }
+}
+
+/// `settings` of `mode` in a few words, for dry runs.
+fn describe_settings(mode: &ModeInfo, settings: &ModeSettings) -> String {
+    let mut parts = Vec::new();
+
+    if mode.has_speed() {
+        parts.push(format!("speed {}", settings.speed));
+    }
+    if mode.has_brightness() {
+        parts.push(format!("brightness {}", settings.brightness));
+    }
+    if !mode.directions().is_empty() {
+        parts.push(format!("direction {}", settings.direction));
+    }
+    match settings.color_mode {
+        ColorMode::None => {}
+        ColorMode::ModeSpecific => parts.push(format!("colours {}", hex_list(&settings.colors))),
+        other => parts.push(format!("{other} colours")),
+    }
+
+    if parts.is_empty() {
+        mode.name.clone()
+    } else {
+        format!("{} ({})", mode.name, parts.join(", "))
+    }
+}
+
+/// The part of the per-LED `colors` that belongs to zone `zone`; empty when
+/// there are no colours.
+fn zone_colors(info: &DeviceInfo, colors: &[Rgb], zone: usize) -> Vec<Rgb> {
+    let start = info.zone_offset(zone);
+    let count = info.zones.get(zone).map_or(0, |zone| zone.led_count);
+    colors.get(start..start + count).unwrap_or(&[]).to_vec()
+}
+
+/// What [`config::apply_modes`] would do with `entry`'s modes, one line per
+/// mode, then its warnings ([`config::mode_warnings`]), without writing
+/// anything.
+fn planned_modes(device: &dyn Device, entry: &DeviceConfig) -> Vec<String> {
+    let id = &entry.id;
+    let info = device.info();
+    let colors = entry.colors_for(info.led_count());
+    let mut lines = Vec::new();
+    let mut whole_device = None;
+
+    if let Some(choice) = &entry.mode {
+        let modes = device.modes();
+        match find_mode(&modes, &choice.name) {
+            Some(index) => {
+                let mode = &modes[index];
+                let choice = mode.seed_choice(choice, &colors);
+                lines.push(format!(
+                    "{id} would run mode {}",
+                    describe_settings(mode, &mode.settings(&choice))
+                ));
+                if mode.requires_entire_device() {
+                    whole_device = Some(mode.name.clone());
+                }
+            }
+            None => lines.push(format!(
+                "{id} has no mode `{}` and would get its colours instead",
+                choice.name
+            )),
+        }
+    }
+
+    for (zone, choice) in entry.zone_modes.iter().enumerate() {
+        let Some(choice) = choice else {
+            continue;
+        };
+        let modes = device.zone_modes(zone);
+        lines.push(match (&whole_device, find_mode(&modes, &choice.name)) {
+            (Some(mode), _) => format!(
+                "{id} zone {zone} would not get `{}`: `{mode}` covers the whole device",
+                choice.name
+            ),
+            (None, Some(index)) => {
+                let mode = &modes[index];
+                let choice = mode.seed_choice(choice, &zone_colors(info, &colors, zone));
+                format!(
+                    "{id} zone {zone} would run mode {}",
+                    describe_settings(mode, &mode.settings(&choice))
+                )
+            }
+            (None, None) => format!("{id} zone {zone} has no mode `{}`", choice.name),
+        });
+    }
+
+    for warning in config::mode_warnings(device, entry) {
+        lines.push(format!("{id}: warning: {warning}"));
+    }
+
+    lines
+}
+
+/// The zone `text` names (its number or, ignoring ASCII case, its name).
+fn find_zone(info: &DeviceInfo, text: &str) -> Result<usize, String> {
+    let zone = match text.parse::<usize>() {
+        Ok(zone) => Some(zone).filter(|&zone| zone < info.zones.len()),
+        Err(_) => info
+            .zones
+            .iter()
+            .position(|zone| zone.name.eq_ignore_ascii_case(text.trim())),
+    };
+
+    zone.ok_or_else(|| {
+        let zones: Vec<String> = info
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(index, zone)| format!("{index} ({})", zone.name))
+            .collect();
+        format!(
+            "{}: no zone `{text}` (zones: {})",
+            info.id,
+            zones.join(", ")
+        )
+    })
+}
+
+/// `modes`: detects the devices like `list` and prints one device's modes
+/// and zone modes.
+fn modes(options: &Options, id: &str) -> Result<(), String> {
+    let exclude = check_openrgb(options)?;
+    let config = detection_config(options)?;
+    // A pure query: detection without address remapping or other writes
+    let (devices, messages) = detect_configured(true, &config, exclude);
+    print_messages(&messages, options.verbose);
+
+    let device = devices
+        .iter()
+        .find(|device| device.info().id == id)
+        .ok_or_else(|| format!("{id}: not found (`bootrgb list` shows the device ids)"))?;
+    let info = device.info();
+    println!("{} ({})", info.id, info.name);
+
+    let modes = device.modes();
+    if modes.is_empty() {
+        println!("no lighting modes: the device shows colours only");
+    } else {
+        println!("modes:");
+        print_modes(&modes, "  ");
+    }
+
+    for (zone, zone_info) in info.zones.iter().enumerate() {
+        let modes = device.zone_modes(zone);
+        if !modes.is_empty() {
+            println!("zone {zone} ({}) modes:", zone_info.name);
+            print_modes(&modes, "  ");
+        }
+    }
+
+    Ok(())
+}
+
+/// `set-mode`: detects the devices like `list`, checks the mode and its
+/// parameters against the device and runs it together with the device's
+/// configured colours and other modes; the configuration files are not
+/// touched.
+fn set_mode(
+    options: &Options,
+    id: &str,
+    name: Option<&str>,
+    args: &ModeArgs,
+) -> Result<(), String> {
+    let exclude = check_openrgb(options)?;
+    let config = detection_config(options)?;
+    let (mut devices, messages) = detect_configured(options.dry_run, &config, exclude);
+    print_messages(&messages, options.verbose);
+
+    let device = devices
+        .iter_mut()
+        .find(|device| device.info().id == id)
+        .ok_or_else(|| format!("{id}: not found (`bootrgb list` shows the device ids)"))?;
+    let zone = args
+        .zone
+        .as_deref()
+        .map(|text| find_zone(device.info(), text))
+        .transpose()?;
+    let target = match zone {
+        Some(zone) => format!("{id} zone {zone}"),
+        None => id.to_string(),
+    };
+    let modes = match zone {
+        Some(zone) => device.zone_modes(zone),
+        None => device.modes(),
+    };
+
+    // The device's configured entry, with this mode set or dropped.
+    let mut entry = config
+        .device(id)
+        .cloned()
+        .unwrap_or_else(|| DeviceConfig::new(id, device.info().name.clone(), Vec::new()));
+
+    let choice = match name {
+        None => None,
+        Some(name) => {
+            if modes.is_empty() {
+                return Err(format!("{target} has no lighting modes of its own"));
+            }
+            let index = find_mode(&modes, name).ok_or_else(|| {
+                format!(
+                    "{target}: unknown mode `{name}`; modes: {}",
+                    mode_names(&modes)
+                )
+            })?;
+            let mode = &modes[index];
+            let choice = ModeChoice {
+                name: mode.name.clone(),
+                speed: args.speed,
+                brightness: args.brightness,
+                direction: args.direction,
+                color_mode: args.color_mode,
+                colors: args.colors.clone(),
+            };
+            let problems = mode.check_choice(&choice);
+            if !problems.is_empty() {
+                return Err(format!("{target}: {}", problems.join("; ")));
+            }
+            // Mode colours default to the configured ones, written out so
+            // that the preview and the JSON to keep show them.
+            let configured = entry.colors_for(device.info().led_count());
+            let configured = match zone {
+                Some(zone) => zone_colors(device.info(), &configured, zone),
+                None => configured,
+            };
+            Some(mode.seed_choice(&choice, &configured))
+        }
+    };
+
+    // The configured mode's unknown members belong to that mode, not to the
+    // one set here (the GUI drops them on Select too)
+    match zone {
+        Some(zone) => {
+            entry.mode_extras.set_zone(zone, Vec::new());
+            entry.set_zone_mode(zone, choice.clone());
+        }
+        None => {
+            entry.mode_extras.mode.clear();
+            entry.mode = choice.clone();
+        }
+    }
+
+    if let Some(reason) = device.external_control() {
+        return Err(format!(
+            "{id}: its LEDs follow another controller ({reason}); change its option first"
+        ));
+    }
+
+    let saving = config::saved_modes(&**device, &entry);
+    let saving_refused = (!saving.is_empty() && !options.force).then(|| {
+        format!(
+            "{id}: the firmware saves {} to its flash on every change; pass --force to \
+             write it anyway",
+            saving.join(", ")
+        )
+    });
+
+    if options.dry_run {
+        if let Some(refusal) = &saving_refused {
+            note!("dry run: {refusal}");
+        }
+        let mut lines = planned_modes(&**device, &entry);
+        if entry.mode.is_none() {
+            let colors = entry.colors_for(device.info().led_count());
+            lines.insert(
+                0,
+                if colors.is_empty() {
+                    format!("{id} would get no colours (none configured)")
+                } else {
+                    format!("{id} would get {}", hex_list(&colors))
+                },
+            );
+        }
+        for line in lines {
+            note!("dry run: {line}");
+        }
+        return Ok(());
+    }
+
+    if let Some(refusal) = saving_refused {
+        return Err(refusal);
+    }
+
+    let report = config::apply_modes(&mut **device, &entry);
+
+    if !report.sent && report.errors.is_empty() {
+        note!(
+            "{id}: no colours configured, nothing sent; a hardware effect that runs keeps \
+             running"
+        );
+    }
+    if let Some(mode) = &report.mode {
+        note!("{id}: mode = {mode}");
+    } else if report.sent && entry.mode.is_none() {
+        note!("{id}: colours set");
+    }
+    for (zone, mode) in &report.zone_modes {
+        note!("{id} zone {zone}: mode = {mode}");
+    }
+    for (zone, reason) in &report.skipped {
+        note!("{id} zone {zone}: {reason}");
+    }
+    for warning in &report.warnings {
+        note!("{id}: warning: {warning}");
+    }
+    if let Some(first) = report.errors.first() {
+        for err in &report.errors[1..] {
+            note!("{err}");
+        }
+        return Err(first.to_string());
+    }
+
+    let key = if zone.is_some() { "zone_modes" } else { "mode" };
+    match &choice {
+        Some(choice) => note!(
+            "the boot configuration is unchanged; to keep this at boot, choose it in \
+             BootRGB's window or put {} under \"{key}\" in the device's entry",
+            config::mode_json(choice)
+        ),
+        None => note!(
+            "the boot configuration is unchanged; to keep this at boot, choose it in \
+             BootRGB's window or remove the device's \"{key}\" entry"
+        ),
+    }
     Ok(())
 }
 
@@ -753,6 +1377,8 @@ fn main() -> ExitCode {
         Command::Import(profile) => import(&options, profile),
         Command::SetOption { id, key, value } => set_option(&options, id, key, value),
         Command::DetectLeds(id) => detect_leds(&options, id),
+        Command::Modes(id) => modes(&options, id),
+        Command::SetMode { id, name, args } => set_mode(&options, id, name.as_deref(), args),
         Command::Profile(command) => profile(&options, command),
         Command::Sync => sync(&options),
     };
@@ -845,6 +1471,215 @@ mod tests {
         assert!(parse_args(args(&["profile"])).is_err());
         assert!(parse_args(args(&["profile", "load"])).is_err());
         assert!(parse_args(args(&["profile", "rename", "x"])).is_err());
+    }
+
+    fn run(list: &[&str]) -> Result<Options, String> {
+        match parse_args(list.iter().map(|arg| arg.to_string()).collect())? {
+            Parsed::Run(options) => Ok(options),
+            Parsed::Exit => Err("exited".into()),
+        }
+    }
+
+    #[test]
+    fn parses_mode_commands() {
+        let options = run(&["-n", "modes", "hid:048d:5711:x"]).unwrap();
+        assert!(matches!(options.command, Command::Modes(ref id) if id == "hid:048d:5711:x"));
+        assert!(options.dry_run);
+        assert!(run(&["modes"]).is_err());
+
+        let options = run(&[
+            "set-mode",
+            "smbus:x:0x71",
+            "Spectrum Cycle",
+            "--speed",
+            "3",
+            "--brightness",
+            "80",
+            "--direction",
+            "Left",
+            "--color-mode",
+            "mode-specific",
+            "--colors",
+            "ff0000,#00FF00",
+            "--zone",
+            "1",
+            "-n",
+        ])
+        .unwrap();
+        let Command::SetMode { id, name, args } = options.command else {
+            panic!("set-mode not parsed");
+        };
+        assert_eq!(id, "smbus:x:0x71");
+        assert_eq!(name.as_deref(), Some("Spectrum Cycle"));
+        assert_eq!(
+            args,
+            ModeArgs {
+                zone: Some("1".into()),
+                speed: Some(3),
+                brightness: Some(80),
+                direction: Some(Direction::Left),
+                color_mode: Some(ColorMode::ModeSpecific),
+                colors: Some(vec![Rgb::new(255, 0, 0), Rgb::new(0, 255, 0)]),
+                clear: false,
+            }
+        );
+        assert!(options.dry_run);
+
+        let options = run(&["-f", "set-mode", "id", "--clear", "--zone", "header"]).unwrap();
+        let Command::SetMode { name, args, .. } = options.command else {
+            panic!("set-mode --clear not parsed");
+        };
+        assert_eq!(name, None);
+        assert!(args.clear && args.zone.as_deref() == Some("header"));
+        assert!(options.force);
+
+        for bad in [
+            &["set-mode"][..],
+            &["set-mode", "id"],
+            &["set-mode", "id", "-n"],
+            &["set-mode", "id", "Static", "--clear"],
+            &["set-mode", "id", "--clear", "--speed", "1"],
+            &["set-mode", "id", "Static", "--speed", "fast"],
+            &["set-mode", "id", "Static", "--speed"],
+            &["set-mode", "id", "Static", "--direction", "inwards"],
+            &["set-mode", "id", "Static", "--color-mode", "rainbow"],
+            &["set-mode", "id", "Static", "--colors", "ff0000,red"],
+            &["set-mode", "id", "Static", "Breathing"],
+            &["list", "--speed", "1"],
+            &["apply", "--clear"],
+        ] {
+            assert!(run(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn finds_zones_by_number_or_name() {
+        let info = DeviceInfo {
+            id: "dev".into(),
+            name: "Dev".into(),
+            vendor: String::new(),
+            kind: bootrgb_core::DeviceKind::Motherboard,
+            location: String::new(),
+            driver: "test".into(),
+            zones: vec![
+                bootrgb_core::ZoneInfo::fixed("Logo", 1),
+                bootrgb_core::ZoneInfo::fixed("D_LED1 Bottom", 3),
+            ],
+        };
+        assert_eq!(find_zone(&info, "1"), Ok(1));
+        assert_eq!(find_zone(&info, "d_led1 bottom"), Ok(1));
+        assert_eq!(find_zone(&info, "logo"), Ok(0));
+        let err = find_zone(&info, "2").unwrap_err();
+        assert!(err.contains("0 (Logo), 1 (D_LED1 Bottom)"), "{err}");
+        assert!(find_zone(&info, "fan").is_err());
+    }
+
+    #[test]
+    fn describes_modes() {
+        let mode = ModeInfo::new("Flashing", 3)
+            .with_speed(4, 0, 2)
+            .with_brightness(0, 100, 100)
+            .with_directions(bootrgb_core::ModeFlags::DIRECTION_LR, Direction::Right)
+            .with_mode_colors(1, 2, &[Rgb::new(255, 0, 0)])
+            .with_random_colors()
+            .with_flags(bootrgb_core::ModeFlags::AUTOMATIC_SAVE);
+        let lines = describe_mode(&mode);
+        assert_eq!(
+            lines,
+            [
+                "speed:       4 (slow) to 0 (fast), default 2",
+                "brightness:  0 to 100, default 100",
+                "directions:  left, right, default right",
+                "colours:     mode-specific, random, default mode-specific",
+                "mode colours: 1 to 2, default ff0000",
+                "warning: the firmware saves this mode to its flash on every change; \
+                 set-mode needs --force",
+            ]
+        );
+        assert!(describe_mode(&ModeInfo::new("Off", 0)).is_empty());
+        assert_eq!(
+            describe_settings(&mode, &mode.defaults),
+            "Flashing (speed 2, brightness 100, direction right, colours ff0000)"
+        );
+    }
+
+    /// A board with a black-by-default "Static" mode (like Fusion 2 USB),
+    /// the same as a zone mode on its strip.
+    struct Board(DeviceInfo);
+
+    impl Device for Board {
+        fn info(&self) -> &DeviceInfo {
+            &self.0
+        }
+
+        fn set_colors(&mut self, _: &[Rgb]) -> Result<(), bootrgb_core::Error> {
+            unreachable!("planning writes nothing")
+        }
+
+        fn modes(&self) -> Vec<ModeInfo> {
+            vec![
+                ModeInfo::new("Direct", 0).with_per_led_colors(),
+                ModeInfo::new("Static", 1)
+                    .with_speed(9, 0, 4)
+                    .with_mode_colors(1, 1, &[Rgb::BLACK]),
+            ]
+        }
+
+        fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+            if zone == 1 {
+                self.modes()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    fn board() -> Board {
+        Board(DeviceInfo {
+            id: "hid:board".into(),
+            name: "Board".into(),
+            vendor: String::new(),
+            kind: bootrgb_core::DeviceKind::Motherboard,
+            location: String::new(),
+            driver: "test".into(),
+            zones: vec![
+                bootrgb_core::ZoneInfo::fixed("Logo", 1),
+                bootrgb_core::ZoneInfo::fixed("Strip", 2),
+            ],
+        })
+    }
+
+    #[test]
+    fn plans_show_seeded_colours_and_warnings() {
+        let red = Rgb::new(255, 0, 0);
+        let blue = Rgb::new(0, 0, 255);
+        let board = board();
+        assert_eq!(zone_colors(&board.0, &[red, blue, blue], 1), [blue, blue]);
+        assert!(zone_colors(&board.0, &[], 1).is_empty());
+
+        let text = r#"{"version": 1, "devices": [{"id": "hid:board",
+            "colors": ["ff0000", "0000ff"],
+            "mode": {"name": "Static", "speed": 12, "glow": true},
+            "zone_modes": [null, {"name": "Static"}]}]}"#;
+        let config = Config::parse(text).unwrap();
+        assert_eq!(
+            planned_modes(&board, &config.devices[0]),
+            [
+                "hid:board would run mode Static (speed 9, colours ff0000)",
+                "hid:board zone 1 would run mode Static (speed 4, colours 0000ff)",
+                "hid:board: warning: mode: speed 12 is outside 9 (slow) to 0 (fast)",
+                "hid:board: warning: mode: unknown key `glow` (ignored, kept in the file)",
+            ]
+        );
+
+        // Without configured colours the mode's black becomes white
+        let mut entry = config.devices[0].clone();
+        entry.colors.clear();
+        entry.zone_modes.clear();
+        assert_eq!(
+            planned_modes(&board, &entry)[0],
+            "hid:board would run mode Static (speed 9, colours ffffff)"
+        );
     }
 
     #[test]

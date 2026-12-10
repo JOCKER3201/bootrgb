@@ -28,6 +28,15 @@
 //! 0x96) is white only and takes the largest colour channel in its red
 //! byte. Nothing is saved to the card.
 //!
+//! # Modes
+//!
+//! OpenRGB has a single "Direct" mode (value 0, per-LED colours, and a
+//! brightness flag whose range is 0..0 with the value 0, which the card
+//! ignores). OpenRGB's `DeviceUpdateMode` sends nothing; here
+//! [`Device::set_mode`] sends the colours like [`Device::set_colors`], as
+//! the porting rules ask for "Direct". There are no hardware effects and no
+//! zone modes.
+//!
 //! # Layout
 //!
 //! 91 LEDs: Fan 1 (16), Fan 2 (16), Back (8), Ring (50), Logo (1). The
@@ -42,6 +51,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x2516;
@@ -330,12 +340,36 @@ impl<L: Link + Send> Device for ArcCard<L> {
         send_colors(&mut self.link, colors)
             .map_err(|err| Error::io("writing the colours to the Arc card", err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
+    }
+}
+
+/// OpenRGB's constructor list: "Direct" with a brightness range of 0..0.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0)
+        .with_brightness(0, 0, 0)
+        .with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -460,6 +494,48 @@ mod tests {
         assert_eq!(card.link.written.len(), 2 + 7 + 7);
 
         assert!(card.set_colors(&colors[..5]).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert!(modes[0]
+            .flags
+            .contains(ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS));
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[0].defaults.brightness, 0);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_colours() {
+        let info = DeviceInfo {
+            id: "hid:2516:01b5:x".into(),
+            name: NAME.into(),
+            vendor: "Cooler Master".into(),
+            kind: DeviceKind::Gpu,
+            location: String::new(),
+            driver: "intel_arc_a770le".into(),
+            zones: ZONES
+                .iter()
+                .map(|(name, ids)| ZoneInfo::fixed(*name, ids.len()))
+                .collect(),
+        };
+        let mut card = ArcCard {
+            info,
+            link: Fake::default(),
+            initialized: false,
+        };
+        let settings = mode_list()[0].settings(&ModeChoice::new("Direct"));
+        let colors = vec![Rgb::new(9, 8, 7); 91];
+
+        card.set_mode(0, &settings, &colors).unwrap();
+        assert_eq!(card.link.written.len(), 2 + 7);
+        assert_eq!(card.link.written[2][1], 0xC0);
+        assert!(card.set_mode(1, &settings, &colors).is_err());
     }
 
     #[test]

@@ -37,6 +37,17 @@
 //!
 //! Lighting changes are volatile; the mouse returns to its onboard profile
 //! when it is reconnected.
+//!
+//! # Lighting modes
+//!
+//! OpenRGB's two modes: `Direct` (value 1, per-LED colours and a brightness
+//! of 0 to 255, initially 255) and `Off` (value 0). `DeviceUpdateMode`
+//! sends `SetModeReport(0)` for Off, and for Direct `SetStaticAndActivate`
+//! (the static report with the mode's brightness, read back, then the
+//! static mode report), which is also what [`X12Device::set_colors`] does the
+//! first time. OpenRGB's `DeviceUpdateLEDs` after it would repeat the same
+//! static report, so it is not sent a second time. There are no hardware
+//! effects and nothing is saved.
 
 use std::time::Duration;
 
@@ -45,6 +56,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::{
@@ -309,6 +321,52 @@ impl<T: Transport> Device for X12Device<T> {
             Ok(())
         }
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        x12_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = x12_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.value == u32::from(MODE_OFF) {
+            self.controller.set_mode(MODE_OFF)?;
+            // The next set_colors has to switch the LEDs on again
+            self.activated = false;
+            return Ok(());
+        }
+
+        let colors: [Rgb; LED_COUNT] = colors.try_into().map_err(|_| {
+            Error::config(format!(
+                "{} takes {LED_COUNT} colours, got {}",
+                self.info.name,
+                colors.len()
+            ))
+        })?;
+
+        self.controller
+            .set_static_and_activate(&colors, settings.brightness as u8)?;
+        self.activated = true;
+        Ok(())
+    }
+}
+
+/// OpenRGB's mode list: Direct, then Off.
+pub fn x12_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_STATIC))
+            .with_per_led_colors()
+            .with_brightness(0, u32::from(BRIGHTNESS_MAX), u32::from(BRIGHTNESS_MAX)),
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+    ]
 }
 
 pub fn is_supported(info: &HidDeviceInfo) -> bool {
@@ -390,6 +448,7 @@ impl Driver for X12Driver {
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice};
     use std::io;
     use std::path::PathBuf;
 
@@ -479,6 +538,131 @@ mod tests {
     }
 
     const COLORS: [Rgb; 3] = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+    fn run_mode(
+        mouse: &mut X12Device<SimMouse>,
+        name: &str,
+        choice: ModeChoice,
+    ) -> Result<(), Error> {
+        let modes = mouse.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+
+        mouse.set_mode(index, &settings, &COLORS)
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = x12_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Direct", 1));
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Off", 0));
+        assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+        assert!(modes[0].has_brightness() && !modes[0].has_speed());
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 255));
+        assert_eq!(modes[0].defaults.brightness, 255);
+        assert_eq!(modes[1].color_modes(), [ColorMode::None]);
+        assert!(!modes[1].has_brightness());
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        assert!(device(SimMouse::default()).zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn direct_mode_sets_the_static_report_with_the_brightness() {
+        let mut mouse = device(SimMouse::default());
+
+        run_mode(
+            &mut mouse,
+            "Direct",
+            ModeChoice {
+                brightness: Some(120),
+                ..ModeChoice::new("Direct")
+            },
+        )
+        .unwrap();
+
+        let sim = mouse.controller().transport();
+        assert_eq!(sim.sent.len(), 3);
+        assert_eq!(sim.sent[0], static_report(&COLORS, 120));
+        assert_eq!(sim.sent[1], get_request(COMMAND_STATIC));
+        assert_eq!(sim.sent[2], mode_report(MODE_STATIC));
+
+        // Activated: set_colors writes the colours only
+        mouse.set_colors(&COLORS).unwrap();
+        assert_eq!(mouse.controller().transport().sent.len(), 5);
+    }
+
+    #[test]
+    fn direct_mode_activates_every_time() {
+        let mut mouse = device(SimMouse::default());
+
+        run_mode(&mut mouse, "Direct", ModeChoice::new("Direct")).unwrap();
+        run_mode(&mut mouse, "Direct", ModeChoice::new("Direct")).unwrap();
+
+        let sim = mouse.controller().transport();
+        assert_eq!(sim.sent.len(), 6);
+        assert_eq!(sim.sent[0], static_report(&COLORS, 255));
+        assert_eq!(sim.sent[5], mode_report(MODE_STATIC));
+    }
+
+    #[test]
+    fn off_mode_sends_one_mode_report() {
+        let mut mouse = device(SimMouse::default());
+
+        run_mode(&mut mouse, "Off", ModeChoice::new("Off")).unwrap();
+
+        let sim = mouse.controller().transport();
+        assert_eq!(sim.sent.len(), 1);
+        assert_eq!(sim.sent[0], mode_report(MODE_OFF));
+        assert_eq!(&sim.sent[0][4..8], &[0, 0, 0, 0]);
+
+        // Colours afterwards switch the LEDs on again
+        mouse.set_colors(&COLORS).unwrap();
+        let sim = mouse.controller().transport();
+        assert_eq!(sim.sent.len(), 4);
+        assert_eq!(sim.sent[3], mode_report(MODE_STATIC));
+    }
+
+    /// After Off the next `set_colors` activates the static mode again, with
+    /// the same traffic as on a fresh device; after Direct it only writes the
+    /// colours.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let mut fresh = device(SimMouse::default());
+        fresh.set_colors(&COLORS).unwrap();
+        let expected = fresh.controller().transport().sent.clone();
+        assert_eq!(expected.last().unwrap(), &mode_report(MODE_STATIC));
+
+        let mut mouse = device(SimMouse::default());
+        run_mode(&mut mouse, "Off", ModeChoice::new("Off")).unwrap();
+        let before = mouse.controller().transport().sent.len();
+        mouse.set_colors(&COLORS).unwrap();
+        assert_eq!(mouse.controller().transport().sent[before..], expected[..]);
+
+        let mut mouse = device(SimMouse::default());
+        run_mode(&mut mouse, "Direct", ModeChoice::new("Direct")).unwrap();
+        let before = mouse.controller().transport().sent.len();
+        mouse.set_colors(&COLORS).unwrap();
+        let sent = &mouse.controller().transport().sent[before..];
+        assert_eq!(sent[0], static_report(&COLORS, 255));
+        assert!(sent.iter().all(|packet| packet != &mode_report(MODE_OFF)));
+    }
+
+    #[test]
+    fn mode_needs_valid_input() {
+        let mut mouse = device(SimMouse::default());
+
+        assert!(mouse
+            .set_mode(2, &ModeSettings::default(), &COLORS)
+            .is_err());
+
+        let modes = mouse.modes();
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        assert!(mouse.set_mode(0, &settings, &COLORS[..2]).is_err());
+        assert!(mouse.controller().transport().sent.is_empty());
+    }
 
     #[test]
     fn static_report_layout() {

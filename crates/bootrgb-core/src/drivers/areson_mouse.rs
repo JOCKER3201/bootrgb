@@ -25,10 +25,14 @@
 //! i.e. the mouse may keep the setting itself; no separate save command
 //! exists and none is sent.
 //!
-//! Not ported: the effect modes (Rainbow Wave, Breathing, Spectrum Cycle,
-//! Single Color Wave, Colorful Breathing) and "Off", including the speed
-//! tables, because bootrgb only sets static colours (black is sent as a
-//! black Static colour).
+//! Modes (OpenRGB's seven, in its order, all flagged "automatic save"):
+//! Static, Rainbow Wave, Breathing, Spectrum Cycle, Single Color Wave,
+//! Colorful Breathing and Off. Each is one report like the one above with
+//! the mode's value in byte 6, the colour of the mode's single LED (black
+//! for modes without per-LED colour, as in OpenRGB's `DeviceUpdateMode`),
+//! the speed byte from OpenRGB's `GetSpeedValue` tables (speed 1 to 10;
+//! Static and Off send 0) and the brightness byte from the brightness
+//! table (Off sends 0). No save command exists and none is sent.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,6 +42,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "areson_mouse";
@@ -51,9 +56,25 @@ const PACKET_SIZE: usize = 17;
 const REPORT_ID: u8 = 0x08;
 const PACKET_END: u8 = 0x4A;
 
+const MODE_RAINBOW_WAVE: u8 = 0x00;
+const MODE_BREATHING: u8 = 0x01;
 const MODE_STATIC: u8 = 0x02;
+const MODE_SPECTRUM_CYCLE: u8 = 0x03;
+const MODE_OFF: u8 = 0x04;
+const MODE_SINGLE_COLOR_WAVE: u8 = 0x05;
+const MODE_COLORFUL_BREATHING: u8 = 0x07;
+
 /// OpenRGB's brightness range is 1 to 10.
+const BRIGHTNESS_MIN: u8 = 1;
 const BRIGHTNESS_MAX: u8 = 10;
+/// OpenRGB's speed range is 1 to 10.
+const SPEED_MIN: u8 = 1;
+const SPEED_MAX: u8 = 10;
+/// OpenRGB `speed_values_lookup_high` (Breathing, Spectrum Cycle, Single
+/// Color Wave, Colorful Breathing).
+const SPEED_VALUES_HIGH: [u8; 10] = [0xFF, 0xE6, 0xD2, 0xBE, 0xAA, 0x96, 0x82, 0x6E, 0x46, 0x28];
+/// OpenRGB `speed_values_lookup_low` (Rainbow Wave).
+const SPEED_VALUES_LOW: [u8; 10] = [0x2D, 0x28, 0x23, 0x1E, 0x19, 0x13, 0x0F, 0x0A, 0x05, 0x03];
 /// OpenRGB `brightness_values`.
 const BRIGHTNESS_VALUES: [u8; 10] = [0x19, 0x32, 0x4B, 0x64, 0x7D, 0x96, 0xAF, 0xC8, 0xE1, 0xFF];
 /// `GetSpeedValue` answers 0 for modes that have no speed (Static).
@@ -115,10 +136,29 @@ impl Sink for HidDevice {
     }
 }
 
+/// OpenRGB `GetSpeedValue`: the speed byte for a speed step (1 to 10); 0
+/// for modes without speed.
+fn speed_value(speed_step: u8, mode: u8) -> u8 {
+    let index = usize::from(speed_step.clamp(SPEED_MIN, SPEED_MAX)) - 1;
+
+    match mode {
+        MODE_BREATHING | MODE_SPECTRUM_CYCLE | MODE_SINGLE_COLOR_WAVE | MODE_COLORFUL_BREATHING => {
+            SPEED_VALUES_HIGH[index]
+        }
+        MODE_RAINBOW_WAVE => SPEED_VALUES_LOW[index],
+        _ => 0,
+    }
+}
+
 /// OpenRGB `SetMode` for a mode with a given brightness step (1 to 10).
+/// The Off mode sends no brightness.
 fn mode_report(color: Rgb, brightness_step: u8, speed: u8, mode: u8) -> [u8; PACKET_SIZE] {
     let mut packet = [0u8; PACKET_SIZE];
-    let brightness = BRIGHTNESS_VALUES[usize::from(brightness_step.clamp(1, BRIGHTNESS_MAX)) - 1];
+    let brightness = if mode == MODE_OFF {
+        0
+    } else {
+        BRIGHTNESS_VALUES[usize::from(brightness_step.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX)) - 1]
+    };
 
     packet[0x00] = REPORT_ID;
     packet[0x01] = 0x07;
@@ -144,6 +184,84 @@ fn checksum(packet: &[u8; PACKET_SIZE]) -> u8 {
 
 fn show(sink: &mut dyn Sink, color: Rgb) -> io::Result<()> {
     sink.send_feature(&mode_report(color, BRIGHTNESS_MAX, SPEED_NONE, MODE_STATIC))
+}
+
+/// OpenRGB's mode list (`RGBController_Areson`), the same for every model.
+fn mode_list() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            u32::from(BRIGHTNESS_MIN),
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+    };
+    let (slowest, fastest) = (u32::from(SPEED_MIN), u32::from(SPEED_MAX));
+
+    vec![
+        brightness(ModeInfo::new("Static", u32::from(MODE_STATIC)).with_per_led_colors())
+            .with_flags(save),
+        brightness(ModeInfo::new("Rainbow Wave", u32::from(MODE_RAINBOW_WAVE)))
+            .with_speed(slowest, fastest, fastest)
+            .with_flags(save),
+        brightness(ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_per_led_colors())
+            .with_speed(slowest, fastest, slowest)
+            .with_flags(save),
+        brightness(ModeInfo::new(
+            "Spectrum Cycle",
+            u32::from(MODE_SPECTRUM_CYCLE),
+        ))
+        .with_speed(slowest, fastest, fastest)
+        .with_flags(save),
+        brightness(
+            ModeInfo::new("Single Color Wave", u32::from(MODE_SINGLE_COLOR_WAVE))
+                .with_per_led_colors(),
+        )
+        .with_speed(slowest, fastest, fastest)
+        .with_flags(save),
+        brightness(ModeInfo::new(
+            "Colorful Breathing",
+            u32::from(MODE_COLORFUL_BREATHING),
+        ))
+        .with_speed(slowest, fastest, fastest)
+        .with_flags(save),
+        ModeInfo::new("Off", u32::from(MODE_OFF)).with_flags(save),
+    ]
+}
+
+/// OpenRGB `DeviceUpdateMode`: one report for the mode `index` of
+/// [`mode_list`]. Modes with per-LED colour show the LED's colour, the
+/// others black.
+fn send_mode(
+    sink: &mut dyn Sink,
+    index: usize,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Result<(), Error> {
+    let modes = mode_list();
+    let mode = modes
+        .get(index)
+        .ok_or_else(|| Error::unsupported(format!("no mode number {index}")))?;
+    let value = mode.value as u8;
+
+    let color = if mode.has(ModeFlags::PER_LED_COLOR) {
+        colors.first().copied().unwrap_or(Rgb::BLACK)
+    } else {
+        Rgb::BLACK
+    };
+    let speed = if mode.has_speed() {
+        speed_value(settings.speed as u8, value)
+    } else {
+        0
+    };
+    let brightness = if mode.has_brightness() {
+        settings.brightness.min(u32::from(BRIGHTNESS_MAX)) as u8
+    } else {
+        0
+    };
+
+    sink.send_feature(&mode_report(color, brightness, speed, value))
+        .map_err(|err| Error::io(format!("setting the {} mode", mode.name), err))
 }
 
 fn build_info(node: &HidDeviceInfo, model: &Model) -> DeviceInfo {
@@ -246,12 +364,26 @@ impl Device for Mouse {
         show(&mut self.io, color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        send_mode(&mut self.io, index, settings, colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, Direction};
     use crate::openrgb;
 
     #[derive(Default)]
@@ -370,5 +502,172 @@ mod tests {
 
         // The wireless variant has another product id
         assert!(import_with(&controllers[0], &node(0xFA7C, Some(1), &[(0xFF02, 0x02)])).is_none());
+    }
+
+    fn settings_for(index: usize, speed: u32, brightness: u32) -> ModeSettings {
+        let mut settings = mode_list()[index].defaults.clone();
+        settings.speed = speed;
+        settings.brightness = brightness;
+        settings
+    }
+
+    fn sent(index: usize, settings: &ModeSettings, colors: &[Rgb]) -> Vec<Vec<u8>> {
+        let mut recorder = Recorder::default();
+        send_mode(&mut recorder, index, settings, colors).unwrap();
+        recorder.reports
+    }
+
+    fn with_crc(mut packet: [u8; PACKET_SIZE]) -> Vec<u8> {
+        packet[0x0C] = 0x55u8.wrapping_sub(
+            packet[0x06..=0x0B]
+                .iter()
+                .fold(0u8, |sum, &byte| sum.wrapping_add(byte)),
+        );
+        packet.to_vec()
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Rainbow Wave",
+                "Breathing",
+                "Spectrum Cycle",
+                "Single Color Wave",
+                "Colorful Breathing",
+                "Off"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [2, 0, 1, 3, 5, 7, 4]);
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+
+        // Static: per-LED colour and brightness only
+        assert!(!modes[0].has_speed());
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (1, 10));
+        assert_eq!(modes[0].defaults.brightness, 10);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        // Initial speeds: Breathing the slowest, the others the fastest
+        assert_eq!(modes[2].defaults.speed, 1);
+        assert_eq!(modes[1].defaults.speed, 10);
+        assert_eq!(modes[4].defaults.speed, 10);
+        // No colours for the rainbow-like modes
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[5].defaults.color_mode, ColorMode::None);
+        // Off has nothing
+        assert!(!modes[6].has_speed() && !modes[6].has_brightness());
+        assert!(modes[6].directions().is_empty());
+        assert_eq!(modes[0].defaults.direction, Direction::Left);
+    }
+
+    #[test]
+    fn static_mode_equals_the_colour_path() {
+        let settings = settings_for(0, 0, 10);
+        let mut recorder = Recorder::default();
+        show(&mut recorder, Rgb::new(1, 2, 3)).unwrap();
+
+        assert_eq!(sent(0, &settings, &[Rgb::new(1, 2, 3)]), recorder.reports);
+    }
+
+    #[test]
+    fn breathing_sends_colour_speed_and_brightness() {
+        let reports = sent(2, &settings_for(2, 4, 5), &[Rgb::new(0x10, 0x20, 0x30)]);
+
+        // speed step 4 -> 0xBE, brightness step 5 -> 0x7D
+        let expected = with_crc([
+            0x08, 0x07, 0x00, 0x00, 0xA0, 0x07, 0x01, 0x10, 0x20, 0x30, 0xBE, 0x7D, 0x00, 0x00,
+            0x00, 0x00, 0x4A,
+        ]);
+        assert_eq!(reports, [expected]);
+    }
+
+    #[test]
+    fn rainbow_wave_uses_the_low_speed_table_and_black() {
+        // Rainbow Wave has no per-LED colour: black, whatever the LED shows
+        let reports = sent(1, &settings_for(1, 10, 10), &[Rgb::new(9, 9, 9)]);
+        let expected = with_crc([
+            0x08, 0x07, 0x00, 0x00, 0xA0, 0x07, 0x00, 0, 0, 0, 0x03, 0xFF, 0x00, 0x00, 0x00, 0x00,
+            0x4A,
+        ]);
+        assert_eq!(reports, [expected]);
+
+        let reports = sent(1, &settings_for(1, 1, 1), &[]);
+        assert_eq!(reports[0][0x0A], 0x2D);
+        assert_eq!(reports[0][0x0B], 0x19);
+    }
+
+    #[test]
+    fn spectrum_cycle_and_colorful_breathing_use_the_high_table() {
+        assert_eq!(sent(3, &settings_for(3, 1, 10), &[])[0][0x0A], 0xFF);
+        assert_eq!(sent(3, &settings_for(3, 10, 10), &[])[0][0x0A], 0x28);
+        assert_eq!(sent(5, &settings_for(5, 2, 10), &[])[0][0x0A], 0xE6);
+        assert_eq!(sent(5, &settings_for(5, 2, 10), &[])[0][0x06], 0x07);
+    }
+
+    #[test]
+    fn single_color_wave_sends_the_colour() {
+        let reports = sent(4, &settings_for(4, 3, 8), &[Rgb::new(7, 8, 9)]);
+        assert_eq!(&reports[0][0x06..=0x0B], [0x05, 7, 8, 9, 0xD2, 0xC8]);
+    }
+
+    #[test]
+    fn off_sends_no_brightness_and_no_colour() {
+        let reports = sent(6, &settings_for(6, 0, 0), &[Rgb::WHITE]);
+        let expected = with_crc([
+            0x08, 0x07, 0x00, 0x00, 0xA0, 0x07, 0x04, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0x00, 0x4A,
+        ]);
+        assert_eq!(reports, [expected]);
+    }
+
+    #[test]
+    fn unknown_mode_is_unsupported() {
+        let mut recorder = Recorder::default();
+        assert!(send_mode(&mut recorder, 7, &settings_for(0, 0, 10), &[]).is_err());
+        assert!(recorder.reports.is_empty());
+    }
+
+    /// The colour path keeps no state: whatever mode ran before (in this
+    /// process or another one), `set_colors` sends the same Static report.
+    /// `Mouse` wraps a hidraw node, so the sink-level functions it calls are
+    /// tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(0x10, 0x20, 0x30);
+        let mut fresh = Recorder::default();
+        show(&mut fresh, color).unwrap();
+        assert_eq!(fresh.reports.len(), 1);
+        assert_eq!(fresh.reports[0][0x06], MODE_STATIC);
+
+        for (index, mode) in mode_list().iter().enumerate() {
+            if mode.value == u32::from(MODE_STATIC) {
+                continue;
+            }
+
+            let mut recorder = Recorder::default();
+            send_mode(&mut recorder, index, &settings_for(index, 5, 5), &[color]).unwrap();
+            let before = recorder.reports.len();
+            show(&mut recorder, color).unwrap();
+
+            assert_eq!(
+                recorder.reports[before..],
+                fresh.reports[..],
+                "{} must be ended by the next colour write",
+                mode.name
+            );
+        }
+    }
+
+    #[test]
+    fn speed_steps_are_clamped() {
+        assert_eq!(speed_value(0, MODE_BREATHING), 0xFF);
+        assert_eq!(speed_value(200, MODE_BREATHING), 0x28);
+        assert_eq!(speed_value(5, MODE_STATIC), 0);
+        assert_eq!(speed_value(5, MODE_OFF), 0);
     }
 }

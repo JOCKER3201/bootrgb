@@ -37,7 +37,41 @@
 //!
 //! Neither controller needs, and neither sequence contains, a save command.
 //! OpenRGB's "Save" for the 829x (`CC 20 01`, store in the BIOS) is never
-//! sent here, and neither are the animation commands.
+//! sent here.
+//!
+//! # Lighting modes
+//!
+//! The mode lists are OpenRGB's, chosen by controller:
+//!
+//! - ITE 8291 (11 modes): Direct, Rainbow, Wave, Breathing, Reactive,
+//!   Ripple, Marquee, Raindrop, Aurora, Spark, Off. Effects send the colour
+//!   report `14 00 01 R G B` (when the mode has a colour) and the mode report
+//!   `08 02 <mode> <speed> <brightness> 08 <behaviour>`; Wave's behaviour byte
+//!   is the direction number plus one.
+//! - ITE 829x (11 modes): Direct, Wave, Breathing, Flashing, Random, Scan,
+//!   Snake, Spectrum Cycle, Rainbow Wave, Fn Highlight, Off. The effect
+//!   commands of `SetEffect829x` (animation select, colour slots, direction
+//!   slots) are followed by the brightness/speed report `CC 09`. OpenRGB
+//!   remembers the last mode, brightness and speed and skips repeated
+//!   animation-select and brightness/speed reports; this port does the same,
+//!   but forgets them whenever the direct-colour path or "Off" ran in between
+//!   (those change the keyboard's state without updating OpenRGB's memory,
+//!   which would otherwise swallow the next effect's reports).
+//!
+//! After an effect, `set_colors` (also in a new process) sends the colour
+//! path as above: on the 8291 its first report switches the controller back
+//! to the direct mode (`08 02 33 ..`); on the 829x it only sets the
+//! brightness and writes every key, exactly like OpenRGB's Direct, which
+//! never sends the animation-stop command (`CC 00 03`, `StopAnimation829x`,
+//! unused in OpenRGB) either. Whether the 829x firmware drops a running
+//! animation when the key writes arrive is unverified on hardware; bootrgb
+//! does not add a command OpenRGB never sends.
+//!
+//! OpenRGB marks the 829x effects `MODE_FLAG_MANUAL_SAVE` and saves them
+//! with `CC 20 01`; bootrgb has no such flag and never sends that command,
+//! so the effects last until the keyboard loses power or its firmware
+//! resets them. "Off" is OpenRGB's `TurnOff`: brightness 0 on the 829x
+//! (`CC 09 00 00 00 00`), power off on the 8291 (`08 01 00 ...`).
 //!
 //! # Deviations from OpenRGB
 //!
@@ -59,6 +93,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 pub use layouts::{Key, KEYS_8291, KEYS_829X, NO_LED};
@@ -84,7 +119,19 @@ const ITE8291_BRIGHTNESS_MAX: u8 = 0x32;
 const ITE8291_CMD_MODE: u8 = 0x08;
 const ITE8291_CMD_ROW: u8 = 0x16;
 const ITE8291_POWER_ON: u8 = 0x02;
+const ITE8291_CMD_COLOR: u8 = 0x14;
+const ITE8291_POWER_OFF: u8 = 0x01;
+const ITE8291_MODE_FLAG: u8 = 0x08;
 const ITE8291_MODE_DIRECT: u8 = 0x33;
+const ITE8291_MODE_BREATH: u8 = 0x02;
+const ITE8291_MODE_WAVE: u8 = 0x03;
+const ITE8291_MODE_REACTIVE: u8 = 0x04;
+const ITE8291_MODE_RAINBOW: u8 = 0x05;
+const ITE8291_MODE_RIPPLE: u8 = 0x06;
+const ITE8291_MODE_MARQUEE: u8 = 0x09;
+const ITE8291_MODE_RAINDROP: u8 = 0x0A;
+const ITE8291_MODE_AURORA: u8 = 0x0E;
+const ITE8291_MODE_SPARK: u8 = 0x11;
 
 const ITE829X_REPORT_ID: u8 = 0xCC;
 const ITE829X_ROWS: usize = 6;
@@ -92,6 +139,40 @@ const ITE829X_COLS: usize = 20;
 const ITE829X_BRIGHTNESS_MAX: u8 = 0x0A;
 const ITE829X_CMD_SET_LED: u8 = 0x01;
 const ITE829X_CMD_BRIGHTNESS: u8 = 0x09;
+const ITE829X_CMD_ANIM: u8 = 0x00;
+const ITE829X_CMD_CLEAR: u8 = 0x0C;
+const ITE829X_CMD_WAVE_COLOR: u8 = 0x15;
+const ITE829X_CMD_SNAKE_COLOR: u8 = 0x16;
+const ITE829X_CMD_SCAN_COLOR: u8 = 0x17;
+const ITE829X_CMD_RANDOM_COLOR: u8 = 0x18;
+const ITE829X_COLOR_CUSTOM: u8 = 0xAA;
+const ITE829X_COLOR_SLOT_BASE: u8 = 0xA1;
+const ITE829X_PRESET_SLOT_BASE: u8 = 0x71;
+const ITE829X_MODE_WAVE: u8 = 0xA0;
+const ITE829X_MODE_BREATH: u8 = 0xA1;
+const ITE829X_MODE_BLINK: u8 = 0xA2;
+const ITE829X_MODE_RANDOM: u8 = 0xA3;
+const ITE829X_MODE_SCAN: u8 = 0xA4;
+const ITE829X_MODE_SNAKE: u8 = 0xA6;
+const ITE829X_MODE_RAINBOW_CYCLE: u8 = 0xA7;
+const ITE829X_MODE_RAINBOW_GRAD: u8 = 0xA8;
+const ITE829X_MODE_FN_COLOR: u8 = 0xAF;
+
+/// Keys the "Fn Highlight" mode paints (LED ids of the function row and
+/// the Fn-layer keys, as in OpenRGB).
+const ITE829X_FN_KEYS: [u8; 19] = [
+    0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x21, 0x23, 0x31, 0x32, 0x33,
+    0x53, 0x73, 0xA2,
+];
+
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0x0A;
+const SPEED_DEFAULT: u32 = 0x00;
+
+/// Value of OpenRGB's "Direct" mode on both controllers.
+const MODE_DIRECT: u32 = 0x33;
+/// Value of OpenRGB's "Off" mode on both controllers.
+const MODE_OFF: u32 = 0xFF;
 
 /// The two controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +193,14 @@ impl Kind {
         match self {
             Kind::Ite8291 => &KEYS_8291,
             Kind::Ite829x => &KEYS_829X,
+        }
+    }
+
+    /// OpenRGB's `GetBrightnessMax`.
+    fn brightness_max(self) -> u8 {
+        match self {
+            Kind::Ite8291 => ITE8291_BRIGHTNESS_MAX,
+            Kind::Ite829x => ITE829X_BRIGHTNESS_MAX,
         }
     }
 
@@ -186,8 +275,9 @@ fn grid_colors(
         .collect()
 }
 
-/// OpenRGB `SendColors` for the ITE 8291.
-fn send_colors_8291(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
+/// OpenRGB `SendColors` for the ITE 8291; `brightness` is limited to the
+/// controller's maximum.
+fn send_colors_8291(port: &mut dyn Port, colors: &[Rgb], brightness: u8) -> io::Result<()> {
     let grid = grid_colors(
         Kind::Ite8291,
         colors,
@@ -200,7 +290,7 @@ fn send_colors_8291(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
     control[0] = ITE8291_CMD_MODE;
     control[1] = ITE8291_POWER_ON;
     control[2] = ITE8291_MODE_DIRECT;
-    control[4] = ITE8291_BRIGHTNESS_MAX;
+    control[4] = brightness.min(ITE8291_BRIGHTNESS_MAX);
     port.send_feature(&control)?;
 
     for row in 0..ITE8291_ROWS {
@@ -242,8 +332,14 @@ fn command_829x(port: &mut dyn Port, command: u8, data: [u8; 4]) -> io::Result<(
     ])
 }
 
-/// OpenRGB `SendColors` for the ITE 829x.
-fn send_colors_829x(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
+/// OpenRGB `SendColors` for the ITE 829x; `brightness` is limited to the
+/// controller's maximum.
+fn send_colors_829x(
+    port: &mut dyn Port,
+    colors: &[Rgb],
+    brightness: u8,
+    speed: u8,
+) -> io::Result<()> {
     let grid = grid_colors(
         Kind::Ite829x,
         colors,
@@ -255,7 +351,7 @@ fn send_colors_829x(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
     command_829x(
         port,
         ITE829X_CMD_BRIGHTNESS,
-        [ITE829X_BRIGHTNESS_MAX, 0, 0, 0],
+        [brightness.min(ITE829X_BRIGHTNESS_MAX), speed, 0, 0],
     )?;
 
     for row in 0..ITE829X_ROWS {
@@ -271,6 +367,296 @@ fn send_colors_829x(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// OpenRGB `TurnOff`, the "Off" mode.
+fn turn_off(port: &mut dyn Port, kind: Kind) -> io::Result<()> {
+    match kind {
+        Kind::Ite829x => command_829x(port, ITE829X_CMD_BRIGHTNESS, [0; 4]),
+        Kind::Ite8291 => {
+            let mut report = [0u8; ITE8291_REPORT_SIZE];
+            report[0] = ITE8291_CMD_MODE;
+            report[1] = ITE8291_POWER_OFF;
+            port.send_feature(&report)
+        }
+    }
+}
+
+/// OpenRGB `SetModeColor` for the ITE 8291.
+fn set_mode_color_8291(port: &mut dyn Port, index: u8, color: Rgb) -> io::Result<()> {
+    let mut report = [0u8; ITE8291_REPORT_SIZE];
+    report[0] = ITE8291_CMD_COLOR;
+    report[2] = index;
+    report[3] = color.r;
+    report[4] = color.g;
+    report[5] = color.b;
+    port.send_feature(&report)
+}
+
+/// OpenRGB `SetMode` for the ITE 8291.
+fn set_mode_8291(
+    port: &mut dyn Port,
+    mode: u8,
+    brightness: u8,
+    speed: u8,
+    behaviour: u8,
+) -> io::Result<()> {
+    let mut report = [0u8; ITE8291_REPORT_SIZE];
+    report[0] = ITE8291_CMD_MODE;
+    report[1] = ITE8291_POWER_ON;
+    report[2] = mode;
+    report[3] = speed;
+    report[4] = brightness;
+    report[5] = ITE8291_MODE_FLAG;
+    report[6] = behaviour;
+    port.send_feature(&report)
+}
+
+/// What OpenRGB's `ClevoKeyboardController` remembers about the 829x
+/// (`current_mode_829x` and friends); 0xFF means unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State829x {
+    mode: u8,
+    brightness: u8,
+    speed: u8,
+}
+
+impl State829x {
+    const UNKNOWN: State829x = State829x {
+        mode: 0xFF,
+        brightness: 0xFF,
+        speed: 0xFF,
+    };
+}
+
+/// OpenRGB `SetBrightnessSpeed829x`: only sent when it changed.
+fn set_brightness_speed_829x(
+    port: &mut dyn Port,
+    state: &mut State829x,
+    brightness: u8,
+    speed: u8,
+) -> io::Result<()> {
+    let brightness = brightness.min(ITE829X_BRIGHTNESS_MAX);
+
+    if brightness != state.brightness || speed != state.speed {
+        state.brightness = brightness;
+        state.speed = speed;
+        command_829x(port, ITE829X_CMD_BRIGHTNESS, [brightness, speed, 0, 0])?;
+    }
+
+    Ok(())
+}
+
+/// OpenRGB `SendColorSlot829x`.
+fn color_slot_829x(port: &mut dyn Port, command: u8, slot: u8, color: Rgb) -> io::Result<()> {
+    command_829x(port, command, [slot, color.r, color.g, color.b])
+}
+
+/// Firmware slot index of a direction for Wave and Rainbow Wave
+/// (`dir_to_wave_idx`).
+fn wave_slot_index(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left | Direction::Horizontal => 6,
+        Direction::Right => 7,
+        Direction::Up | Direction::Vertical => 4,
+        Direction::Down => 5,
+        Direction::UpLeft => 0,
+        Direction::UpRight => 1,
+        Direction::DownLeft => 2,
+        Direction::DownRight => 3,
+    }
+}
+
+/// Firmware slot index of a direction for Snake (`dir_to_snake_idx`).
+fn snake_slot_index(direction: Direction) -> u8 {
+    match direction {
+        Direction::UpRight => 1,
+        Direction::DownLeft => 2,
+        Direction::DownRight => 3,
+        _ => 0,
+    }
+}
+
+/// OpenRGB `SetEffect829x`.
+fn set_effect_829x(
+    port: &mut dyn Port,
+    state: &mut State829x,
+    mode: u8,
+    colors: &[Rgb],
+    direction: Direction,
+    color_mode: ColorMode,
+) -> io::Result<()> {
+    let mode_changed = mode != state.mode;
+    state.mode = mode;
+    let custom = if color_mode != ColorMode::Random {
+        colors.first().copied()
+    } else {
+        None
+    };
+
+    // Animation modes: select the animation on a mode change
+    let animation = match mode {
+        ITE829X_MODE_WAVE | ITE829X_MODE_RAINBOW_GRAD => Some(0x04),
+        ITE829X_MODE_RANDOM => Some(0x09),
+        ITE829X_MODE_SCAN => Some(0x0A),
+        ITE829X_MODE_SNAKE => Some(0x0B),
+        ITE829X_MODE_RAINBOW_CYCLE => Some(0x02),
+        _ => None,
+    };
+
+    if let (Some(animation), true) = (animation, mode_changed) {
+        command_829x(port, ITE829X_CMD_ANIM, [animation, 0, 0, 0])?;
+    }
+
+    // Direction-based effects: slot = base + direction index; a custom
+    // colour uses the colour slots, otherwise the preset slots
+    let base = if custom.is_some() {
+        ITE829X_COLOR_SLOT_BASE
+    } else {
+        ITE829X_PRESET_SLOT_BASE
+    };
+    let directional = match mode {
+        ITE829X_MODE_WAVE | ITE829X_MODE_RAINBOW_GRAD => {
+            Some((ITE829X_CMD_WAVE_COLOR, wave_slot_index(direction)))
+        }
+        ITE829X_MODE_SNAKE => Some((ITE829X_CMD_SNAKE_COLOR, snake_slot_index(direction))),
+        _ => None,
+    };
+
+    if let Some((command, index)) = directional {
+        match custom {
+            Some(color) => color_slot_829x(port, command, base + index, color)?,
+            None => command_829x(port, command, [base + index, 0, 0, 0])?,
+        }
+    }
+
+    // Breathing and Flashing: random or custom colour
+    for (effect, command) in [(ITE829X_MODE_BREATH, 0x0A), (ITE829X_MODE_BLINK, 0x0B)] {
+        if mode == effect {
+            match custom {
+                Some(color) => color_slot_829x(port, command, ITE829X_COLOR_CUSTOM, color)?,
+                None => command_829x(port, command, [0; 4])?,
+            }
+        }
+    }
+
+    // Random: custom colour only (multicolour is the default)
+    if let (ITE829X_MODE_RANDOM, Some(color)) = (mode, custom) {
+        color_slot_829x(
+            port,
+            ITE829X_CMD_RANDOM_COLOR,
+            ITE829X_COLOR_SLOT_BASE,
+            color,
+        )?;
+    }
+
+    // Scan: two colour bands, always from the mode colours
+    if mode == ITE829X_MODE_SCAN {
+        for (index, color) in colors.iter().take(2).enumerate() {
+            color_slot_829x(
+                port,
+                ITE829X_CMD_SCAN_COLOR,
+                ITE829X_COLOR_SLOT_BASE + index as u8,
+                *color,
+            )?;
+        }
+    }
+
+    // Fn Highlight: one colour on the function keys
+    if let (ITE829X_MODE_FN_COLOR, Some(color)) = (mode, colors.first()) {
+        command_829x(port, ITE829X_CMD_ANIM, [ITE829X_CMD_CLEAR, 0, 0, 0])?;
+
+        for key in ITE829X_FN_KEYS {
+            command_829x(port, ITE829X_CMD_SET_LED, [key, color.r, color.g, color.b])?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The mode list of a controller, as `RGBController_ClevoKeyboard` builds it
+/// (without OpenRGB's `MODE_FLAG_MANUAL_SAVE`, which bootrgb never offers).
+fn mode_list(kind: Kind) -> Vec<ModeInfo> {
+    let bright_max = u32::from(kind.brightness_max());
+    let direct = ModeInfo::new("Direct", MODE_DIRECT)
+        .with_brightness(0, bright_max, bright_max)
+        .with_per_led_colors();
+    let off = ModeInfo::new("Off", MODE_OFF);
+    let lr_ud = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD;
+    let all_directions = lr_ud | ModeFlags::DIRECTION_DIAG;
+    let red = [Rgb::new(255, 0, 0)];
+
+    match kind {
+        Kind::Ite8291 => {
+            // OpenRGB has speed_min = 0x0A (slowest), speed_max = 0
+            let effect = |name: &str, value: u8, colored: bool| {
+                let mode = ModeInfo::new(name, u32::from(value))
+                    .with_speed(SPEED_MAX, SPEED_MIN, SPEED_DEFAULT)
+                    .with_brightness(0, bright_max, bright_max);
+
+                if colored {
+                    mode.with_mode_colors(1, 1, &[Rgb::BLACK])
+                } else {
+                    mode
+                }
+            };
+
+            vec![
+                direct,
+                effect("Rainbow", ITE8291_MODE_RAINBOW, false),
+                effect("Wave", ITE8291_MODE_WAVE, true).with_directions(lr_ud, Direction::Left),
+                effect("Breathing", ITE8291_MODE_BREATH, true),
+                effect("Reactive", ITE8291_MODE_REACTIVE, true),
+                effect("Ripple", ITE8291_MODE_RIPPLE, true),
+                effect("Marquee", ITE8291_MODE_MARQUEE, true),
+                effect("Raindrop", ITE8291_MODE_RAINDROP, true),
+                effect("Aurora", ITE8291_MODE_AURORA, true),
+                effect("Spark", ITE8291_MODE_SPARK, true),
+                off,
+            ]
+        }
+        Kind::Ite829x => {
+            let effect = |name: &str, value: u8| {
+                ModeInfo::new(name, u32::from(value))
+                    .with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT)
+                    .with_brightness(0, bright_max, bright_max)
+            };
+
+            vec![
+                direct,
+                effect("Wave", ITE829X_MODE_WAVE)
+                    .with_mode_colors(1, 1, &red)
+                    .with_random_colors()
+                    .with_directions(all_directions, Direction::Left),
+                effect("Breathing", ITE829X_MODE_BREATH)
+                    .with_mode_colors(1, 1, &red)
+                    .with_random_colors(),
+                effect("Flashing", ITE829X_MODE_BLINK)
+                    .with_mode_colors(1, 1, &red)
+                    .with_random_colors(),
+                effect("Random", ITE829X_MODE_RANDOM)
+                    .with_mode_colors(1, 1, &red)
+                    .with_random_colors(),
+                effect("Scan", ITE829X_MODE_SCAN).with_mode_colors(
+                    2,
+                    2,
+                    &[Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)],
+                ),
+                effect("Snake", ITE829X_MODE_SNAKE)
+                    .with_mode_colors(1, 1, &red)
+                    .with_random_colors()
+                    .with_directions(ModeFlags::DIRECTION_DIAG, Direction::UpLeft),
+                effect("Spectrum Cycle", ITE829X_MODE_RAINBOW_CYCLE),
+                effect("Rainbow Wave", ITE829X_MODE_RAINBOW_GRAD)
+                    .with_directions(all_directions, Direction::Left),
+                // No speed: speed 0 is sent
+                ModeInfo::new("Fn Highlight", u32::from(ITE829X_MODE_FN_COLOR))
+                    .with_brightness(0, bright_max, bright_max)
+                    .with_mode_colors(1, 1, &red),
+                off,
+            ]
+        }
+    }
 }
 
 struct ClevoDriver(Kind);
@@ -330,6 +716,7 @@ impl Driver for ClevoDriver {
                     zones: vec![ZoneInfo::fixed("Keyboard", self.0.keys().len())],
                 },
                 port: HidPort(device),
+                state: State829x::UNKNOWN,
             }));
         }
 
@@ -359,18 +746,19 @@ impl Driver for ClevoDriver {
     }
 }
 
-struct ClevoKeyboard {
+struct ClevoKeyboard<P = HidPort> {
     kind: Kind,
     info: DeviceInfo,
-    port: HidPort,
+    port: P,
+    /// OpenRGB's memory of the last 829x mode, brightness and speed.
+    state: State829x,
 }
 
-impl Device for ClevoKeyboard {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+impl<P: Port> ClevoKeyboard<P> {
+    /// The direct-colour path with the given brightness and speed. The
+    /// 829x state is forgotten afterwards: the colour path changes the
+    /// brightness and the animation behind OpenRGB's memory.
+    fn send_colors(&mut self, colors: &[Rgb], brightness: u8, speed: u8) -> Result<(), Error> {
         let expected = self.kind.keys().len();
 
         if colors.len() != expected {
@@ -381,12 +769,90 @@ impl Device for ClevoKeyboard {
             )));
         }
 
+        self.state = State829x::UNKNOWN;
+
         let result = match self.kind {
-            Kind::Ite8291 => send_colors_8291(&mut self.port, colors),
-            Kind::Ite829x => send_colors_829x(&mut self.port, colors),
+            Kind::Ite8291 => send_colors_8291(&mut self.port, colors, brightness),
+            Kind::Ite829x => send_colors_829x(&mut self.port, colors, brightness, speed),
         };
 
         result.map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
+    }
+}
+
+impl<P: Port + Send> Device for ClevoKeyboard<P> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.send_colors(colors, self.kind.brightness_max(), 0)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.kind)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list(self.kind)
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let brightness = u8::try_from(settings.brightness).unwrap_or(u8::MAX);
+        let speed = u8::try_from(settings.speed).unwrap_or(u8::MAX);
+        let name = self.info.name.clone();
+        let failed = |err| Error::io(format!("setting a mode on {name}"), err);
+
+        match mode.value {
+            MODE_DIRECT => self.send_colors(colors, brightness, speed),
+            MODE_OFF => {
+                // The off command changes the brightness behind OpenRGB's memory
+                self.state = State829x::UNKNOWN;
+                turn_off(&mut self.port, self.kind).map_err(failed)
+            }
+            value => match self.kind {
+                Kind::Ite829x => {
+                    let value = value as u8;
+
+                    set_effect_829x(
+                        &mut self.port,
+                        &mut self.state,
+                        value,
+                        &settings.colors,
+                        settings.direction,
+                        settings.color_mode,
+                    )
+                    .and_then(|()| {
+                        set_brightness_speed_829x(
+                            &mut self.port,
+                            &mut self.state,
+                            brightness,
+                            speed,
+                        )
+                    })
+                    .map_err(failed)
+                }
+                Kind::Ite8291 => {
+                    let behaviour = if value == u32::from(ITE8291_MODE_WAVE) {
+                        settings.direction.openrgb_value() as u8 + 1
+                    } else {
+                        0
+                    };
+
+                    if let Some(color) = settings.colors.first() {
+                        set_mode_color_8291(&mut self.port, 1, *color).map_err(failed)?;
+                    }
+
+                    set_mode_8291(&mut self.port, value as u8, brightness, speed, behaviour)
+                        .map_err(failed)
+                }
+            },
+        }
     }
 }
 
@@ -401,6 +867,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use std::collections::HashSet;
 
     #[derive(Default)]
@@ -514,7 +981,7 @@ mod tests {
         colors[named("Key: Left Control", &KEYS_8291)] = Rgb::new(0x44, 0x55, 0x66);
         let mut port = Fake::default();
 
-        send_colors_8291(&mut port, &colors).unwrap();
+        send_colors_8291(&mut port, &colors, ITE8291_BRIGHTNESS_MAX).unwrap();
 
         assert_eq!(port.features.len(), 1 + 6);
         assert_eq!(port.features[0], [0x08, 0x02, 0x33, 0x00, 0x32, 0, 0, 0]);
@@ -553,7 +1020,7 @@ mod tests {
         colors[named("Key: Scroll Lock", &KEYS_829X)] = Rgb::new(251, 251, 251);
         let mut port = Fake::default();
 
-        send_colors_829x(&mut port, &colors).unwrap();
+        send_colors_829x(&mut port, &colors, ITE829X_BRIGHTNESS_MAX, 0).unwrap();
 
         assert!(port.outputs.is_empty());
         assert_eq!(port.features.len(), 1 + 120);
@@ -582,6 +1049,326 @@ mod tests {
         assert!(port.features[1..]
             .iter()
             .all(|report| report[3..].iter().all(|&byte| byte < 200)));
+    }
+
+    fn keyboard(kind: Kind) -> ClevoKeyboard<Fake> {
+        ClevoKeyboard {
+            kind,
+            info: DeviceInfo {
+                id: "test".to_string(),
+                name: NAME.to_string(),
+                vendor: VENDOR.to_string(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: kind.driver_name().to_string(),
+                zones: vec![ZoneInfo::fixed("Keyboard", kind.keys().len())],
+            },
+            port: Fake::default(),
+            state: State829x::UNKNOWN,
+        }
+    }
+
+    /// Runs the mode called `name` with the choice's settings; returns the
+    /// feature reports sent.
+    fn run(kb: &mut ClevoKeyboard<Fake>, choice: ModeChoice) -> Vec<Vec<u8>> {
+        let modes = kb.modes();
+        let index = find_mode(&modes, &choice.name).unwrap();
+        let settings = modes[index].settings(&choice);
+        let colors = vec![Rgb::new(9, 8, 7); kb.kind.keys().len()];
+
+        kb.port.features.clear();
+        kb.set_mode(index, &settings, &colors).unwrap();
+        kb.port.features.clone()
+    }
+
+    #[test]
+    fn mode_lists_match_openrgb() {
+        for kind in [Kind::Ite8291, Kind::Ite829x] {
+            let modes = mode_list(kind);
+
+            assert!(check_modes(&modes).is_empty(), "{kind:?}");
+            assert_eq!(modes.len(), 11);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[10].name, "Off");
+            assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        }
+
+        let names =
+            |kind| -> Vec<String> { mode_list(kind).into_iter().map(|mode| mode.name).collect() };
+
+        assert_eq!(
+            names(Kind::Ite8291),
+            [
+                "Direct",
+                "Rainbow",
+                "Wave",
+                "Breathing",
+                "Reactive",
+                "Ripple",
+                "Marquee",
+                "Raindrop",
+                "Aurora",
+                "Spark",
+                "Off"
+            ]
+        );
+        assert_eq!(
+            names(Kind::Ite829x),
+            [
+                "Direct",
+                "Wave",
+                "Breathing",
+                "Flashing",
+                "Random",
+                "Scan",
+                "Snake",
+                "Spectrum Cycle",
+                "Rainbow Wave",
+                "Fn Highlight",
+                "Off"
+            ]
+        );
+
+        let m8291 = mode_list(Kind::Ite8291);
+        let wave = &m8291[2];
+        assert_eq!((wave.speed_min, wave.speed_max), (0x0A, 0));
+        assert_eq!(wave.brightness_max, 0x32);
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert_eq!(wave.defaults.colors, [Rgb::BLACK]);
+        assert_eq!(wave.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(m8291[1].color_modes(), [ColorMode::None]);
+
+        let m829x = mode_list(Kind::Ite829x);
+        assert_eq!(m829x[1].brightness_max, 0x0A);
+        assert_eq!(
+            m829x[1].color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(m829x[1].defaults.colors, [Rgb::new(255, 0, 0)]);
+        assert_eq!(m829x[5].colors_min, 2);
+        assert_eq!(m829x[5].defaults.colors[1], Rgb::new(0, 0, 255));
+        assert_eq!(m829x[6].defaults.direction, Direction::UpLeft);
+        assert_eq!(m829x[6].directions().len(), 4);
+        assert!(!m829x[9].has_speed());
+        assert_eq!(m829x[9].value, 0xAF);
+    }
+
+    #[test]
+    fn ite8291_effects() {
+        let mut kb = keyboard(Kind::Ite8291);
+
+        // Direct at the chosen brightness, same sequence as set_colors
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                brightness: Some(0x10),
+                ..ModeChoice::new("Direct")
+            },
+        );
+        assert_eq!(reports.len(), 7);
+        assert_eq!(reports[0], [0x08, 0x02, 0x33, 0x00, 0x10, 0, 0, 0]);
+
+        // Rainbow: speed and brightness only
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                speed: Some(4),
+                brightness: Some(0x20),
+                ..ModeChoice::new("Rainbow")
+            },
+        );
+        assert_eq!(reports, [[0x08, 0x02, 0x05, 4, 0x20, 0x08, 0x00, 0x00]]);
+
+        // Wave: colour first, then the mode with direction + 1
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                speed: Some(2),
+                direction: Some(Direction::Down),
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                ..ModeChoice::new("Wave")
+            },
+        );
+        assert_eq!(
+            reports,
+            [
+                [0x14, 0x00, 0x01, 1, 2, 3, 0, 0],
+                [0x08, 0x02, 0x03, 2, 0x32, 0x08, 4, 0],
+            ]
+        );
+
+        // Other effects have no behaviour byte
+        let reports = run(&mut kb, ModeChoice::new("Spark"));
+        assert_eq!(reports[0], [0x14, 0x00, 0x01, 0, 0, 0, 0, 0]);
+        assert_eq!(reports[1], [0x08, 0x02, 0x11, 0, 0x32, 0x08, 0, 0]);
+
+        let reports = run(&mut kb, ModeChoice::new("Off"));
+        assert_eq!(reports, [[0x08, 0x01, 0, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn ite829x_effects() {
+        let mut kb = keyboard(Kind::Ite829x);
+        let report = |cmd: u8, data: [u8; 4]| vec![0xCC, cmd, data[0], data[1], data[2], data[3]];
+
+        // Direct: brightness and speed 0, then 120 cells
+        let reports = run(&mut kb, ModeChoice::new("Direct"));
+        assert_eq!(reports.len(), 121);
+        assert_eq!(reports[0], report(0x09, [0x0A, 0, 0, 0]));
+
+        // Wave, custom colour, direction Down-left: animation select,
+        // colour slot 0xA1 + 2, brightness/speed
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                speed: Some(3),
+                brightness: Some(5),
+                direction: Some(Direction::DownLeft),
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                ..ModeChoice::new("Wave")
+            },
+        );
+        assert_eq!(
+            reports,
+            [
+                report(0x00, [0x04, 0, 0, 0]),
+                report(0x15, [0xA3, 1, 2, 3]),
+                report(0x09, [5, 3, 0, 0]),
+            ]
+        );
+
+        // The same mode again: no animation select, unchanged brightness and
+        // speed are skipped (OpenRGB's memory)
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                speed: Some(3),
+                brightness: Some(5),
+                direction: Some(Direction::Up),
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                ..ModeChoice::new("Wave")
+            },
+        );
+        assert_eq!(reports, [report(0x15, [0xA1 + 4, 1, 2, 3])]);
+
+        // The direct path forgets it
+        run(&mut kb, ModeChoice::new("Direct"));
+        let reports = run(&mut kb, ModeChoice::new("Wave"));
+        assert_eq!(reports[0], report(0x00, [0x04, 0, 0, 0]));
+        assert_eq!(*reports.last().unwrap(), report(0x09, [0x0A, 0, 0, 0]));
+
+        // Random colours use the preset slots (0x71 + index)
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                direction: Some(Direction::Right),
+                ..ModeChoice::new("Rainbow Wave")
+            },
+        );
+        assert_eq!(reports[0], report(0x00, [0x04, 0, 0, 0]));
+        assert_eq!(reports[1], report(0x15, [0x71 + 7, 0, 0, 0]));
+
+        // Breathing: custom colour, then random
+        let reports = run(&mut kb, ModeChoice::new("Breathing"));
+        assert_eq!(reports[0], report(0x0A, [0xAA, 255, 0, 0]));
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::new("Breathing")
+            },
+        );
+        assert_eq!(reports[0], report(0x0A, [0, 0, 0, 0]));
+
+        // Flashing
+        let reports = run(&mut kb, ModeChoice::new("Flashing"));
+        assert_eq!(reports[0], report(0x0B, [0xAA, 255, 0, 0]));
+
+        // Random effect with a custom colour; Snake direction
+        let reports = run(&mut kb, ModeChoice::new("Random"));
+        assert_eq!(reports[0], report(0x00, [0x09, 0, 0, 0]));
+        assert_eq!(reports[1], report(0x18, [0xA1, 255, 0, 0]));
+        let reports = run(
+            &mut kb,
+            ModeChoice {
+                direction: Some(Direction::DownRight),
+                ..ModeChoice::new("Snake")
+            },
+        );
+        assert_eq!(reports[0], report(0x00, [0x0B, 0, 0, 0]));
+        assert_eq!(reports[1], report(0x16, [0xA1 + 3, 255, 0, 0]));
+
+        // Scan: two colour bands
+        let reports = run(&mut kb, ModeChoice::new("Scan"));
+        assert_eq!(reports[0], report(0x00, [0x0A, 0, 0, 0]));
+        assert_eq!(reports[1], report(0x17, [0xA1, 255, 0, 0]));
+        assert_eq!(reports[2], report(0x17, [0xA2, 0, 0, 255]));
+
+        // Spectrum Cycle: animation select only (brightness and speed are
+        // unchanged since Scan)
+        let reports = run(&mut kb, ModeChoice::new("Spectrum Cycle"));
+        assert_eq!(reports[0], report(0x00, [0x02, 0, 0, 0]));
+        assert_eq!(reports.len(), 1);
+
+        // Fn Highlight: clear, 19 keys
+        let reports = run(&mut kb, ModeChoice::new("Fn Highlight"));
+        assert_eq!(reports[0], report(0x00, [0x0C, 0, 0, 0]));
+        assert_eq!(reports[1], report(0x01, [0x01, 255, 0, 0]));
+        assert_eq!(reports[19], report(0x01, [0xA2, 255, 0, 0]));
+        assert_eq!(reports.len(), 1 + 19);
+
+        // Off, and the memory is cleared
+        let reports = run(&mut kb, ModeChoice::new("Off"));
+        assert_eq!(reports, [report(0x09, [0, 0, 0, 0])]);
+        let reports = run(&mut kb, ModeChoice::new("Fn Highlight"));
+        assert_eq!(*reports.last().unwrap(), report(0x09, [0x0A, 0, 0, 0]));
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        for kind in [Kind::Ite8291, Kind::Ite829x] {
+            let colors = vec![Rgb::new(9, 8, 7); kind.keys().len()];
+            let mut fresh = keyboard(kind);
+
+            fresh.set_colors(&colors).unwrap();
+
+            // Every effect, then Off, which turns the backlight down
+            for index in 1..mode_list(kind).len() {
+                let mut kb = keyboard(kind);
+                let mode = kb.modes()[index].clone();
+                let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+                kb.set_colors(&colors).unwrap();
+                kb.set_mode(index, &settings, &colors).unwrap();
+
+                let (features, outputs) = (kb.port.features.len(), kb.port.outputs.len());
+                kb.set_colors(&colors).unwrap();
+
+                // Power on and Direct (8291) or full brightness (829x)
+                // come back, then every key
+                assert_eq!(
+                    kb.port.features[features..],
+                    fresh.port.features[..],
+                    "{kind:?} after {}",
+                    mode.name
+                );
+                assert_eq!(
+                    kb.port.outputs[outputs..],
+                    fresh.port.outputs[..],
+                    "{kind:?} after {}",
+                    mode.name
+                );
+            }
+        }
     }
 
     #[test]

@@ -29,6 +29,14 @@
 //! ("GPU Zone"). Writing colours selects the custom mode (1) and writes
 //! the three colour registers; the save command of OpenRGB (register 0x23 =
 //! 0xE5) is never sent, so the card forgets the colour at power-off.
+//!
+//! Modes (OpenRGB `RGBController_EVGAGPUv1`, in its order): "Off" (0),
+//! "Direct" (1, custom colour), "Rainbow" (2) and "Breathing" (5, with the
+//! colour registers). `set_mode` writes the mode register
+//! (`DeviceUpdateMode`) and, for the per-LED colour modes, the colour
+//! registers (`DeviceUpdateLEDs`). OpenRGB marks all four modes
+//! `MODE_FLAG_MANUAL_SAVE` and saves with `DeviceSaveMode`; neither the flag
+//! nor the save command is ported.
 
 use std::io;
 
@@ -36,6 +44,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -54,7 +63,10 @@ const REG_MODE: u8 = 0x0C;
 const REG_RED: u8 = 0x09;
 const REG_GREEN: u8 = 0x0A;
 const REG_BLUE: u8 = 0x0B;
+const MODE_OFF: u8 = 0x00;
 const MODE_CUSTOM: u8 = 0x01;
+const MODE_RAINBOW: u8 = 0x02;
+const MODE_BREATHING: u8 = 0x05;
 
 /// One card the OpenRGB detector registers.
 struct Model {
@@ -139,9 +151,56 @@ impl Registers for BusRegisters<'_> {
 /// OpenRGB `SetMode(custom)` followed by `SetColor`.
 fn write_color(registers: &mut dyn Registers, color: Rgb) -> io::Result<()> {
     registers.write(REG_MODE, MODE_CUSTOM)?;
+    write_rgb(registers, color)
+}
+
+/// OpenRGB `SetColor`: the three colour registers.
+fn write_rgb(registers: &mut dyn Registers, color: Rgb) -> io::Result<()> {
     registers.write(REG_RED, color.r)?;
     registers.write(REG_GREEN, color.g)?;
     registers.write(REG_BLUE, color.b)
+}
+
+/// OpenRGB's mode list, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        ModeInfo::new("Direct", u32::from(MODE_CUSTOM)).with_per_led_colors(),
+        ModeInfo::new("Rainbow", u32::from(MODE_RAINBOW)),
+        ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_per_led_colors(),
+    ]
+}
+
+/// What `set_mode` does for mode `index`: OpenRGB's `SetMode`, then
+/// `SetColor` for the modes with per-LED colours.
+fn write_mode(registers: &mut dyn Registers, index: usize, colors: &[Rgb]) -> Result<(), Error> {
+    let modes = mode_list();
+    let mode = modes
+        .get(index)
+        .ok_or_else(|| Error::unsupported(format!("no mode {index}")))?;
+    let io_error = |err| Error::io("writing the mode to the EVGA card", err);
+
+    if mode.value == u32::from(MODE_CUSTOM) {
+        let color = colors
+            .first()
+            .ok_or_else(|| Error::protocol("the EVGA card takes one colour"))?;
+
+        return write_color(registers, *color).map_err(io_error);
+    }
+
+    registers
+        .write(REG_MODE, mode.value as u8)
+        .map_err(io_error)?;
+
+    if mode.has(crate::mode::ModeFlags::PER_LED_COLOR) {
+        let color = colors
+            .first()
+            .ok_or_else(|| Error::protocol("the EVGA card takes one colour"))?;
+
+        write_rgb(registers, *color).map_err(io_error)?;
+    }
+
+    Ok(())
 }
 
 struct EvgaPascal;
@@ -251,6 +310,21 @@ impl Device for EvgaGpu {
         write_color(&mut BusRegisters { bus: &mut bus }, color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mut bus = smbus::lock(&self.bus);
+
+        write_mode(&mut BusRegisters { bus: &mut bus }, index, colors)
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +411,65 @@ mod tests {
 
         assert_eq!(fake.writes, [(0x0C, 1), (0x09, 1), (0x0A, 2), (0x0B, 3)]);
         assert!(fake.writes.iter().all(|&(register, _)| register != 0x23));
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = mode_list();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(names, ["Off", "Direct", "Rainbow", "Breathing"]);
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0, 1, 2, 5]
+        );
+    }
+
+    #[test]
+    fn modes_write_the_mode_register_and_the_colour_where_openrgb_does() {
+        let colors = [Rgb::new(1, 2, 3)];
+        let mut off = Fake::default();
+        let mut direct = Fake::default();
+        let mut rainbow = Fake::default();
+        let mut breathing = Fake::default();
+
+        write_mode(&mut off, 0, &colors).unwrap();
+        write_mode(&mut direct, 1, &colors).unwrap();
+        write_mode(&mut rainbow, 2, &colors).unwrap();
+        write_mode(&mut breathing, 3, &colors).unwrap();
+
+        assert_eq!(off.writes, [(0x0C, 0)]);
+        assert_eq!(direct.writes, [(0x0C, 1), (0x09, 1), (0x0A, 2), (0x0B, 3)]);
+        assert_eq!(rainbow.writes, [(0x0C, 2)]);
+        assert_eq!(
+            breathing.writes,
+            [(0x0C, 5), (0x09, 1), (0x0A, 2), (0x0B, 3)]
+        );
+        assert!(write_mode(&mut Fake::default(), 4, &colors).is_err());
+        assert!(write_mode(&mut Fake::default(), 3, &[]).is_err());
+    }
+
+    /// `EvgaGpu` keeps no state and has no bus seam, so this drives the two
+    /// functions its `set_mode` and `set_colors` call.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(1, 2, 3);
+        let mut fresh = Fake::default();
+
+        write_color(&mut fresh, color).unwrap();
+        // Every colour write selects the custom mode first
+        assert_eq!(fresh.writes[0], (REG_MODE, MODE_CUSTOM));
+
+        for (index, mode) in mode_list().iter().enumerate() {
+            let mut fake = Fake::default();
+
+            write_mode(&mut fake, index, &[color]).unwrap();
+            fake.writes.clear();
+            write_color(&mut fake, color).unwrap();
+
+            assert_eq!(fake.writes, fresh.writes, "after {}", mode.name);
+        }
     }
 
     #[test]

@@ -32,6 +32,17 @@
 //! controller when the mode changes, so it is always done; a failing
 //! readback is ignored like in OpenRGB. There is no save or flash command
 //! on this controller and none is sent.
+//!
+//! # Lighting modes
+//!
+//! OpenRGB's five modes: Direct (0x00), Flashing (0x01), Rainbow Wave
+//! (0x02), Breathing (0x03) and Spectrum Cycle (0x04). `set_mode` sends the
+//! same packet as `set_colors` with the mode value and the speed
+//! (`A0 00 <mode> <r> <g> <b> 00 <speed>`), then the readback. The colour is
+//! the card's single LED colour, also for the modes that bring their own
+//! colours (OpenRGB sends it for every mode). Speed runs from 9 (slowest)
+//! to 0 (fastest), 4 is the initial value. OpenRGB's start-up readback of the
+//! active mode and speed is not repeated (the mode lists do no I/O).
 
 use std::io;
 
@@ -39,6 +50,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
@@ -58,6 +70,10 @@ const REG_COLOR_AND_MODE: u8 = 0xA0;
 const MODE_STATIC: u8 = 0x00;
 /// OpenRGB leaves the speed of the Direct mode at its default.
 const SPEED_NONE: u8 = 0x00;
+
+const SPEED_SLOWEST: u32 = 0x09;
+const SPEED_NORMAL: u32 = 0x04;
+const SPEED_FASTEST: u32 = 0x00;
 
 /// `I2C_SMBUS_BLOCK_MAX`, the size of OpenRGB's readback buffer.
 const READBACK_LEN: usize = 32;
@@ -168,9 +184,29 @@ fn probe(port: &mut dyn Port, dry_run: bool) -> bool {
     }
 }
 
-/// OpenRGB `SetMode` followed by its `GetMode` readback.
+/// OpenRGB's mode list.
+fn mode_list() -> Vec<ModeInfo> {
+    let speed = |name: &str, value: u8| {
+        ModeInfo::new(name, u32::from(value)).with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL)
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors(),
+        speed("Flashing", 0x01).with_per_led_colors(),
+        speed("Rainbow Wave", 0x02),
+        speed("Breathing", 0x03).with_per_led_colors(),
+        speed("Spectrum Cycle", 0x04),
+    ]
+}
+
+/// Direct colour: OpenRGB's `SetMode` for the "Direct" mode.
 fn write_color(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
-    port.write(&color_packet(color, MODE_STATIC, SPEED_NONE))?;
+    write_mode(port, color, MODE_STATIC, SPEED_NONE)
+}
+
+/// OpenRGB `SetMode` followed by its `GetMode` readback.
+fn write_mode(port: &mut dyn Port, color: Rgb, mode: u8, speed: u8) -> io::Result<()> {
+    port.write(&color_packet(color, mode, speed))?;
 
     let mut block = [0u8; READBACK_LEN];
     // Only done to keep the controller from hanging; the result is unused
@@ -303,11 +339,63 @@ impl Device for ZotacTuringGpu {
         write_color(&mut port, *color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: ADDRESS,
+        };
+
+        apply_mode(&mut port, &self.info.name, index, settings, colors)
+    }
+}
+
+/// `set_mode` on a port.
+fn apply_mode(
+    port: &mut dyn Port,
+    name: &str,
+    index: usize,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Result<(), Error> {
+    let modes = mode_list();
+    let mode = modes
+        .get(index)
+        .ok_or_else(|| Error::unsupported(format!("{name} has no mode {index}")))?;
+    let [color] = colors else {
+        return Err(Error::protocol(format!(
+            "{name} takes 1 colour, got {}",
+            colors.len()
+        )));
+    };
+
+    write_mode(
+        port,
+        *color,
+        mode.value as u8,
+        if mode.has_speed() {
+            settings.speed as u8
+        } else {
+            SPEED_NONE
+        },
+    )
+    .map_err(|err| Error::io(format!("setting a mode on {name}"), err))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice};
 
     #[derive(Default)]
     struct Fake {
@@ -432,6 +520,143 @@ mod tests {
 
         // A failing write is
         assert!(write_color(&mut Fake::default(), Rgb::WHITE).is_err());
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        let table: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ("Direct", 0),
+                ("Flashing", 1),
+                ("Rainbow Wave", 2),
+                ("Breathing", 3),
+                ("Spectrum Cycle", 4),
+            ]
+        );
+        assert!(!modes[0].has_speed());
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[2].color_modes(), [ColorMode::None]);
+        assert_eq!(modes[4].color_modes(), [ColorMode::None]);
+
+        for mode in &modes[1..] {
+            assert_eq!((mode.speed_min, mode.speed_max), (9, 0));
+            assert_eq!(mode.defaults.speed, 4);
+        }
+
+        assert_eq!(modes[1].color_modes(), [ColorMode::PerLed]);
+        assert_eq!(modes[3].color_modes(), [ColorMode::PerLed]);
+    }
+
+    fn run(choice: ModeChoice, color: Rgb) -> Fake {
+        let modes = mode_list();
+        let index = find_mode(&modes, &choice.name).unwrap();
+        let settings = modes[index].settings(&choice);
+        let mut port = Fake {
+            acks: true,
+            ..Fake::default()
+        };
+
+        apply_mode(&mut port, "card", index, &settings, &[color]).unwrap();
+        port
+    }
+
+    #[test]
+    fn modes_send_the_colour_packet_with_mode_and_speed() {
+        let color = Rgb::new(0x11, 0x22, 0x33);
+
+        // Direct is the colour path
+        let port = run(ModeChoice::new("Direct"), color);
+        assert_eq!(port.writes, [vec![0xA0, 0, 0x00, 0x11, 0x22, 0x33, 0, 0]]);
+        assert_eq!(port.reads, 1);
+
+        // Speed 7 on Breathing, per-LED colour
+        let port = run(
+            ModeChoice {
+                speed: Some(7),
+                ..ModeChoice::new("Breathing")
+            },
+            color,
+        );
+        assert_eq!(port.writes, [vec![0xA0, 0, 0x03, 0x11, 0x22, 0x33, 0, 7]]);
+        assert_eq!(port.reads, 1);
+
+        // Initial speed 4 on Flashing; out-of-range speeds are clamped
+        let port = run(ModeChoice::new("Flashing"), color);
+        assert_eq!(port.writes[0], [0xA0, 0, 0x01, 0x11, 0x22, 0x33, 0, 4]);
+        let port = run(
+            ModeChoice {
+                speed: Some(200),
+                ..ModeChoice::new("Rainbow Wave")
+            },
+            color,
+        );
+        assert_eq!(port.writes[0], [0xA0, 0, 0x02, 0x11, 0x22, 0x33, 0, 9]);
+
+        // Spectrum Cycle at the fastest speed
+        let port = run(
+            ModeChoice {
+                speed: Some(0),
+                ..ModeChoice::new("Spectrum Cycle")
+            },
+            color,
+        );
+        assert_eq!(port.writes[0], [0xA0, 0, 0x04, 0x11, 0x22, 0x33, 0, 0]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_is_the_static_packet() {
+        // The card has no state to reset: every packet names its mode and
+        // speed. `Device::set_colors` and `set_mode` run `write_color` and
+        // `apply_mode` on a real SMBus port, which a test cannot stand in
+        // for, so those two are compared.
+        let color = Rgb::new(0x11, 0x22, 0x33);
+        let modes = mode_list();
+        let mut fresh = Fake {
+            acks: true,
+            ..Fake::default()
+        };
+
+        write_color(&mut fresh, color).unwrap();
+
+        for (index, mode) in modes.iter().enumerate().skip(1) {
+            let mut port = Fake {
+                acks: true,
+                ..Fake::default()
+            };
+            let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+            apply_mode(&mut port, "card", index, &settings, &[color]).unwrap();
+            let (writes, reads) = (port.writes.len(), port.reads);
+            write_color(&mut port, color).unwrap();
+
+            assert_eq!(port.writes[writes..], fresh.writes[..], "{}", mode.name);
+            assert_eq!(port.reads - reads, fresh.reads, "{}", mode.name);
+            // Static mode, no speed
+            assert_eq!(port.writes[writes][2], MODE_STATIC, "{}", mode.name);
+            assert_eq!(port.writes[writes][7], SPEED_NONE, "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn set_mode_rejects_bad_input() {
+        let modes = mode_list();
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        let mut port = Fake {
+            acks: true,
+            ..Fake::default()
+        };
+
+        assert!(apply_mode(&mut port, "card", 9, &settings, &[Rgb::WHITE]).is_err());
+        assert!(apply_mode(&mut port, "card", 0, &settings, &[]).is_err());
+        assert!(port.writes.is_empty());
     }
 
     #[test]

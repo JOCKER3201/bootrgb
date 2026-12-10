@@ -51,9 +51,18 @@
 //! saturation and brightness in percent (colour temperature 0, no
 //! transition); black is "emulated" with the off command, as in OpenRGB.
 //!
-//! Skipped: OpenRGB's "Rainbow" mode of the KL420 (a built-in lighting
-//! effect; bootrgb only sets colours) and the explicit "Off" mode (use
-//! black).
+//! # Modes
+//!
+//! As in OpenRGB: "Direct" (value 0, per-LED colours; `set_mode` does what
+//! `set_colors` does), "Rainbow" (value 2, per-LED colours flag, KL420 light
+//! strips only: models containing `KL420`) and "Off" (value 1, the off
+//! command of the device's kind). "Rainbow" sends OpenRGB's
+//! `set_lighting_effect` request verbatim, including its extra closing
+//! brace, which the devices tolerate; it sends no colour (OpenRGB's
+//! `DeviceUpdateLEDs()` returns unless the mode is "Direct"). The Rainbow
+//! effect runs on the strip's own firmware; its light-state is replaced
+//! again by the next `set_colors`. Nothing here saves anything: the Kasa
+//! commands are live state changes.
 //!
 //! Differences from OpenRGB: sockets have timeouts (1 s to connect, 2 s per
 //! read or write), a response must fit 4096 bytes and is read with the
@@ -69,6 +78,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "kasa_smart";
@@ -81,6 +91,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
 const IO_TIMEOUT: Duration = Duration::from_millis(2000);
 
 const SYSTEM_INFO_QUERY: &str = r#"{"system": {"get_sysinfo": {}}}"#;
+
+/// OpenRGB's `KASA_SMART_MODE_*`.
+const MODE_DIRECT: u32 = 0x00;
+const MODE_OFF: u32 = 0x01;
+const MODE_RAINBOW: u32 = 0x02;
+
+/// OpenRGB's `KASA_SMART_EFFECT_RAINBOW_COMMAND`, byte for byte (the extra
+/// closing brace is OpenRGB's).
+const RAINBOW_EFFECT_COMMAND: &str = r#"{"smartlife.iot.lighting_effect":{"set_lighting_effect":{"custom":0,"direction":1,"duration":0,"enable":1,"expansion_strategy":1,"name":"Rainbow","repeat_times":0,"segments":[0],"sequence":[[0,100,100],[100,100,100],[200,100,100],[300,100,100]],"spread":12,"transition":1500,"type":"sequence"}}}}"#;
 
 /// Where one Kasa device can be reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +121,8 @@ enum Shape {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SystemInfo {
     shape: Shape,
+    /// `KASA_SMART_TYPE_KL420`: the strip with the built-in Rainbow effect.
+    rainbow: bool,
     model: String,
     firmware: String,
     device_id: String,
@@ -164,6 +185,18 @@ fn rgb_to_hsv(color: Rgb) -> (Option<u32>, u32, u32) {
     (Some(hue as u32), saturation as u32, max as u32)
 }
 
+/// The command that turns a device of `shape` off.
+fn off_command(shape: Shape) -> &'static str {
+    match shape {
+        Shape::Light => {
+            r#"{"smartlife.iot.smartbulb.lightingservice": {"transition_light_state": {"transition_period": 0, "on_off":0, "mode":"normal"}}}"#
+        }
+        Shape::Strip => {
+            r#"{"smartlife.iot.lightStrip": {"set_light_state": {"transition": 0, "on_off":0, "mode":"normal"}}}"#
+        }
+    }
+}
+
 /// The command that shows `color`, or the off command for black ("Hack to
 /// handle/emulate black" in OpenRGB).
 fn light_state_command(shape: Shape, color: Rgb) -> String {
@@ -173,10 +206,7 @@ fn light_state_command(shape: Shape, color: Rgb) -> String {
     let value = value * 100 / 255;
 
     if saturation == 0 && value == 0 {
-        return match shape {
-            Shape::Light => r#"{"smartlife.iot.smartbulb.lightingservice": {"transition_light_state": {"transition_period": 0, "on_off":0, "mode":"normal"}}}"#.to_string(),
-            Shape::Strip => r#"{"smartlife.iot.lightStrip": {"set_light_state": {"transition": 0, "on_off":0, "mode":"normal"}}}"#.to_string(),
-        };
+        return off_command(shape).to_string();
     }
 
     match shape {
@@ -232,6 +262,7 @@ fn parse_system_info(text: &str) -> Result<SystemInfo, String> {
 
     Ok(SystemInfo {
         shape,
+        rainbow: model.contains("KL420"),
         model: model.to_string(),
         firmware: firmware.to_string(),
         device_id: device_id.to_string(),
@@ -344,6 +375,7 @@ impl Link for TcpLink {
 struct KasaDevice<L: Link> {
     info: DeviceInfo,
     shape: Shape,
+    rainbow: bool,
     link: L,
 }
 
@@ -359,6 +391,37 @@ impl<L: Link> Device for KasaDevice<L> {
         self.link
             .exchange(&light_state_command(self.shape, color))
             .map(|_| ())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        let mut modes = vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()];
+
+        if self.rainbow {
+            modes.push(ModeInfo::new("Rainbow", MODE_RAINBOW).with_per_led_colors());
+        }
+
+        modes.push(ModeInfo::new("Off", MODE_OFF));
+        modes
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        // The answers only echo an error code, OpenRGB ignores them too.
+        match mode.value {
+            MODE_DIRECT => self.set_colors(colors),
+            MODE_OFF => self.link.exchange(off_command(self.shape)).map(|_| ()),
+            _ => self.link.exchange(RAINBOW_EFFECT_COMMAND).map(|_| ()),
+        }
     }
 }
 
@@ -384,6 +447,7 @@ fn probe<L: Link>(endpoint: &KasaEndpoint, mut link: L) -> Result<KasaDevice<L>,
             zones: vec![ZoneInfo::fixed("RGB Light", 1)],
         },
         shape: system.shape,
+        rainbow: system.rainbow,
         link,
     })
 }
@@ -505,6 +569,8 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
 
     struct MockLink {
         requests: Vec<String>,
@@ -640,6 +706,78 @@ mod tests {
         assert!(device.link.requests[1].contains("smartlife.iot.lightStrip"));
     }
 
+    fn probed(model: &str) -> KasaDevice<MockLink> {
+        let link = MockLink {
+            requests: Vec::new(),
+            answers: vec![sysinfo(model, ""), "{}".into(), "{}".into(), "{}".into()],
+        };
+
+        probe(&endpoint(), link).unwrap()
+    }
+
+    #[test]
+    fn only_the_kl420_has_the_rainbow_mode() {
+        for (model, names) in [
+            ("KL125(EU)", vec!["Direct", "Off"]),
+            ("KL430(US)", vec!["Direct", "Off"]),
+            ("KL420L5(US)", vec!["Direct", "Rainbow", "Off"]),
+        ] {
+            let modes = probed(model).modes();
+
+            assert!(check_modes(&modes).is_empty(), "{model}");
+            assert_eq!(
+                modes
+                    .iter()
+                    .map(|mode| mode.name.as_str())
+                    .collect::<Vec<_>>(),
+                names,
+                "{model}"
+            );
+        }
+
+        let modes = probed("KL420L5(US)").modes();
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0, 2, 1]
+        );
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[2].flags, ModeFlags::NONE);
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::None);
+    }
+
+    #[test]
+    fn modes_send_the_openrgb_commands() {
+        let mut strip = probed("KL420L5(US)");
+        let modes = strip.modes();
+        let settings = |index: usize| modes[index].settings(&ModeChoice::new(&modes[index].name));
+        let colors = [Rgb::new(0, 255, 0)];
+
+        strip.set_mode(0, &settings(0), &colors).unwrap();
+        strip.set_mode(1, &settings(1), &colors).unwrap();
+        strip.set_mode(2, &settings(2), &colors).unwrap();
+        assert!(strip.set_mode(3, &settings(2), &colors).is_err());
+
+        let requests = &strip.link.requests;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1], light_state_command(Shape::Strip, colors[0]));
+        assert_eq!(requests[2], RAINBOW_EFFECT_COMMAND);
+        assert_eq!(requests[3], off_command(Shape::Strip));
+        assert!(requests[2].starts_with(r#"{"smartlife.iot.lighting_effect":{"set_lighting_effect":{"custom":0,"direction":1,"duration":0,"enable":1,"#));
+        assert!(requests[2].ends_with(r#""spread":12,"transition":1500,"type":"sequence"}}}}"#));
+        assert!(requests[3].contains(r#""on_off":0"#));
+
+        let mut light = probed("KL125(EU)");
+        let modes = light.modes();
+        light
+            .set_mode(1, &modes[1].settings(&ModeChoice::new("Off")), &colors)
+            .unwrap();
+        assert_eq!(light.link.requests[1], off_command(Shape::Light));
+        assert!(light.link.requests[1].contains("smartbulb.lightingservice"));
+        assert!(light.set_mode(2, &modes[1].defaults, &colors).is_err());
+    }
+
     #[test]
     fn probe_fails_without_answer() {
         let link = MockLink {
@@ -734,5 +872,33 @@ mod tests {
         assert_eq!(config.id, "net:kasa_smart:8012AB");
         assert_eq!(config.name, "Desk");
         assert_eq!(config.colors, [Rgb::new(1, 2, 3)]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(0, 255, 0)];
+        let mut fresh = probed("KL420L5(US)");
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh.link.requests[1].clone();
+
+        let mut strip = probed("KL420L5(US)");
+        strip.link.answers.extend(vec!["{}".to_string(); 4]);
+        let modes = strip.modes();
+
+        for index in [1, 2] {
+            let settings = modes[index].settings(&ModeChoice::new(&modes[index].name));
+            strip.set_mode(index, &settings, &colors).unwrap();
+            strip.link.requests.clear();
+            strip.set_colors(&colors).unwrap();
+
+            // A plain light-state command, which replaces the running
+            // effect and switches the device back on after Off.
+            assert_eq!(
+                strip.link.requests,
+                std::slice::from_ref(&expected),
+                "mode {index}"
+            );
+            assert!(expected.contains(r#""on_off":1"#));
+        }
     }
 }

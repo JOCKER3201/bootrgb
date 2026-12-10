@@ -1,19 +1,20 @@
 //! GUI-only settings that the boot configuration cannot express: the colours
-//! before brightness scaling, the brightness, the on/off switch and the
-//! "All devices" membership. Stored next to the user configuration in
-//! `gtk-state.json`; the boot path never reads it.
+//! before brightness scaling, the brightness, the on/off switch, the
+//! lighting modes of a device that is switched off and the "All devices"
+//! membership. Stored next to the user configuration in `gtk-state.json`;
+//! the boot path never reads it.
 
 use std::path::{Path, PathBuf};
 
-use bootrgb_core::config::write_atomically;
+use bootrgb_core::config::{read_modes, write_atomically, write_modes, ModeExtras};
 use bootrgb_core::json::{self, Value};
-use bootrgb_core::{Error, Rgb};
+use bootrgb_core::{Error, ModeChoice, Rgb};
 
 pub const STATE_VERSION: u32 = 1;
 pub const STATE_FILE_NAME: &str = "gtk-state.json";
 
 /// GUI settings of one device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceExtra {
     pub id: String,
     /// Percent, 0 to 100.
@@ -22,9 +23,31 @@ pub struct DeviceExtra {
     pub include_in_all: bool,
     /// Colours before brightness scaling; the last one repeats.
     pub base: Vec<Rgb>,
+    /// The modes of a device that is switched off (its configuration entry
+    /// holds black without them), in the configuration's format; empty
+    /// while it is on.
+    pub mode: Option<ModeChoice>,
+    pub zone_modes: Vec<Option<ModeChoice>>,
+    pub mode_extras: ModeExtras,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl DeviceExtra {
+    /// Full brightness, on, in "All devices", no colours and no modes.
+    pub fn new(id: impl Into<String>) -> DeviceExtra {
+        DeviceExtra {
+            id: id.into(),
+            brightness: 100,
+            on: true,
+            include_in_all: true,
+            base: Vec::new(),
+            mode: None,
+            zone_modes: Vec::new(),
+            mode_extras: ModeExtras::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GuiState {
     pub devices: Vec<DeviceExtra>,
 }
@@ -75,7 +98,7 @@ impl GuiState {
             .devices
             .iter()
             .map(|device| {
-                Value::Object(vec![
+                let mut members = vec![
                     ("id".into(), Value::String(device.id.clone())),
                     (
                         "brightness".into(),
@@ -93,7 +116,14 @@ impl GuiState {
                                 .collect(),
                         ),
                     ),
-                ])
+                ];
+                write_modes(
+                    &mut members,
+                    device.mode.as_ref(),
+                    &device.zone_modes,
+                    &device.mode_extras,
+                );
+                Value::Object(members)
             })
             .collect();
 
@@ -132,9 +162,10 @@ fn parse_device(item: &Value) -> Option<DeviceExtra> {
         .iter()
         .filter_map(|value| value.as_str().and_then(Rgb::parse))
         .collect();
+    // Modes that do not parse are dropped like other malformed values.
+    let (mode, zone_modes, mode_extras) = read_modes(item, &id).unwrap_or_default();
 
     Some(DeviceExtra {
-        id,
         brightness,
         on: item.get("on").and_then(Value::as_bool).unwrap_or(true),
         include_in_all: item
@@ -142,6 +173,10 @@ fn parse_device(item: &Value) -> Option<DeviceExtra> {
             .and_then(Value::as_bool)
             .unwrap_or(true),
         base,
+        mode,
+        zone_modes,
+        mode_extras,
+        id,
     })
 }
 
@@ -159,23 +194,37 @@ mod tests {
         let state = GuiState {
             devices: vec![
                 DeviceExtra {
-                    id: "hid:046d:c08b:1".into(),
                     brightness: 40,
                     on: false,
-                    include_in_all: true,
                     base: vec![Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)],
+                    mode: Some(ModeChoice {
+                        speed: Some(2),
+                        ..ModeChoice::new("Breathing")
+                    }),
+                    zone_modes: vec![None, Some(ModeChoice::new("Static"))],
+                    mode_extras: ModeExtras {
+                        mode: vec![("fade".into(), Value::Bool(true))],
+                        zones: Vec::new(),
+                    },
+                    ..DeviceExtra::new("hid:046d:c08b:1")
                 },
                 DeviceExtra {
-                    id: "smbus:x:0x71".into(),
-                    brightness: 100,
-                    on: true,
                     include_in_all: false,
-                    base: vec![],
+                    ..DeviceExtra::new("smbus:x:0x71")
                 },
             ],
         };
 
         assert_eq!(GuiState::parse(&state.to_json()).unwrap(), state);
+
+        // Files without modes, and modes that do not parse, load without them
+        let old = GuiState::parse(
+            r#"{"version": 1, "devices": [{"id": "a", "on": false},
+                {"id": "b", "on": false, "mode": {"speed": 1}}]}"#,
+        )
+        .unwrap();
+        assert!(old.devices.iter().all(|device| device.mode.is_none()));
+        assert_eq!(old.devices.len(), 2);
     }
 
     #[test]

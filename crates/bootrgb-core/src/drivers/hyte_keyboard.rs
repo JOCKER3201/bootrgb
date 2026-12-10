@@ -34,6 +34,12 @@
 //! OpenRGB's buffers are one colour short of the stream (127 keyboard
 //! colours for 128 slots, 63 underglow colours for 64); the missing colour
 //! is black here instead of whatever was in memory.
+//!
+//! # Modes
+//!
+//! One mode, "Direct" (value 0xFFFF, per-LED colours), as in OpenRGB's
+//! `RGBController_HYTEKeyboard`, whose `DeviceUpdateMode()` streams the
+//! colours like `set_colors`. No zone modes, nothing to save.
 
 use std::path::Path;
 
@@ -42,6 +48,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "hyte_keyboard";
@@ -364,12 +371,35 @@ impl Device for HyteKeyboardDevice {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // Direct: OpenRGB's DeviceUpdateMode() is DeviceUpdateLEDs()
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("HYTE keyboard: no such mode")),
+        }
+    }
+}
+
+/// OpenRGB's mode list: "Direct" only (value 0xFFFF, per-LED colours).
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0xFFFF).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -388,6 +418,18 @@ mod tests {
             physical_path: "usb-0000:0d:00.0-4/input2".into(),
             usages: vec![HidUsage { page, usage }],
         }
+    }
+
+    #[test]
+    fn mode_list_is_direct_only() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 
     #[test]

@@ -44,14 +44,40 @@
 //! Every device shows the colours in OpenRGB's direct (per-LED) mode; the
 //! exact packets are documented in the submodules. Never sent: the save
 //! packets (`50 55` on MasterMouse/MM711/keyboards, `54 81 01` on MM712,
-//! `80 B0 02` on Gen 2 A1), resets (`80 B1`, GD160 `80 11`), UID writes,
+//! `80 B0 02` on Gen 2 A1), resets (`80 B1`, GD160 `80 11`), UID writes and
 //! LED-count writes of the ARGB/Small ARGB controllers (their size class
-//! may be stored by the firmware), and the hardware effect modes.
+//! may be stored by the firmware).
 //!
-//! The CM RGB controller (0x004F) is special: OpenRGB ends every direct
-//! update with `50 55`, which the MasterMouse and keyboard protocols of the
-//! same vendor name "save profile". It is left out here, so the colours on
-//! that controller may need OpenRGB's apply step on some firmware.
+//! # Lighting modes
+//!
+//! Every family offers OpenRGB's modes with the same names, order, values,
+//! flags and ranges ([`Device::modes`]); [`Device::set_mode`] sends what
+//! OpenRGB's `DeviceUpdateMode()` (and `DeviceUpdateLEDs()` for per-LED
+//! modes) sends, minus every save command. OpenRGB reads the running mode
+//! and its parameters from most of these devices at start; bootrgb does no
+//! I/O for that, so the initial settings are the constructor's defaults.
+//! Where OpenRGB tracks device state between calls (MM712 direct state,
+//! monitor/desk software mode, keyboard initialisation), the state is
+//! whether bootrgb's direct path ran since the last mode change. After an
+//! effect mode, the next [`Device::set_colors`] runs the direct path's
+//! first-call setup again. The submodules document the mode packets.
+//!
+//! The CM RGB controller (0x004F) is special: OpenRGB's `SendApply()`
+//! (`50 55`, opcode named `UNKNOWN_50`) ends both `SetLedsDirect()` (the
+//! colour path) and `SetMode()`. The MasterMouse, MM711 and keyboard
+//! protocols of the same vendor send the same bytes as their "save
+//! profile" command, so whether this controller persists anything on them
+//! is unverified. bootrgb sends `50 55` only in [`Device::set_mode`] (an
+//! explicit user action, where OpenRGB's `SetMode()` needs it to apply the
+//! mode), never in [`Device::set_colors`] (the boot path). All of this
+//! controller's modes carry `MODE_FLAG_AUTOMATIC_SAVE`, so `bootrgb apply`
+//! without `--force` leaves a configured mode alone, `set-mode` needs
+//! `--force` and the GUI writes it at most every two seconds. Whether the
+//! colours end an effect without `50 55` is unverified on hardware.
+//!
+//! Colours end effects: after a mode (or zone mode) the next
+//! [`Device::set_colors`] repeats the direct path's first-call setup, so it
+//! sends what the first call on a freshly detected device sends.
 //!
 //! # Not ported
 //!
@@ -59,8 +85,8 @@
 //!   thread; a one-shot boot tool cannot keep that up. The controller's
 //!   per-LED "Custom" mode (colours held by the controller, not saved)
 //!   is used instead.
-//! - Effect modes, multilayer and overlay configuration, Gen 2 port
-//!   generation switching and sub-port remapping, flash saves.
+//! - Overlay configuration, Gen 2 port generation switching and sub-port
+//!   remapping, flash saves.
 
 mod argb;
 mod argb_gen2_a1;
@@ -78,6 +104,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 /// Cooler Master's USB vendor id.
@@ -615,6 +642,44 @@ pub(crate) fn run_steps(io: &mut dyn Transport, steps: &[Step]) -> Result<(), Er
     Ok(())
 }
 
+/// Device state a mode plan may depend on (what OpenRGB's controllers keep
+/// in member variables).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModeState {
+    /// The direct path ran since the device was opened or since the last
+    /// effect mode: the device is in its direct/software state.
+    pub direct: bool,
+    /// The direct path ran at least once since the device was opened.
+    pub colors_sent: bool,
+}
+
+/// What [`Protocol::mode_plan`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModePlan {
+    pub steps: Vec<Step>,
+    /// Whether the device is on the direct path afterwards, so the next
+    /// [`Protocol::plan`] call needs no first-call setup.
+    pub direct: bool,
+}
+
+impl ModePlan {
+    /// An effect mode: the direct path needs its setup again afterwards.
+    pub(crate) fn effect(steps: Vec<Step>) -> ModePlan {
+        ModePlan {
+            steps,
+            direct: false,
+        }
+    }
+
+    /// The direct path.
+    pub(crate) fn direct(steps: Vec<Step>) -> ModePlan {
+        ModePlan {
+            steps,
+            direct: true,
+        }
+    }
+}
+
 /// A family's packet builder.
 pub(crate) trait Protocol: Send {
     /// What to send for `colors` (one per LED, zones in order). `first` is
@@ -626,6 +691,55 @@ pub(crate) trait Protocol: Send {
         let _ = (zone, leds);
         Err(Error::unsupported("zone cannot be resized"))
     }
+
+    /// OpenRGB's device modes; empty when the family has none.
+    fn modes(&self) -> Vec<ModeInfo> {
+        Vec::new()
+    }
+
+    /// What to send for `mode` (one of [`Protocol::modes`]) with checked
+    /// `settings`; `colors` are the per-LED colours of all zones.
+    fn mode_plan(
+        &self,
+        zones: &[ZoneInfo],
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+        state: ModeState,
+    ) -> ModePlan {
+        let _ = (mode, settings, state);
+        ModePlan::direct(self.plan(zones, colors, true))
+    }
+
+    /// OpenRGB's zone-specific modes of `zone`.
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        let _ = zone;
+        Vec::new()
+    }
+
+    /// What to send for zone mode `mode` of `zone`.
+    fn zone_mode_plan(&self, zone: usize, mode: &ModeInfo, settings: &ModeSettings) -> Vec<Step> {
+        let _ = (zone, mode, settings);
+        Vec::new()
+    }
+}
+
+/// The first mode colour, black when there is none (OpenRGB's `colors[0]`
+/// of a mode, or 0).
+pub(crate) fn mode_color(settings: &ModeSettings, index: usize) -> Rgb {
+    settings.colors.get(index).copied().unwrap_or(Rgb::BLACK)
+}
+
+/// `value` as the protocol byte (OpenRGB casts to `unsigned char`).
+pub(crate) fn byte(value: u32) -> u8 {
+    (value & 0xFF) as u8
+}
+
+/// OpenRGB's `applyBrightness()` of the MasterMouse controllers: every
+/// channel scaled by `brightness / 255`.
+pub(crate) fn apply_brightness(color: Rgb, brightness: u32) -> Rgb {
+    let scale = |channel: u8| (u32::from(channel) * brightness / 0xFF).min(0xFF) as u8;
+    Rgb::new(scale(color.r), scale(color.g), scale(color.b))
 }
 
 struct CoolerMasterDevice {
@@ -633,6 +747,16 @@ struct CoolerMasterDevice {
     io: Box<dyn Transport>,
     protocol: Box<dyn Protocol>,
     opened: bool,
+    colors_sent: bool,
+}
+
+impl CoolerMasterDevice {
+    fn mode_at(modes: Vec<ModeInfo>, index: usize) -> Result<ModeInfo, Error> {
+        modes
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))
+    }
 }
 
 impl Device for CoolerMasterDevice {
@@ -645,12 +769,61 @@ impl Device for CoolerMasterDevice {
         let steps = self.protocol.plan(&self.info.zones, colors, !self.opened);
         run_steps(self.io.as_mut(), &steps)?;
         self.opened = true;
+        self.colors_sent = true;
         Ok(())
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         resize_info(&mut self.info, zone, leds)?;
         self.protocol.resize(zone, leds)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.protocol.modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = Self::mode_at(self.protocol.modes(), index)?;
+        if settings.color_mode == ColorMode::PerLed {
+            check_color_count(&self.info, colors)?;
+        }
+
+        let state = ModeState {
+            direct: self.opened,
+            colors_sent: self.colors_sent,
+        };
+        let plan = self
+            .protocol
+            .mode_plan(&self.info.zones, &mode, settings, colors, state);
+        // Until the plan ran completely, the device state is unknown: the
+        // next direct update repeats its setup.
+        self.opened = false;
+        run_steps(self.io.as_mut(), &plan.steps)?;
+        self.opened = plan.direct;
+        self.colors_sent |= plan.direct;
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        self.protocol.zone_modes(zone)
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = Self::mode_at(self.protocol.zone_modes(zone), index)?;
+        let steps = self.protocol.zone_mode_plan(zone, &mode, settings);
+        self.opened = false;
+        run_steps(self.io.as_mut(), &steps)
     }
 }
 
@@ -768,7 +941,7 @@ fn describe(
         Family::Argb => (
             usb_name(node, registration.name),
             argb::argb_zones(),
-            Box::new(argb::ArgbProtocol),
+            Box::new(argb::ArgbProtocol::new(&node.serial)),
         ),
         Family::SmallArgb => (
             usb_name(node, registration.name),
@@ -906,6 +1079,7 @@ impl Driver for CoolerMasterDriver {
                     io: Box::new(io),
                     protocol,
                     opened: false,
+                    colors_sent: false,
                 })
             };
 
@@ -1127,6 +1301,140 @@ pub(crate) mod tests {
         assert!(resize_info(&mut info, 9, 1).is_err());
     }
 
+    /// A device of `registration`'s family on a recording transport; `None`
+    /// for the families that have their own device type or no controller.
+    fn family_device(registration: &Registration) -> Option<(CoolerMasterDevice, Recorder)> {
+        let node = node(
+            registration.product_id,
+            registration.interface,
+            registration.usage.unwrap_or((0, 0)),
+            "",
+        );
+        let (name, zones, protocol) = describe(registration.family, registration, &node)?;
+        let recorder = Recorder::default();
+        let device = CoolerMasterDevice {
+            info: DeviceInfo {
+                id: "x".into(),
+                name,
+                vendor: VENDOR.into(),
+                kind: registration.family.kind(),
+                location: String::new(),
+                driver: String::new(),
+                zones,
+            },
+            io: Box::new(recorder.clone()),
+            protocol,
+            opened: false,
+            colors_sent: false,
+        };
+
+        Some((device, recorder))
+    }
+
+    /// Distinct colours for every LED of `device`.
+    fn palette(device: &CoolerMasterDevice) -> Vec<Rgb> {
+        (0..device.info().led_count())
+            .map(|led| Rgb::new(led as u8 | 1, (led * 3) as u8, 0x40))
+            .collect()
+    }
+
+    /// What the first `set_colors` call of a freshly detected device sends.
+    fn fresh_traffic(registration: &Registration, colors: &[Rgb]) -> Vec<Vec<u8>> {
+        let (mut device, recorder) = family_device(registration).unwrap();
+        device.set_colors(colors).unwrap();
+        let writes = recorder.writes.lock().unwrap().clone();
+        writes
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let mut checked = 0;
+
+        for registration in &REGISTRATIONS {
+            let Some((device, _)) = family_device(registration) else {
+                continue;
+            };
+            let colors = palette(&device);
+            let expected = fresh_traffic(registration, &colors);
+            let modes = device.modes();
+
+            for (index, mode) in modes.iter().enumerate() {
+                // The colour path itself is not an effect
+                // ("Custom" is the old ARGB firmware's name for Direct)
+                let colour_path = mode.name == "Direct"
+                    || (matches!(registration.family, Family::Rgb | Family::Argb)
+                        && mode.name == "Custom");
+                if colour_path {
+                    continue;
+                }
+                let settings = mode.settings(&crate::mode::ModeChoice::new(&mode.name));
+
+                // Once with the device already on the colour path, once as
+                // the first thing the device object does
+                for colours_first in [true, false] {
+                    let (mut device, recorder) = family_device(registration).unwrap();
+                    if colours_first {
+                        device.set_colors(&colors).unwrap();
+                    }
+                    device.set_mode(index, &settings, &colors).unwrap();
+                    recorder.writes.lock().unwrap().clear();
+
+                    device.set_colors(&colors).unwrap();
+                    assert_eq!(
+                        *recorder.writes.lock().unwrap(),
+                        expected,
+                        "{} / {} (colours first: {colours_first})",
+                        registration.name,
+                        mode.name
+                    );
+                }
+                checked += 1;
+            }
+        }
+
+        assert!(checked > 100, "{checked} modes checked");
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_ends_the_effect() {
+        let registration = REGISTRATIONS
+            .iter()
+            .find(|registration| registration.family == Family::Argb)
+            .unwrap();
+        let (device, _) = family_device(registration).unwrap();
+        let colors = palette(&device);
+        let expected = fresh_traffic(registration, &colors);
+        let mut checked = 0;
+
+        for zone in 0..device.info().zones.len() {
+            for (index, mode) in device.zone_modes(zone).iter().enumerate() {
+                let settings = mode.settings(&crate::mode::ModeChoice::new(&mode.name));
+                let own = zone_colors(&device.info().zones, &colors, zone).to_vec();
+
+                for colours_first in [true, false] {
+                    let (mut device, recorder) = family_device(registration).unwrap();
+                    if colours_first {
+                        device.set_colors(&colors).unwrap();
+                    }
+                    device.set_zone_mode(zone, index, &settings, &own).unwrap();
+                    recorder.writes.lock().unwrap().clear();
+
+                    device.set_colors(&colors).unwrap();
+                    assert_eq!(
+                        *recorder.writes.lock().unwrap(),
+                        expected,
+                        "zone {zone} / {} (colours first: {colours_first})",
+                        mode.name
+                    );
+                }
+                checked += 1;
+            }
+        }
+
+        // Four addressable headers with ten modes, the RGB header with five
+        assert_eq!(checked, 4 * 10 + 5);
+    }
+
     #[test]
     fn device_runs_setup_once() {
         let recorder = Recorder::default();
@@ -1143,6 +1451,7 @@ pub(crate) mod tests {
             io: Box::new(recorder.clone()),
             protocol: Box::new(simple::Mm712Protocol),
             opened: false,
+            colors_sent: false,
         };
 
         device.set_colors(&[Rgb::new(1, 2, 3)]).unwrap();

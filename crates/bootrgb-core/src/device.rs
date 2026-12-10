@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 
 /// A 24-bit colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -267,6 +268,14 @@ pub trait Device: Send {
     /// LED, zones concatenated in order. Callers pass exactly
     /// `info().led_count()` colours ([`crate::config::apply`] guarantees
     /// that). Must not save anything to the device's flash.
+    ///
+    /// Contract: afterwards the device shows exactly these colours, as on a
+    /// freshly detected device. A hardware effect that [`Device::set_mode`]
+    /// or [`Device::set_zone_mode`] started (on the whole device or on any
+    /// zone) ends; front ends rely on this to switch from an effect back to
+    /// plain colours and to switch the lighting off with black. A driver
+    /// that has to leave a mode for this sends what OpenRGB sends to enter
+    /// its direct/static mode, and only that.
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error>;
 
     /// Changes the LED count of a resizable zone and updates `info()`.
@@ -323,6 +332,70 @@ pub trait Device: Send {
     fn detect_led_counts(&mut self) -> Result<Vec<Option<usize>>, Error> {
         Err(Error::unsupported(format!(
             "{} cannot report its LED counts",
+            self.info().name
+        )))
+    }
+
+    /// The lighting modes the firmware runs by itself, ported from the
+    /// OpenRGB controller with the same names, order, values, flags and
+    /// ranges (see ARCHITECTURE.md, "Lighting modes"). Empty when the
+    /// driver has none; the device then only shows colours through
+    /// [`Device::set_colors`]. Never touches the hardware: built from
+    /// tables and from what detection already read.
+    fn modes(&self) -> Vec<ModeInfo> {
+        Vec::new()
+    }
+
+    /// Runs mode `index` of [`Device::modes`] on the whole device with
+    /// `settings`, which [`ModeInfo::settings`] has checked against that
+    /// mode. `colors` holds one colour per LED, zones concatenated as for
+    /// [`Device::set_colors`]; modes whose colour mode is
+    /// [`crate::mode::ColorMode::PerLed`] show them, others ignore them. Sends what
+    /// OpenRGB's `DeviceUpdateMode` (plus `DeviceUpdateLEDs` for per-LED
+    /// colours) sends, never a save-to-flash command. When the configuration
+    /// sets no mode colours, the callers in this crate take
+    /// `settings.colors` from the configured colours
+    /// ([`ModeInfo::seed_choice`]), not from OpenRGB's black. The mode keeps running until the next
+    /// `set_mode` or [`Device::set_colors`] call; while a mode is
+    /// configured, front ends send colour changes through this method,
+    /// because [`Device::set_colors`] ends the mode (see its contract).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let _ = (index, settings, colors);
+        Err(Error::unsupported(format!(
+            "{} has no lighting modes",
+            self.info().name
+        )))
+    }
+
+    /// Modes zone `zone` can run on its own (OpenRGB's zone-specific
+    /// modes); empty for most devices. A zone mode overrides the device
+    /// mode for that zone unless the device mode has
+    /// [`crate::mode::ModeFlags::REQUIRES_ENTIRE_DEVICE`].
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        let _ = zone;
+        Vec::new()
+    }
+
+    /// Runs mode `index` of [`Device::zone_modes`] on zone `zone` (OpenRGB's
+    /// `DeviceUpdateZoneMode`); `colors` holds that zone's per-LED colours.
+    /// Callers run the device mode first, then the zone modes. Like a
+    /// device mode, a zone mode ends with the next [`Device::set_colors`]
+    /// call.
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let _ = (index, settings, colors);
+        Err(Error::unsupported(format!(
+            "{}: zone {zone} has no lighting modes of its own",
             self.info().name
         )))
     }

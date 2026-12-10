@@ -36,7 +36,16 @@
 //! reports of up to eight lamps each (lamp ids are the LED indices, colours
 //! `r g b 255`, the last report carries the "update complete" flag). No
 //! pacing is added (OpenRGB does not honour `MinUpdateInterval` either).
-//! Nothing is stored in the device; "Autonomous" mode is not used.
+//! Nothing is stored in the device.
+//!
+//! Lighting modes (`RGBController_HIDLampArray`): the two modes of OpenRGB,
+//! the same for every device and in its order. "Direct" (value 0, per-LED
+//! colours) is the colour update above (`DeviceUpdateMode` sends the control
+//! report with AutonomousMode = 0, then the lamp updates follow). "Autonomous"
+//! (value 1, no parameters) sends the control report with AutonomousMode = 1,
+//! which hands the lamps back to the device's own effects; the LampArray
+//! specification keeps this state only while the device is powered, nothing
+//! is written to flash. Neither mode has OpenRGB's save flags.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,6 +56,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const PAGE_LAMP_ARRAY: u16 = 0x59;
@@ -69,6 +79,9 @@ const LAMP_ATTRIBUTES_LEN: usize = 28;
 const LAMP_KEY_OFFSET: usize = LAMP_ATTRIBUTES_LEN - 1;
 /// OpenRGB reads lamp responses into a 65-byte buffer.
 const LAMP_RESPONSE_BUFFER: usize = 65;
+
+const MODE_DIRECT: u32 = 0;
+const MODE_AUTONOMOUS: u32 = 1;
 
 /// Lamps per `LampMultiUpdate` report.
 const LAMPS_PER_UPDATE: usize = 8;
@@ -324,6 +337,22 @@ fn write_colors(port: &mut dyn Port, ids: &ReportIds, colors: &[Rgb]) -> io::Res
     }
 
     Ok(())
+}
+
+/// Hands the lamps back to the device's own effects (OpenRGB's "Autonomous"
+/// mode, `SetLampArrayControlReport(true)`).
+fn write_autonomous(port: &mut dyn Port, ids: &ReportIds) -> io::Result<()> {
+    port.send_feature(&control_report(ids.control, true))
+        .map(|_| ())
+}
+
+/// The two modes of `RGBController_HIDLampArray`, the same for every
+/// device: "Direct" (value 0) and "Autonomous" (value 1).
+fn lamp_array_modes() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+        ModeInfo::new("Autonomous", MODE_AUTONOMOUS),
+    ]
 }
 
 /// What the device is, from the LampArray kind: the device kind and the
@@ -742,15 +771,15 @@ fn lamp_array_id(node: &HidDeviceInfo) -> String {
 }
 
 /// A detected LampArray device.
-pub struct LampArrayDevice {
+pub struct LampArrayDevice<P = HidDevice> {
     info: DeviceInfo,
-    port: HidDevice,
+    port: P,
     ids: ReportIds,
     /// HID keyboard usage of each lamp's key.
     keys: Vec<u8>,
 }
 
-impl LampArrayDevice {
+impl<P> LampArrayDevice<P> {
     /// The LED names OpenRGB shows (`"Key: A"`, ...), one per lamp; empty
     /// for lamps that are not keys.
     pub fn led_names(&self) -> Vec<&'static str> {
@@ -758,7 +787,7 @@ impl LampArrayDevice {
     }
 }
 
-impl Device for LampArrayDevice {
+impl<P: Port + Send> Device for LampArrayDevice<P> {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -776,12 +805,40 @@ impl Device for LampArrayDevice {
         write_colors(&mut self.port, &self.ids, colors)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        lamp_array_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = lamp_array_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        write_autonomous(&mut self.port, &self.ids).map_err(|err| {
+            Error::io(
+                format!("setting mode {} on {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeFlags};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -1062,6 +1119,84 @@ mod tests {
             .sent
             .iter()
             .all(|report| report[0] == 4 || report[0] == 6));
+    }
+
+    #[test]
+    fn the_modes_are_direct_and_autonomous() {
+        let modes = lamp_array_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Direct", 0));
+        assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Autonomous", 1));
+        assert_eq!(modes[1].flags, ModeFlags::NONE);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::None);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn autonomous_sends_one_control_report_and_nothing_else() {
+        let mut fake = Fake::default();
+        write_autonomous(&mut fake, &IDS).unwrap();
+        assert_eq!(fake.sent, vec![vec![6, 1]]);
+
+        let mut fake = Fake {
+            fail_send_at: Some(0),
+            ..Fake::default()
+        };
+        assert!(write_autonomous(&mut fake, &IDS).is_err());
+    }
+
+    fn lamp_array_device(lamps: usize) -> LampArrayDevice<Fake> {
+        LampArrayDevice {
+            info: DeviceInfo {
+                id: "hid:test#lamparray".into(),
+                name: "Lamp test".into(),
+                vendor: "Test".into(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: "hid_lamp_array".into(),
+                zones: vec![ZoneInfo::fixed("Keyboard", lamps)],
+            },
+            port: Fake::default(),
+            ids: IDS,
+            keys: vec![0; lamps],
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(4, 5, 6); 10];
+        let mut fresh = lamp_array_device(10);
+        fresh.set_colors(&colors).unwrap();
+
+        // "Autonomous" hands the lamps to the device's own effects; the
+        // colour path takes the lamps back with AutonomousMode = 0 first
+        let mut device = lamp_array_device(10);
+        let modes = device.modes();
+        let autonomous = find_mode(&modes, "Autonomous").unwrap();
+        let settings = modes[autonomous].defaults.clone();
+
+        device.set_mode(autonomous, &settings, &colors).unwrap();
+        assert_eq!(device.port.sent, vec![vec![6, 1]]);
+
+        device.port.sent.clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.port.sent, fresh.port.sent);
+        assert_eq!(device.port.sent[0], vec![6, 0]);
+    }
+
+    #[test]
+    fn direct_mode_behaves_like_set_colors() {
+        let colors = vec![Rgb::new(4, 5, 6); 10];
+        let mut fresh = lamp_array_device(10);
+        fresh.set_colors(&colors).unwrap();
+
+        let mut device = lamp_array_device(10);
+        let settings = device.modes()[0].defaults.clone();
+        device.set_mode(0, &settings, &colors).unwrap();
+        assert_eq!(device.port.sent, fresh.port.sent);
     }
 
     #[test]

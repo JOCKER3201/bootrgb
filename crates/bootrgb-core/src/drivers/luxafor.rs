@@ -18,9 +18,16 @@
 //! Two single-colour-per-LED zones, `Flag` (LEDs 1-3) and `Rear` (LEDs 4-6).
 //! `set_colors` uses OpenRGB's Direct mode: one 9 byte output report
 //! (report id 0) per LED, `00 01 <led> <r> <g> <b> 64 00 00`. The Flag
-//! cannot store colours, so nothing is saved. OpenRGB's pattern modes
-//! (traffic lights, police, ...) are built-in effects and are not ported;
-//! bootrgb only sets colours.
+//! cannot store colours, so nothing is saved.
+//!
+//! # Modes
+//!
+//! The nine modes of OpenRGB's `RGBController_Luxafor`: Direct and the
+//! eight built-in patterns ("Traffic Lights", "Pattern 2" to "Pattern 8",
+//! "Police"). A pattern is one report, `00 06 <pattern> ff 00 00 00 00 00`;
+//! OpenRGB's value is `6 + (pattern << 8)`. OpenRGB's Fade, Strobe and Wave
+//! modes are commented out in the controller and are not offered. The Flag
+//! does not support saving, and no mode is saved.
 
 use std::collections::HashMap;
 use std::io;
@@ -30,6 +37,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "luxafor";
@@ -40,6 +48,18 @@ const LUXAFOR_VID: u16 = 0x04D8;
 const FLAG_PID: u16 = 0xF372;
 
 const MODE_DIRECT: u8 = 1;
+const MODE_PATTERN: u8 = 6;
+/// OpenRGB's mode values of the patterns: `MODE_PATTERN + (pattern << 8)`.
+const PATTERN_MODES: [(&str, u32); 8] = [
+    ("Traffic Lights", MODE_PATTERN as u32 + (1 << 8)),
+    ("Pattern 2", MODE_PATTERN as u32 + (2 << 8)),
+    ("Pattern 3", MODE_PATTERN as u32 + (3 << 8)),
+    ("Pattern 4", MODE_PATTERN as u32 + (4 << 8)),
+    ("Police", MODE_PATTERN as u32 + (5 << 8)),
+    ("Pattern 6", MODE_PATTERN as u32 + (6 << 8)),
+    ("Pattern 7", MODE_PATTERN as u32 + (7 << 8)),
+    ("Pattern 8", MODE_PATTERN as u32 + (8 << 8)),
+];
 /// The first LED index; the Flag counts from 1.
 const LED_FIRST: u8 = 1;
 const ZONES: [(&str, usize); 2] = [("Flag", 3), ("Rear", 3)];
@@ -63,6 +83,21 @@ fn direct_report(led: u8, color: Rgb) -> [u8; 9] {
         0,
         0,
     ]
+}
+
+/// The report that starts built-in pattern `pattern` (1 to 8).
+fn pattern_report(pattern: u8) -> [u8; 9] {
+    [0x00, MODE_PATTERN, pattern, 255, 0, 0, 0, 0, 0]
+}
+
+fn mode_list() -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Direct", MODE_DIRECT as u32).with_per_led_colors()];
+    modes.extend(
+        PATTERN_MODES
+            .iter()
+            .map(|(name, value)| ModeInfo::new(*name, *value)),
+    );
+    modes
 }
 
 trait Port: Send {
@@ -102,6 +137,31 @@ impl<P: Port> Device for LuxaforDevice<P> {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no such mode", self.info.name)))?;
+
+        if mode.value == MODE_DIRECT as u32 {
+            return self.set_colors(colors);
+        }
+
+        let report = pattern_report((mode.value >> 8) as u8);
+        self.port
+            .write(&report)
+            .map_err(|err| Error::io("luxafor: write failed", err))
     }
 }
 
@@ -199,6 +259,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -236,6 +297,80 @@ mod tests {
             direct_report(3, Rgb::new(10, 20, 30)),
             [0x00, 1, 3, 10, 20, 30, 100, 0, 0]
         );
+    }
+
+    fn device() -> LuxaforDevice<Mock> {
+        LuxaforDevice {
+            info: device_info(&node("/dev/hidraw9", ""), "id".into()),
+            port: Mock::default(),
+        }
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let dev = device();
+        let modes = dev.modes();
+        assert!(check_modes(&modes).is_empty());
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Traffic Lights",
+                "Pattern 2",
+                "Pattern 3",
+                "Pattern 4",
+                "Police",
+                "Pattern 6",
+                "Pattern 7",
+                "Pattern 8"
+            ]
+        );
+        assert_eq!(modes[0].value, 1);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].value, 0x0106);
+        assert_eq!(modes[5].value, 0x0506);
+        assert_eq!(modes[8].value, 0x0806);
+        assert!(modes[1..].iter().all(|mode| mode.flags == ModeFlags::NONE));
+    }
+
+    #[test]
+    fn pattern_mode_sends_one_report() {
+        let mut dev = device();
+        let modes = dev.modes();
+        let settings = modes[5].settings(&ModeChoice::new("Police"));
+        dev.set_mode(5, &settings, &[Rgb::BLACK; 6]).unwrap();
+        assert_eq!(dev.port.writes, [vec![0x00, 6, 5, 255, 0, 0, 0, 0, 0]]);
+        assert!(dev.set_mode(9, &settings, &[Rgb::BLACK; 6]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_pattern() {
+        let colors: Vec<Rgb> = (1..=6).map(|v| Rgb::new(v, 2 * v, 3)).collect();
+        let mut fresh = device();
+        fresh.set_colors(&colors).unwrap();
+
+        let mut dev = device();
+        let modes = dev.modes();
+        let settings = modes[5].settings(&ModeChoice::new("Police"));
+        dev.set_mode(5, &settings, &colors).unwrap();
+        dev.port.writes.clear();
+        dev.set_colors(&colors).unwrap();
+
+        // The Direct reports (solid colour, command 1) replace the pattern
+        assert_eq!(dev.port.writes, fresh.port.writes);
+        assert!(dev.port.writes.iter().all(|write| write[1] == MODE_DIRECT));
+    }
+
+    #[test]
+    fn direct_mode_writes_each_led() {
+        let mut dev = device();
+        let modes = dev.modes();
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        let colors: Vec<Rgb> = (1..=6).map(|v| Rgb::new(v, 0, 0)).collect();
+        dev.set_mode(0, &settings, &colors).unwrap();
+        assert_eq!(dev.port.writes.len(), 6);
+        assert_eq!(dev.port.writes[2], vec![0, 1, 3, 3, 0, 0, 100, 0, 0]);
     }
 
     #[test]

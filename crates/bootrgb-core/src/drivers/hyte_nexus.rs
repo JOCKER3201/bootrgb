@@ -56,6 +56,13 @@
 //! device falls back to its own lighting when frames stop, so a background
 //! thread repeats OpenRGB's keepalive (a device info query every 2.5 s) once
 //! colours were set and until the device is dropped. Nothing is saved.
+//!
+//! # Modes
+//!
+//! OpenRGB's `RGBController_HYTENexus` has exactly one mode, "Direct" (value
+//! 0, per-LED colours), and `DeviceUpdateMode()` sends the colours, so
+//! `set_mode` is `set_colors`. The devices' own lighting effects are not
+//! reachable through the protocol OpenRGB implements.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -71,6 +78,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const HYTE_VID: u16 = 0x3402;
@@ -701,11 +709,37 @@ impl Device for HyteDevice {
         self.start_keepalive();
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_modes()
+    }
+
+    /// OpenRGB `DeviceUpdateMode()`: the only mode streams the colours.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// OpenRGB `RGBController_HYTENexus` constructor: "Direct" only.
+fn direct_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
     use std::collections::VecDeque;
 
     /// A port that answers queries from a script and records writes.
@@ -977,9 +1011,20 @@ mod tests {
         assert_eq!(device.info().led_count(), 6);
         assert!(device.set_colors(&[Rgb::WHITE; 5]).is_err());
         device.set_colors(&[Rgb::new(9, 8, 7); 6]).unwrap();
+        // Direct mode streams the same frames again.
+        let modes = device.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        device
+            .set_mode(0, &settings, &[Rgb::new(9, 8, 7); 6])
+            .unwrap();
+        assert!(device.set_mode(1, &settings, &[Rgb::WHITE; 6]).is_err());
 
         let sent = written.lock().unwrap();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[3..], sent[..3]);
         assert_eq!(sent[0].len(), 7 + 18);
         assert_eq!(&sent[0][7..10], &[8, 9, 7]);
         assert_eq!(sent[1].len(), 7);

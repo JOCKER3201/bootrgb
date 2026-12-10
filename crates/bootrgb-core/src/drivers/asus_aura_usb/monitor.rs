@@ -2,9 +2,9 @@
 //! `RGBController_AuraMonitor`): Strix XG27AQ, XG27AQM, XG279Q, XG27W,
 //! XG32VC, PG32UQ.
 //!
-//! One "Backlight" zone of 3 LEDs; the device has no modes. Detection sends
-//! nothing. Colours, all as 8-byte feature reports `[0x03, 0x02, 0xA1,
-//! 0x80, register, value, 0, 0]`:
+//! One "Backlight" zone of 3 LEDs; the only mode is OpenRGB's "Direct" (the
+//! colours below). Detection sends nothing. Colours, all as 8-byte feature
+//! reports `[0x03, 0x02, 0xA1, 0x80, register, value, 0, 0]`:
 //! 1. PG32UQ and XG32VC only: registers 0x20 and 0x30 with value 0
 //!    (`BeginUpdate`);
 //! 2. per LED: registers `base + 3 * led` (red), `+ 1` (blue), `+ 2`
@@ -16,9 +16,13 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
-use super::{detect_nodes, device_info, import_hid, open, pu, send_feature, Entry, Transport};
+use super::{
+    detect_nodes, device_info, direct_only_modes, import_hid, no_such_mode, open, pu, send_feature,
+    Entry, Transport,
+};
 
 const NAME: &str = "asus_aura_usb_monitor";
 const LEDS: usize = 3;
@@ -86,6 +90,23 @@ impl<T: Transport> Device for Monitor<T> {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_only_modes(0)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(no_such_mode(index));
+        }
+
+        self.set_colors(colors)
     }
 }
 

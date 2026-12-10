@@ -40,6 +40,14 @@
 //! (OpenRGB flags that controller `MODE_FLAG_AUTOMATIC_SAVE`); there is no
 //! volatile path for it in the protocol, see [`mouse`]. The keyboards and
 //! the X12 are volatile.
+//!
+//! # Lighting modes
+//!
+//! All three families port OpenRGB's mode lists (keyboard: Direct and nine
+//! hardware effects; X20: five effects, all `AUTOMATIC_SAVE`; X12: Direct and
+//! Off); the per-family module documents the packets. No family has zone
+//! modes, and `MODE_FLAG_MANUAL_SAVE` and the keyboard's "save mode" report
+//! are not ported.
 
 pub mod keyboard;
 pub mod mouse;

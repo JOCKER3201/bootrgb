@@ -25,6 +25,18 @@
 //! activates its "Direct" mode, so the module stops animating; after that
 //! only the direct colour registers are written. Nothing is saved to the
 //! module.
+//!
+//! # Lighting modes
+//!
+//! The thirteen modes of OpenRGB's `RGBController_Crucial` ("Direct", then
+//! "Shift" to "Static"), all with per-LED colours, no speed, brightness or
+//! direction. `set_mode` ports `DeviceUpdateMode`: "Direct" does what
+//! [`Device::set_colors`] does; every other mode loads the eight effect
+//! colours (per-LED colour mode) and then selects the effect with the fixed
+//! speed byte 0x10. OpenRGB's `DeviceUpdateLEDs` for the effect modes would
+//! send the same effect colours again (and the static effect once more), so
+//! it is not repeated. OpenRGB marks none of these modes as saved to the
+//! module and sends no save command.
 
 use std::io;
 use std::thread::sleep;
@@ -35,6 +47,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
 
@@ -69,10 +82,37 @@ const REG_DIRECT_GREEN: u16 = 0x8340;
 const REG_DIRECT_BLUE: u16 = 0x8380;
 
 const MODE_STATIC: u8 = 0xCF;
+/// OpenRGB's value of the "Direct" mode, which is no effect of the module.
+const MODE_DIRECT: u32 = 0xFFFF;
 const EFFECT_SPEED: u8 = 0x10;
 const COMMIT_EFFECT_COLOR: u8 = 0x01;
 const COMMIT_EFFECT_MODE: u8 = 0x84;
 const COMMIT_REMAP: u8 = 0xF0;
+
+/// The modes of OpenRGB's `RGBController_Crucial`, in its order: name and
+/// value (`CRUCIAL_MODE_*`); all of them have per-LED colours.
+const MODES: [(&str, u32); 13] = [
+    ("Direct", MODE_DIRECT),
+    ("Shift", 0x1F),
+    ("Gradient Shift", 0x2F),
+    ("Fill", 0x3F),
+    ("Stack", 0x4F),
+    ("Double Stack", 0x5F),
+    ("Breathing", 0x6F),
+    ("Motion Point", 0x7F),
+    ("Inside Out", 0x8F),
+    ("Color Step", 0x9F),
+    ("Water Wave (Color Blending)", 0xAF),
+    ("Flashing", 0xBF),
+    ("Static", MODE_STATIC as u32),
+];
+
+fn mode_list() -> Vec<ModeInfo> {
+    MODES
+        .iter()
+        .map(|&(name, value)| ModeInfo::new(name, value).with_per_led_colors())
+        .collect()
+}
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(CrucialDram)]
@@ -256,7 +296,12 @@ fn remap(bus: &mut impl Port, dry_run: bool) -> io::Result<Remap> {
 
 /// Selects the static effect, as OpenRGB's `SetMode(CRUCIAL_MODE_STATIC)`.
 fn send_static_mode(bus: &mut impl Port, address: u8) -> io::Result<()> {
-    write_register(bus, address, REG_EFFECT_MODE, MODE_STATIC)?;
+    send_effect_mode(bus, address, MODE_STATIC)
+}
+
+/// Selects effect `mode` at the fixed speed (OpenRGB `SetMode`).
+fn send_effect_mode(bus: &mut impl Port, address: u8, mode: u8) -> io::Result<()> {
+    write_register(bus, address, REG_EFFECT_MODE, mode)?;
     write_register(bus, address, REG_EFFECT_ARG_4, 0x00)?;
     write_register(bus, address, REG_EFFECT_ARG_5, EFFECT_SPEED)?;
     write_register(bus, address, REG_EFFECT_COMMIT, COMMIT_EFFECT_MODE)
@@ -273,6 +318,35 @@ fn send_effect_color(bus: &mut impl Port, address: u8, led: usize, color: Rgb) -
     write_register(bus, address, REG_EFFECT_ARG_4, color.g)?;
     write_register(bus, address, REG_EFFECT_ARG_5, color.b)?;
     write_register(bus, address, REG_EFFECT_COMMIT, COMMIT_EFFECT_COLOR)
+}
+
+/// Loads the eight effect colours (OpenRGB `SetAllColorsEffect`).
+fn send_effect_colors(
+    bus: &mut impl Port,
+    address: u8,
+    colors: &[Rgb; LED_COUNT],
+) -> io::Result<()> {
+    for (led, &color) in colors.iter().enumerate() {
+        send_effect_color(bus, address, led, color)?;
+    }
+
+    Ok(())
+}
+
+/// OpenRGB `DeviceUpdateMode` for an effect mode (not "Direct"): the effect
+/// colours when the colour mode is per-LED, then the effect itself.
+fn send_mode(
+    bus: &mut impl Port,
+    address: u8,
+    mode: u8,
+    per_led: bool,
+    colors: &[Rgb; LED_COUNT],
+) -> io::Result<()> {
+    if per_led {
+        send_effect_colors(bus, address, colors)?;
+    }
+
+    send_effect_mode(bus, address, mode)
 }
 
 /// Writes the three direct colour planes, eight bytes each (OpenRGB
@@ -326,25 +400,85 @@ impl Device for CrucialDramDevice {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_colors(&mut *bus, colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(&(_, value)) = MODES.get(index) else {
+            return Err(Error::unsupported(format!("{NAME} has no mode {index}")));
+        };
+
+        if value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        // Every effect value fits a byte
+        let mode = u8::try_from(value).unwrap_or(MODE_STATIC);
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_mode(
+            &mut *bus,
+            mode,
+            settings.color_mode == ColorMode::PerLed,
+            colors,
+        )
+    }
+}
+
+impl CrucialDramDevice {
+    /// The colour path of `set_colors`: the first time (and after any other
+    /// effect) the static effect and the effect colours, then the direct
+    /// colour registers.
+    fn write_colors(&mut self, bus: &mut impl Port, colors: &[Rgb]) -> Result<(), Error> {
         let colors = padded(colors);
         let address = self.address;
-        let mut bus = smbus::lock(&self.bus);
 
         let result = (|| {
             if !self.in_static_mode {
-                send_static_mode(&mut *bus, address)?;
-
-                for (led, &color) in colors.iter().enumerate() {
-                    send_effect_color(&mut *bus, address, led, color)?;
-                }
+                send_static_mode(bus, address)?;
+                send_effect_colors(bus, address, &colors)?;
             }
 
-            send_direct_colors(&mut *bus, address, &colors)
+            send_direct_colors(bus, address, &colors)
         })();
 
         result.map_err(|err| Error::io(format!("writing the colours to 0x{address:02x}"), err))?;
 
         self.in_static_mode = true;
+        Ok(())
+    }
+
+    /// `DeviceUpdateMode` for an effect mode (not "Direct").
+    fn write_mode(
+        &mut self,
+        bus: &mut impl Port,
+        mode: u8,
+        per_led: bool,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let colors = padded(colors);
+        let address = self.address;
+
+        // Whatever runs now, the module no longer shows the static effect
+        // with the colours of the direct registers, unless that is the mode;
+        // the next `set_colors` selects the static effect again
+        self.in_static_mode = false;
+
+        send_mode(bus, address, mode, per_led, &colors)
+            .map_err(|err| Error::io(format!("setting the mode on 0x{address:02x}"), err))?;
+
+        self.in_static_mode = mode == MODE_STATIC;
         Ok(())
     }
 }
@@ -467,6 +601,7 @@ impl Driver for CrucialDram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use crate::openrgb;
     use std::collections::HashMap;
 
@@ -713,6 +848,122 @@ mod tests {
                 (0x82F0, 0x01)
             ]
         );
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 13);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[10].name, "Water Wave (Color Blending)");
+        assert_eq!(modes[12].name, "Static");
+        assert_eq!(modes[12].value, 0xCF);
+
+        for mode in &modes {
+            assert_eq!(mode.flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(mode.defaults.color_mode, ColorMode::PerLed);
+        }
+    }
+
+    #[test]
+    fn effect_mode_loads_colours_then_selects_the_effect() {
+        let colors = color_planes(3);
+        let mut sim = Sim::crucial(&[0x39]);
+        send_mode(&mut sim, 0x39, 0x6F, true, &colors).unwrap();
+
+        let writes: Vec<(u16, u8)> = sim.writes.iter().map(|w| (w.1, w.2[0])).collect();
+
+        // Eight effect colours of eight register writes each, then the mode
+        assert_eq!(writes.len(), 8 * 8 + 4);
+        assert_eq!(&writes[..8], &send_effect_writes(0, colors[0])[..]);
+        assert_eq!(&writes[56..64], &send_effect_writes(7, colors[7])[..]);
+        assert_eq!(
+            &writes[64..],
+            [
+                (0x820F, 0x6F),
+                (0x82EE, 0x00),
+                (0x82EF, 0x10),
+                (0x82F0, 0x84)
+            ]
+        );
+
+        // Without per-LED colours only the effect is selected
+        let mut sim = Sim::crucial(&[0x39]);
+        send_mode(&mut sim, 0x39, 0x1F, false, &colors).unwrap();
+        assert_eq!(sim.writes.len(), 4);
+        assert_eq!((sim.writes[0].1, sim.writes[0].2[0]), (0x820F, 0x1F));
+    }
+
+    /// A device on a bus that is never used: the register traffic goes
+    /// through a [`Sim`] instead.
+    fn test_device() -> CrucialDramDevice {
+        CrucialDramDevice {
+            info: DeviceInfo {
+                id: "test".into(),
+                name: NAME.into(),
+                vendor: "Crucial".into(),
+                kind: DeviceKind::Dram,
+                location: String::new(),
+                driver: "crucial".into(),
+                zones: vec![ZoneInfo::fixed("DRAM", LED_COUNT)],
+            },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(
+                Bus::open(std::path::Path::new("/dev/null"), false)
+                    .expect("/dev/null opens for reading and writing"),
+            )),
+            address: 0x39,
+            in_static_mode: false,
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3); LED_COUNT];
+
+        let mut fresh = Sim::crucial(&[0x39]);
+        test_device().write_colors(&mut fresh, &colors).unwrap();
+
+        // The first colours select the static effect and load its colours
+        assert_eq!(fresh.writes.len(), 4 + 8 * 8 + 3);
+
+        for (index, &(name, value)) in MODES.iter().enumerate().skip(1) {
+            let mut device = test_device();
+            let mode = u8::try_from(value).unwrap();
+            device
+                .write_mode(&mut Sim::crucial(&[0x39]), mode, true, &colors)
+                .unwrap();
+
+            let mut after = Sim::crucial(&[0x39]);
+            device.write_colors(&mut after, &colors).unwrap();
+
+            if mode == MODE_STATIC {
+                // The static effect is the colour path itself: only the
+                // direct registers follow
+                assert_eq!(
+                    after.writes,
+                    fresh.writes[fresh.writes.len() - 3..],
+                    "{index}"
+                );
+            } else {
+                assert_eq!(after.writes, fresh.writes, "{name}");
+            }
+        }
+    }
+
+    /// The register writes of one effect colour.
+    fn send_effect_writes(led: usize, color: Rgb) -> [(u16, u8); 8] {
+        [
+            (0x82E9, 1 << led),
+            (0x82EA, 0),
+            (0x82EB, 0),
+            (0x82EC, 0),
+            (0x82ED, color.r),
+            (0x82EE, color.g),
+            (0x82EF, color.b),
+            (0x82F0, 0x01),
+        ]
     }
 
     #[test]

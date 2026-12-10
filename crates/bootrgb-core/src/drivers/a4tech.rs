@@ -33,6 +33,11 @@
 //! OpenRGB's keyboard destructor sends the "release control" report so the
 //! keyboard returns to its own effects when OpenRGB exits. bootrgb must not
 //! do that after applying colours, so it never sends it.
+//!
+//! Lighting modes: every device has the single "Direct" mode (value 0x01,
+//! per-LED colours), the only one OpenRGB offers. Its `DeviceUpdateMode()`
+//! sends nothing, so `set_mode` does what [`Device::set_colors`] does. There
+//! are no hardware effects and nothing is saved.
 
 use std::io;
 
@@ -41,6 +46,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const A4TECH_VID: u16 = 0x09DA;
@@ -362,6 +368,15 @@ enum Layout {
     Mouse { leds: Vec<u8> },
 }
 
+/// `BLOODY_B820R_MODE_DIRECT` and `BLOODYMOUSE_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0x01;
+
+/// The mode list of OpenRGB's `RGBController_BloodyB820R` and
+/// `RGBController_BloodyMouse` constructors.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+}
+
 /// A detected A4Tech device.
 struct A4Device<T: FeatureSink> {
     info: DeviceInfo,
@@ -417,6 +432,27 @@ impl<T: FeatureSink> Device for A4Device<T> {
         })();
 
         result.map_err(|err| Error::io(context, err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= mode_list().len() {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        }
+
+        // Direct: DeviceUpdateMode() sends nothing; the colours are the update
+        self.set_colors(colors)
     }
 }
 
@@ -606,6 +642,7 @@ fn import_mouse(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Opti
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb;
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -845,6 +882,36 @@ mod tests {
 
         dev.set_colors(&[Rgb::BLACK; 15]).unwrap();
         assert_eq!(dev.sink.reports.len(), 4);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let dev = keyboard();
+        let modes = dev.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0x01);
+        assert_eq!(modes[0].flags, crate::ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(mouse(&MICE[0]).modes(), modes);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_colours() {
+        let mut keys = keyboard();
+        let settings = keys.modes()[0].settings(&Default::default());
+        keys.set_mode(0, &settings, &[Rgb::WHITE; 104]).unwrap();
+        // 2 control reports + 6 colour reports, like set_colors
+        assert_eq!(keys.sink.reports.len(), 8);
+        assert!(keys.set_mode(1, &settings, &[Rgb::WHITE; 104]).is_err());
+
+        let mut mice = mouse(&MICE[2]);
+        mice.set_mode(0, &settings, &[Rgb::new(9, 9, 9); 15])
+            .unwrap();
+        assert_eq!(mice.sink.reports.len(), 3);
+        assert_eq!(mice.sink.reports[2][3], 0x02);
     }
 
     #[test]

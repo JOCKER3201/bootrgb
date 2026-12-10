@@ -33,15 +33,40 @@
 //! `offset[led] + 128`, and `07 0E 01 02 ...` with blue at `offset[led]`,
 //! where the offsets are the key table of OpenRGB (`KEY_OFFSETS`).
 //!
+//! # Modes
+//!
+//! OpenRGB's five modes, in its order:
+//!
+//! | Mode | Value | Flags |
+//! |---|---|---|
+//! | Direct | 0 | per-LED colour |
+//! | Static | 0 | per-LED colour, automatic save |
+//! | Wave | 3 | speed 0x10 (slow) to 0x05 (fast), direction left/right, automatic save |
+//! | Ripple | 4 | automatic save |
+//! | Reactive | 1 | automatic save |
+//!
+//! `DeviceUpdateMode()` is OpenRGB's `SetMode`: the effect report of the
+//! protocol section with the mode, its direction (0 left, 1 right) and its
+//! speed (0 where the mode has none) and brightness 4, then 200 ms of
+//! silence. `Direct` then sends the direct colour reports, `Static` the
+//! profile colours (`DeviceUpdateLEDs()` -> `SetLEDs`): report `07 09 01
+//! <channel> ...` with the red (1), green (2) and blue (3) values of all keys
+//! at the key offsets, 10 ms apart, followed by the effect report again.
+//! `Wave`, `Ripple` and `Reactive` send no colours. Any mode other than
+//! `Direct` makes the next [`Device::set_colors`] send the effect report of
+//! the static effect again. `Arrow Flow` (0x02) is not an OpenRGB mode.
+//!
 //! # Persistence
 //!
 //! The direct colour reports do not touch the stored profile. The one-time
 //! effect report edits profile 1 (static, full brightness): OpenRGB sends
 //! the same report for its Direct mode, and for its "Static" mode, which it
 //! flags as automatically saved, so the keyboard may keep the static effect
-//! as profile 1's setting. The profile colour reports (`07 09 ...`), used by
-//! OpenRGB's Static mode, and the wave/ripple/reactive effects are not
-//! ported.
+//! as profile 1's setting. The profile colour reports (`07 09 ...`) of the
+//! `Static` mode and the effect reports of `Wave`, `Ripple` and `Reactive`
+//! also edit profile 1; OpenRGB flags all four modes
+//! `MODE_FLAG_AUTOMATIC_SAVE`, and so does bootrgb. There is no separate
+//! save command.
 
 use std::collections::HashSet;
 use std::io;
@@ -53,6 +78,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "thermaltake_poseidon_zrgb";
@@ -70,11 +96,21 @@ const LED_COUNT: usize = 104;
 
 const START: u8 = 0x07;
 const PACKET_SET_EFFECT: u8 = 0x02;
+const PACKET_SET_COLOR: u8 = 0x09;
 const PACKET_SET_DIRECT: u8 = 0x0E;
 const PROFILE_1: u8 = 0x01;
 const DIRECT_RED_GREEN: u8 = 0x01;
 const DIRECT_BLUE: u8 = 0x02;
 const MODE_STATIC: u8 = 0x00;
+const MODE_REACTIVE: u8 = 0x01;
+const MODE_WAVE: u8 = 0x03;
+const MODE_RIPPLE: u8 = 0x04;
+/// OpenRGB's `POSEIDONZ_COLOR_*`: the channel of a profile colour report.
+const COLOR_RED: u8 = 0x01;
+const COLOR_GREEN: u8 = 0x02;
+const COLOR_BLUE: u8 = 0x03;
+const SPEED_SLOW: u32 = 0x10;
+const SPEED_FAST: u32 = 0x05;
 const BRIGHTNESS_MAX: u8 = 0x04;
 /// OpenRGB's Direct mode leaves direction and speed at their defaults.
 const DIRECTION_DEFAULT: u8 = 0x00;
@@ -82,6 +118,7 @@ const SPEED_DEFAULT: u8 = 0x00;
 
 const MODE_DELAY: Duration = Duration::from_millis(200);
 const PACKET_DELAY: Duration = Duration::from_millis(5);
+const COLOR_DELAY: Duration = Duration::from_millis(10);
 
 #[rustfmt::skip]
 const KEY_NAMES: [&str; LED_COUNT] = [
@@ -147,6 +184,40 @@ fn control_report(direction: u8, mode: u8, brightness: u8, speed: u8) -> [u8; RE
     report
 }
 
+/// OpenRGB `SendColor`: one channel of the profile colours of all keys.
+fn color_report(channel: u8, values: &[u8]) -> [u8; REPORT_LEN] {
+    let mut report = [0u8; REPORT_LEN];
+
+    report[0x00] = START;
+    report[0x01] = PACKET_SET_COLOR;
+    report[0x02] = PROFILE_1;
+    report[0x03] = channel;
+
+    for (&value, &offset) in values.iter().zip(&KEY_OFFSETS) {
+        report[usize::from(offset)] = value;
+    }
+
+    report
+}
+
+/// The modes of OpenRGB's `RGBController_PoseidonZRGB`, in its order.
+fn poseidon_modes() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors(),
+        ModeInfo::new("Static", u32::from(MODE_STATIC))
+            .with_per_led_colors()
+            .with_flags(save),
+        ModeInfo::new("Wave", u32::from(MODE_WAVE))
+            .with_speed(SPEED_SLOW, SPEED_FAST, SPEED_FAST)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+            .with_flags(save),
+        ModeInfo::new("Ripple", u32::from(MODE_RIPPLE)).with_flags(save),
+        ModeInfo::new("Reactive", u32::from(MODE_REACTIVE)).with_flags(save),
+    ]
+}
+
 /// OpenRGB `SetLEDsDirect`: the red/green report and the blue report.
 fn direct_reports(colors: &[Rgb]) -> [[u8; REPORT_LEN]; 2] {
     let mut red_green = [0u8; REPORT_LEN];
@@ -189,6 +260,7 @@ struct PoseidonZ<P: Port> {
     in_direct_mode: bool,
     mode_delay: Duration,
     packet_delay: Duration,
+    color_delay: Duration,
 }
 
 impl<P: Port> PoseidonZ<P> {
@@ -199,6 +271,7 @@ impl<P: Port> PoseidonZ<P> {
             in_direct_mode: false,
             mode_delay: MODE_DELAY,
             packet_delay: PACKET_DELAY,
+            color_delay: COLOR_DELAY,
         }
     }
 
@@ -240,6 +313,71 @@ impl<P: Port> Device for PoseidonZ<P> {
         self.send(&red_green)?;
         thread::sleep(self.packet_delay);
         self.send(&blue)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        poseidon_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(mode) = poseidon_modes().get(index).cloned() else {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        };
+
+        if colors.len() != LED_COUNT {
+            return Err(Error::config(format!(
+                "{} takes {LED_COUNT} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        // OpenRGB's SetMode, then the colours of DeviceUpdateLEDs()
+        let direction = settings.direction.openrgb_value() as u8;
+        let mode_byte = mode.value as u8;
+        let speed = settings.speed as u8;
+        let control = control_report(direction, mode_byte, BRIGHTNESS_MAX, speed);
+
+        // The keyboard no longer shows the static effect of the direct path
+        // (cleared before the write: a failed write leaves it unknown)
+        self.in_direct_mode = false;
+        self.send(&control)?;
+        thread::sleep(self.mode_delay);
+
+        if mode.name == "Direct" {
+            let [red_green, blue] = direct_reports(colors);
+            self.send(&red_green)?;
+            thread::sleep(self.packet_delay);
+            self.send(&blue)?;
+            self.in_direct_mode = true;
+        } else if settings.color_mode == ColorMode::PerLed {
+            // OpenRGB SetLEDs: the three channels, then the effect again
+            let channels = [
+                (
+                    COLOR_RED,
+                    colors.iter().map(|color| color.r).collect::<Vec<u8>>(),
+                ),
+                (COLOR_GREEN, colors.iter().map(|color| color.g).collect()),
+                (COLOR_BLUE, colors.iter().map(|color| color.b).collect()),
+            ];
+
+            for (channel, values) in channels {
+                self.send(&color_report(channel, &values))?;
+                thread::sleep(self.color_delay);
+            }
+
+            self.send(&control)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -339,6 +477,7 @@ mod tests {
 
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, find_mode, ModeChoice};
 
     #[derive(Default)]
     struct Recorder(Vec<Vec<u8>>);
@@ -374,6 +513,7 @@ mod tests {
         let mut device = PoseidonZ::new(build_info(&node()), Recorder::default());
         device.mode_delay = Duration::ZERO;
         device.packet_delay = Duration::ZERO;
+        device.color_delay = Duration::ZERO;
         device
     }
 
@@ -490,6 +630,179 @@ mod tests {
         device.set_colors(&colors).unwrap();
         assert_eq!(device.port.0.len(), 5);
         assert_eq!(device.port.0[3][1], PACKET_SET_DIRECT);
+    }
+
+    /// `set_mode` with the named mode's initial settings, adjusted by `change`.
+    fn send_mode_with(
+        device: &mut PoseidonZ<Recorder>,
+        name: &str,
+        colors: &[Rgb],
+        change: impl FnOnce(&mut ModeSettings),
+    ) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut settings = modes[index].settings(&ModeChoice::new(name));
+        change(&mut settings);
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = poseidon_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names, ["Direct", "Static", "Wave", "Ripple", "Reactive"]);
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0, 0, 3, 4, 1]);
+
+        assert!(!modes[0].saves_automatically());
+        assert!(modes[1..].iter().all(ModeInfo::saves_automatically));
+        assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+        assert_eq!(modes[1].color_modes(), [ColorMode::PerLed]);
+
+        let wave = &modes[2];
+        assert!(wave.has_speed());
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (0x10, 0x05, 0x05)
+        );
+        assert_eq!(wave.directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(wave.defaults.direction, Direction::Left);
+        assert_eq!(wave.color_modes(), [ColorMode::None]);
+        assert!(modes[3].flags == ModeFlags::AUTOMATIC_SAVE);
+        assert!(modes[4].flags == ModeFlags::AUTOMATIC_SAVE);
+
+        assert!(device().zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn direct_mode_sends_the_effect_then_the_direct_colours() {
+        let colors = vec![Rgb::new(9, 8, 7); LED_COUNT];
+
+        let mut device = device();
+        send_mode_with(&mut device, "Direct", &colors, |_| {});
+
+        let mut reference = self::device();
+        reference.set_colors(&colors).unwrap();
+        assert_eq!(device.port.0, reference.port.0);
+
+        // Selecting Direct again repeats the effect report like OpenRGB's SetMode
+        send_mode_with(&mut device, "Direct", &colors, |_| {});
+        assert_eq!(device.port.0.len(), 6);
+        assert_eq!(device.port.0[3][1], PACKET_SET_EFFECT);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(9, 8, 7); LED_COUNT];
+        let mut fresh = device();
+        fresh.set_colors(&colors).unwrap();
+
+        // After any effect, and after the profile-editing Static mode, the
+        // next set_colors selects the static effect again and then sends
+        // the colours: the same traffic as on a fresh instance.
+        for name in ["Wave", "Ripple", "Reactive", "Static"] {
+            let mut device = device();
+            device.set_colors(&colors).unwrap();
+            send_mode_with(&mut device, name, &colors, |_| {});
+            let before = device.port.0.len();
+            device.set_colors(&colors).unwrap();
+            assert_eq!(device.port.0[before..], fresh.port.0, "{name}");
+            assert_eq!(device.port.0[before][1], PACKET_SET_EFFECT, "{name}");
+
+            // Direct is already selected: only the colours.
+            let before = device.port.0.len();
+            device.set_colors(&colors).unwrap();
+            assert_eq!(device.port.0.len(), before + 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn static_mode_edits_the_profile_colours() {
+        let mut colors = vec![Rgb::BLACK; LED_COUNT];
+        colors[0] = Rgb::new(0x11, 0x22, 0x33);
+        colors[103] = Rgb::new(0x44, 0x55, 0x66);
+
+        let mut device = device();
+        send_mode_with(&mut device, "Static", &colors, |_| {});
+
+        let writes = &device.port.0;
+        assert_eq!(writes.len(), 5);
+        assert!(writes.iter().all(|report| report.len() == 264));
+
+        let control = control_report(0, MODE_STATIC, BRIGHTNESS_MAX, 0);
+        assert_eq!(writes[0], control);
+        assert_eq!(writes[4], control);
+
+        for (report, channel, first, last) in [
+            (&writes[1], COLOR_RED, 0x11, 0x44),
+            (&writes[2], COLOR_GREEN, 0x22, 0x55),
+            (&writes[3], COLOR_BLUE, 0x33, 0x66),
+        ] {
+            assert_eq!(report[..4], [0x07, 0x09, 0x01, channel]);
+            assert_eq!(report[0x08], first);
+            assert_eq!(report[0x81], last);
+            assert_eq!(report.iter().filter(|&&byte| byte != 0).count(), 4 + 2);
+        }
+
+        // The next set_colors puts the keyboard back on the direct path
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.port.0.len(), 8);
+        assert_eq!(device.port.0[5][1], PACKET_SET_EFFECT);
+    }
+
+    #[test]
+    fn wave_sends_speed_and_direction() {
+        let colors = vec![Rgb::WHITE; LED_COUNT];
+
+        let mut device = device();
+        send_mode_with(&mut device, "Wave", &colors, |settings| {
+            settings.speed = 0x10;
+            settings.direction = Direction::Right;
+        });
+        assert_eq!(device.port.0.len(), 1);
+        let report = &device.port.0[0];
+        assert_eq!(report[..3], [0x07, 0x02, 0x01]);
+        assert_eq!(report[0x08], 0x01);
+        assert_eq!(report[0x0A], 0x01);
+        assert_eq!(report[0x0C], 0x03);
+        assert_eq!(report[0x0D], 0x04);
+        assert_eq!(report[0x12], 0x10);
+        assert_eq!(report[0x13], 0x50);
+
+        // Defaults: fast, to the left
+        send_mode_with(&mut device, "Wave", &colors, |_| {});
+        assert_eq!(device.port.0[1][0x0A], 0x00);
+        assert_eq!(device.port.0[1][0x12], 0x05);
+    }
+
+    #[test]
+    fn ripple_and_reactive_send_only_the_effect() {
+        let colors = vec![Rgb::WHITE; LED_COUNT];
+
+        let mut device = device();
+        send_mode_with(&mut device, "Ripple", &colors, |_| {});
+        send_mode_with(&mut device, "Reactive", &colors, |_| {});
+
+        assert_eq!(device.port.0.len(), 2);
+        assert_eq!(device.port.0[0], control_report(0, MODE_RIPPLE, 4, 0));
+        assert_eq!(device.port.0[1], control_report(0, MODE_REACTIVE, 4, 0));
+    }
+
+    #[test]
+    fn invalid_mode_requests_write_nothing() {
+        let mut device = device();
+        let settings = device.modes()[0].settings(&ModeChoice::new("Direct"));
+
+        assert!(device
+            .set_mode(5, &settings, &[Rgb::WHITE; LED_COUNT])
+            .is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::WHITE; 103]).is_err());
+        assert!(device
+            .set_zone_mode(0, 0, &settings, &[Rgb::WHITE; LED_COUNT])
+            .is_err());
+        assert!(device.port.0.is_empty());
     }
 
     #[test]

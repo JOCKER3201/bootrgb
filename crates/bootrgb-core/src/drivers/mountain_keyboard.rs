@@ -22,11 +22,16 @@
 //! report. Both are left out here and, for the Everest 60, done lazily, see
 //! its module.)
 //!
+//! Both keyboards offer OpenRGB's lighting modes (Static, Rainbow Wave,
+//! ColorWave, Tornado, Breathing, Reactive, Matrix, ...), see `modes` and
+//! the two protocol modules.
+//!
 //! The driver never sends the keyboards' "save" commands; see the two
 //! protocol modules for what is shown and what is not ported.
 
 mod everest;
 mod everest60;
+mod modes;
 mod port;
 
 use crate::config::DeviceConfig;

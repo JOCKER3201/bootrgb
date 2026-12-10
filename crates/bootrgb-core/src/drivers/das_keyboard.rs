@@ -33,6 +33,16 @@
 //! all LEDs an apply command `[0xEA, 0x03, 0x78, 0x0A]` is sent. LEDs whose
 //! colour did not change since the last frame are skipped, as in OpenRGB.
 //!
+//! Modes: OpenRGB offers "Direct" (0x01), "Flashing" (0x1F), "Breathing"
+//! (0x08) and "Spectrum Cycle" (0x14), all with per-LED colours and without
+//! speed, brightness or direction. The mode is only the `mode` byte of the
+//! per-LED colour command, so OpenRGB's empty `DeviceUpdateMode()` takes
+//! effect with the next colour frame. `set_mode` sends that frame for all
+//! 131 LEDs at once (also those whose colour did not change, as the
+//! keyboard learns the mode from each colour command) followed by the
+//! apply command. After a mode other than "Direct", the next `set_colors`
+//! resends every LED in "Direct". No save command exists in this protocol.
+//!
 //! Differences from OpenRGB, all on the safe side:
 //! - the answer is read for at most 32 reports (OpenRGB loops until the
 //!   keyboard sends id 0);
@@ -48,6 +58,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DAS_VID: u16 = 0x24F0;
@@ -57,6 +68,9 @@ const DAS_VID: u16 = 0x24F0;
 const MIN_VERSION_LEN: usize = 17;
 
 const MODE_DIRECT: u8 = 0x01;
+const MODE_FLASHING: u8 = 0x1F;
+const MODE_BREATHING: u8 = 0x08;
+const MODE_SPECTRUM_CYCLE: u8 = 0x14;
 
 /// LED index of the Q button (OpenRGB handles `key_id >= 130` specially).
 const Q_BUTTON: usize = 130;
@@ -462,6 +476,48 @@ impl<T: FeatureIo> Device for DasDevice<T> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.send_frame(MODE_DIRECT, colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![
+            ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+            ModeInfo::new("Flashing", u32::from(MODE_FLASHING)).with_per_led_colors(),
+            ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_per_led_colors(),
+            ModeInfo::new("Spectrum Cycle", u32::from(MODE_SPECTRUM_CYCLE)).with_per_led_colors(),
+        ]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(mode) = self.modes().get(index).map(|mode| mode.value as u8) else {
+            return Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        };
+
+        // The keyboard learns the mode from the colour commands, so every
+        // LED is sent again, now and with the next `set_colors`.
+        self.last = vec![None; LED_COUNT];
+        let result = self.send_frame(mode, colors);
+
+        if mode != MODE_DIRECT {
+            self.last = vec![None; LED_COUNT];
+        }
+
+        result
+    }
+}
+
+impl<T: FeatureIo> DasDevice<T> {
+    /// OpenRGB's `DeviceUpdateLEDs`: the LEDs whose colour changed with the
+    /// given mode byte, then the apply command.
+    fn send_frame(&mut self, mode: u8, colors: &[Rgb]) -> Result<(), Error> {
         if colors.len() != LED_COUNT {
             return Err(Error::config(format!(
                 "{}: expected {LED_COUNT} colours, got {}",
@@ -478,7 +534,7 @@ impl<T: FeatureIo> Device for DasDevice<T> {
                 continue;
             }
 
-            self.das.send_color(led, MODE_DIRECT, color).map_err(fail)?;
+            self.das.send_color(led, mode, color).map_err(fail)?;
             self.last[led] = Some(color);
         }
 
@@ -590,6 +646,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
@@ -893,6 +950,118 @@ mod tests {
         device.set_colors(&colors).unwrap();
         assert_eq!(device.das.io.sent.len(), 135);
         assert_eq!(device.das.io.sent[133][5], 7);
+    }
+
+    fn test_device() -> DasDevice<Fake> {
+        DasDevice {
+            info: DeviceInfo {
+                id: "hid:24f0:2020:x".into(),
+                name: "Das".into(),
+                vendor: "Metadot".into(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: "das_keyboard".into(),
+                zones: vec![ZoneInfo::fixed("Keyboard", LED_COUNT)],
+            },
+            das: das(Fake::default()),
+            last: vec![None; LED_COUNT],
+        }
+    }
+
+    #[test]
+    fn modes_follow_openrgb() {
+        let modes = test_device().modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("Direct", 0x01),
+                ("Flashing", 0x1F),
+                ("Breathing", 0x08),
+                ("Spectrum Cycle", 0x14)
+            ]
+        );
+
+        for mode in &modes {
+            assert_eq!(mode.flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(mode.defaults.color_mode, ColorMode::PerLed);
+        }
+    }
+
+    #[test]
+    fn set_mode_sends_every_led_with_the_mode_byte() {
+        let mut device = test_device();
+        let settings = device.modes()[2].defaults.clone();
+        let mut colors = vec![Rgb::new(1, 2, 3); LED_COUNT];
+        colors[Q_BUTTON] = Rgb::new(4, 5, 6);
+
+        device.set_mode(2, &settings, &colors).unwrap();
+
+        // 131 colour commands and one apply
+        let sent = &device.das.io.sent;
+        assert_eq!(sent.len(), LED_COUNT + 1);
+        assert_eq!(
+            &sent[0][..10],
+            &[1, 0xEA, 0x08, 0x78, 0x08, 0, 0x08, 1, 2, 3]
+        );
+        assert_eq!(
+            &sent[129][..10],
+            &[1, 0xEA, 0x08, 0x78, 0x08, 129, 0x08, 1, 2, 3]
+        );
+        // The Q button has no mode byte
+        assert_eq!(&sent[130][..8], &[1, 0xEA, 0x06, 0x78, 0x06, 4, 5, 6]);
+        assert_eq!(&sent[131][..5], &[1, 0xEA, 0x03, 0x78, 0x0A]);
+
+        // The same mode again is sent in full again
+        device.set_mode(2, &settings, &colors).unwrap();
+        assert_eq!(device.das.io.sent.len(), 2 * (LED_COUNT + 1));
+
+        // set_colors afterwards switches every LED back to "Direct"
+        let before = device.das.io.sent.len();
+        device.set_colors(&colors).unwrap();
+        let sent = &device.das.io.sent[before..];
+        assert_eq!(sent.len(), LED_COUNT + 1);
+        assert_eq!(sent[0][6], MODE_DIRECT);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(1, 2, 3); LED_COUNT];
+
+        let mut fresh = test_device();
+        fresh.set_colors(&colors).unwrap();
+
+        let mut device = test_device();
+        let settings = device.modes()[3].defaults.clone();
+        device.set_mode(3, &settings, &colors).unwrap();
+        let before = device.das.io.sent.len();
+        // The same colours again: unchanged LEDs must not be skipped
+        device.set_colors(&colors).unwrap();
+
+        assert_eq!(&device.das.io.sent[before..], &fresh.das.io.sent[..]);
+        assert_eq!(device.das.io.sent[before][6], MODE_DIRECT);
+    }
+
+    #[test]
+    fn direct_mode_matches_set_colors() {
+        let mut device = test_device();
+        let settings = device.modes()[0].defaults.clone();
+        let colors = vec![Rgb::WHITE; LED_COUNT];
+        device.set_mode(0, &settings, &colors).unwrap();
+        assert_eq!(device.das.io.sent.len(), LED_COUNT + 1);
+        assert_eq!(device.das.io.sent[7][6], MODE_DIRECT);
+
+        // Direct keeps the unchanged-LED optimisation afterwards
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.das.io.sent.len(), LED_COUNT + 2);
+
+        assert!(device.set_mode(4, &settings, &colors).is_err());
+        assert!(device.set_mode(1, &settings, &colors[..3]).is_err());
     }
 
     #[test]

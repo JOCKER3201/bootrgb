@@ -1,6 +1,6 @@
-//! The page of one device: lighting switch, colour, brightness, device
-//! settings (options such as a graphics card's lighting source), zones and
-//! single LEDs.
+//! The page of one device: device settings (options such as a graphics
+//! card's lighting source), effect (hardware lighting mode), lighting
+//! switch, colour, brightness, zones and single LEDs.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,8 +8,9 @@ use std::rc::Rc;
 use adw::prelude::*;
 use bootrgb_core::Rgb;
 
-use crate::model::{DeviceState, LiveOptions};
+use crate::model::{DeviceModes, DeviceState, LiveOptions, ModeEdit, ModeTarget};
 use crate::strings;
+use crate::ui::effect::EffectEditor;
 use crate::ui::widgets::{self, quietly, Swatch};
 
 /// What the user changed on a device page.
@@ -31,6 +32,8 @@ pub enum DeviceAction {
     },
     /// Ask the device how many LEDs hang on its zones.
     DetectLeds,
+    /// A change to the effect of the device or of one zone.
+    Mode(ModeTarget, ModeEdit),
 }
 
 pub type ActionSink = Rc<dyn Fn(DeviceAction)>;
@@ -40,6 +43,7 @@ struct ZoneWidgets {
     button: gtk::ColorDialogButton,
     spin: Option<adw::SpinRow>,
     flow: gtk::FlowBox,
+    flow_row: gtk::ListBoxRow,
     swatches: RefCell<Vec<Swatch>>,
     /// (offset, count) the swatches were built for.
     layout: Cell<(usize, usize)>,
@@ -63,6 +67,15 @@ pub struct DevicePage {
     color_button: gtk::ColorDialogButton,
     brightness_row: adw::ActionRow,
     brightness: gtk::Scale,
+    lighting: adw::PreferencesGroup,
+    /// The effect group; `None` when neither the device nor a zone has
+    /// modes.
+    effect_group: Option<adw::PreferencesGroup>,
+    /// The device's effect editor, when the device has modes.
+    device_effect: Option<EffectEditor>,
+    /// Per zone with modes of its own: the zone, its expander and editor.
+    zone_effects: Vec<(usize, adw::ExpanderRow, EffectEditor)>,
+    modes: DeviceModes,
     zones_group: adw::PreferencesGroup,
     zones: Vec<ZoneWidgets>,
     /// Per zone, the driver's LED names (empty when it has none).
@@ -124,11 +137,13 @@ fn option_subtitle(option: &bootrgb_core::DeviceOption, wanted: Option<&str>) ->
 
 impl DevicePage {
     /// `led_names` holds the driver's LED names per zone, used as swatch
-    /// tooltips; `live` what the device reports besides its colours.
+    /// tooltips; `live` what the device reports besides its colours;
+    /// `modes` the lighting modes of the device and its zones.
     pub fn new(
         state: &DeviceState,
         led_names: Vec<Vec<String>>,
         live: LiveOptions,
+        modes: DeviceModes,
         sink: ActionSink,
     ) -> Rc<DevicePage> {
         let info = &state.info;
@@ -179,6 +194,59 @@ impl DevicePage {
             }
             root.add(&settings);
         }
+
+        // Effect, above the colours it may replace.
+        let effect_sink = |target: ModeTarget| -> Rc<dyn Fn(ModeEdit)> {
+            let sink = sink.clone();
+            Rc::new(move |edit| sink(DeviceAction::Mode(target, edit)))
+        };
+        let device_effect = (!modes.modes.is_empty()).then(|| {
+            EffectEditor::new(
+                modes.modes.clone(),
+                strings::EFFECT_COLOURS_DEFAULT,
+                strings::EFFECT_COLOURS_DEFAULT_SUBTITLE,
+                &updating,
+                effect_sink(ModeTarget::Device),
+            )
+        });
+        let zone_effects: Vec<(usize, adw::ExpanderRow, EffectEditor)> = modes
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .filter_map(|(zone, list)| {
+                let name = info.zones.get(zone)?.name.as_str();
+                let editor = EffectEditor::new(
+                    list.clone(),
+                    strings::EFFECT_FOLLOW_DEVICE,
+                    strings::EFFECT_ZONE_SUBTITLE,
+                    &updating,
+                    effect_sink(ModeTarget::Zone(zone)),
+                );
+                let expander = adw::ExpanderRow::builder().title(name).build();
+                for row in editor.rows() {
+                    expander.add_row(&row);
+                }
+                Some((zone, expander, editor))
+            })
+            .collect();
+
+        let effect_group = (device_effect.is_some() || !zone_effects.is_empty()).then(|| {
+            let group = adw::PreferencesGroup::builder()
+                .title(strings::EFFECT_GROUP)
+                .description(strings::EFFECT_GROUP_DESCRIPTION)
+                .build();
+            if let Some(editor) = &device_effect {
+                for row in editor.rows() {
+                    group.add(&row);
+                }
+            }
+            for (_, expander, _) in &zone_effects {
+                group.add(expander);
+            }
+            root.add(&group);
+            group
+        });
 
         // Lighting.
         let lighting = adw::PreferencesGroup::builder()
@@ -327,6 +395,7 @@ impl DevicePage {
                     button,
                     spin,
                     flow,
+                    flow_row,
                     swatches: RefCell::new(Vec::new()),
                     layout: Cell::new((usize::MAX, usize::MAX)),
                 }
@@ -350,6 +419,11 @@ impl DevicePage {
             color_button,
             brightness_row,
             brightness,
+            lighting,
+            effect_group,
+            device_effect,
+            zone_effects,
+            modes,
             zones_group,
             zones,
             led_names,
@@ -407,17 +481,63 @@ impl DevicePage {
             self.on_row.set_active(state.is_on());
             self.on_row.set_sensitive(enabled && external.is_none());
 
+            // Effects: only while the device shows light of its own.
+            if let Some(group) = &self.effect_group {
+                group.set_sensitive(lit);
+                group.set_description(Some(if enabled && !state.is_on() && external.is_none() {
+                    strings::EFFECT_LIGHTING_OFF
+                } else {
+                    strings::EFFECT_GROUP_DESCRIPTION
+                }));
+            }
+            // The effects as they run, with their colours written out; an
+            // Off device keeps them and shows them insensitive.
+            if let Some(editor) = &self.device_effect {
+                editor.refresh(
+                    state
+                        .effective_choice(&self.modes, ModeTarget::Device)
+                        .as_ref(),
+                );
+            }
+            let blocked = state.zone_modes_blocked(&self.modes);
+            for (zone, expander, editor) in &self.zone_effects {
+                let choice = state.zone_mode(*zone);
+                editor.refresh(
+                    state
+                        .effective_choice(&self.modes, ModeTarget::Zone(*zone))
+                        .as_ref(),
+                );
+                expander.set_sensitive(!blocked);
+                expander.set_subtitle(&if blocked {
+                    strings::EFFECT_ENTIRE_DEVICE.to_string()
+                } else {
+                    strings::zone_effect(choice.map(|choice| choice.name.as_str()))
+                });
+                if blocked {
+                    expander.set_expanded(false);
+                }
+            }
+
+            // The per-LED colours, dimmed while the effect brings its own.
+            let zone_colors: Vec<bool> = (0..self.zones.len())
+                .map(|zone| state.uses_led_colors(&self.modes, Some(zone)))
+                .collect();
+            let device_colors = state.uses_led_colors(&self.modes, None);
+            let any_colors = device_colors || zone_colors.iter().any(|&used| used);
+            self.lighting
+                .set_description((!any_colors).then_some(strings::EFFECT_COLOURS_UNUSED));
+
             widgets::set_button_color(&self.color_button, state.display_color());
             self.color_row.set_subtitle(match state.uniform_color() {
                 Some(_) => strings::COLOUR_ALL_LEDS,
                 None => strings::COLOUR_MIXED,
             });
-            self.color_row.set_sensitive(lit);
+            self.color_row.set_sensitive(lit && any_colors);
 
             if self.brightness.value().round() as u8 != state.brightness() {
                 self.brightness.set_value(f64::from(state.brightness()));
             }
-            self.brightness_row.set_sensitive(lit);
+            self.brightness_row.set_sensitive(lit && any_colors);
             self.zones_group.set_sensitive(lit);
 
             for (zone, widgets) in self.zones.iter().enumerate() {
@@ -425,6 +545,12 @@ impl DevicePage {
                     continue;
                 };
                 let colors = state.zone_base(zone);
+                let used = zone_colors.get(zone).copied().unwrap_or(true);
+                widgets.button.set_sensitive(used);
+                widgets.flow_row.set_sensitive(used);
+                widgets
+                    .flow_row
+                    .set_tooltip_text((!used).then_some(strings::EFFECT_COLOURS_UNUSED));
 
                 widgets
                     .expander

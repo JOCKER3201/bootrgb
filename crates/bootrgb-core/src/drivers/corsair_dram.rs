@@ -29,12 +29,41 @@
 //! the rest, if any, to register 0x32. Without SMBus block support the same
 //! packet goes out as word writes (OpenRGB's fallback).
 //!
+//! No mode switch is sent before the direct packets, as in OpenRGB (its
+//! "Direct" mode sends nothing): a fresh instance, and one that has just
+//! run an effect through `set_mode`, send the same direct packets, so
+//! whether they replace an effect still stored in the controller is up to
+//! its firmware.
+//!
 //! Older controllers (protocol below 4) have no direct mode. For them the
 //! controller is switched to its static ("Custom") effect once, then the
 //! colour data (R, G, B, 0xFF per LED) is uploaded into the device buffer
 //! and applied. OpenRGB marks this mode "automatic save": the controller
 //! itself keeps these settings. That is inherent to the protocol; bootrgb
-//! never calls any other save path.
+//! never calls any other save path. After `set_mode` with another effect the
+//! next `set_colors` selects the static effect again.
+//!
+//! # Lighting modes
+//!
+//! The modes of OpenRGB's `RGBController_CorsairDRAM`: "Direct" (protocol 4
+//! and newer only), "Custom" (the static effect with per-LED colours),
+//! "Color Shift", "Color Pulse", "Rainbow Wave", "Color Wave", "Visor",
+//! "Rain", "Marquee", "Rainbow" and "Sequential". All but "Direct" carry
+//! OpenRGB's automatic-save flag: the controller stores the effect it is
+//! given in its own memory, bootrgb has no way around that.
+//!
+//! `set_mode` ports `DeviceUpdateMode`. "Direct" does what
+//! [`Device::set_colors`] does (OpenRGB sends nothing for it, the direct
+//! packets follow). Every other mode uploads the 20 byte effect
+//! configuration (mode, speed, random byte, direction, the first mode colour
+//! and the brightness, the second mode colour and the brightness, zeros)
+//! and applies it when the controller's CRC-8 agrees, then waits 15 ms. The
+//! speed and the direction byte are always sent, also for modes that have
+//! no speed or direction parameter: they then carry the mode's initial
+//! values, so "Custom", "Rainbow" and the other modes without a direction
+//! send OpenRGB's direction byte for "left" (2), where the `set_colors`
+//! path (unchanged) sends 0. Where the mode uses per-LED colours ("Custom")
+//! the colour data upload of `DeviceUpdateLEDs` follows.
 //!
 //! # Differences from OpenRGB
 //!
@@ -56,6 +85,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
 
@@ -73,6 +103,30 @@ const REG_WRITE_CONFIGURATION: u8 = 0x82;
 /// Registers probed during detection.
 const REG_DETECT_1: u8 = 0x43;
 const REG_DETECT_2: u8 = 0x44;
+
+/// Effect values (`CORSAIR_DRAM_MODE_*`).
+const MODE_DIRECT: u8 = 0xDD;
+const MODE_COLOR_SHIFT: u8 = 0x00;
+const MODE_COLOR_PULSE: u8 = 0x01;
+const MODE_RAINBOW_WAVE: u8 = 0x03;
+const MODE_COLOR_WAVE: u8 = 0x04;
+const MODE_VISOR: u8 = 0x05;
+const MODE_RAIN: u8 = 0x06;
+const MODE_MARQUEE: u8 = 0x07;
+const MODE_RAINBOW: u8 = 0x08;
+const MODE_SEQUENTIAL: u8 = 0x09;
+
+/// Speeds (`CORSAIR_DRAM_SPEED_*`) and brightness range of the effects.
+const SPEED_SLOW: u32 = 0x00;
+const SPEED_FAST: u32 = 0x02;
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 255;
+
+/// Effect byte for "random colours".
+const EFFECT_RANDOM_COLORS: u8 = 0x00;
+
+/// Pause after applying an effect, like OpenRGB.
+const EFFECT_DELAY: Duration = Duration::from_millis(15);
 
 const ID_EFFECT_CONFIGURATION: u8 = 1;
 const ID_COLOR_DATA: u8 = 2;
@@ -99,6 +153,33 @@ const STATUS_BUSY: u8 = 0x08;
 pub const SCAN_ADDRESSES: [u8; 16] = [
     0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
 ];
+
+/// The SMBus operations used after detection, so the protocol code can be
+/// exercised against a recording bus in the tests.
+trait Port {
+    fn read_byte_data(&mut self, address: u8, command: u8) -> io::Result<u8>;
+    fn write_byte_data(&mut self, address: u8, command: u8, value: u8) -> io::Result<()>;
+    fn write_word_data(&mut self, address: u8, command: u8, value: u16) -> io::Result<()>;
+    fn write_block_data(&mut self, address: u8, command: u8, bytes: &[u8]) -> io::Result<()>;
+}
+
+impl Port for Bus {
+    fn read_byte_data(&mut self, address: u8, command: u8) -> io::Result<u8> {
+        Bus::read_byte_data(self, address, command)
+    }
+
+    fn write_byte_data(&mut self, address: u8, command: u8, value: u8) -> io::Result<()> {
+        Bus::write_byte_data(self, address, command, value)
+    }
+
+    fn write_word_data(&mut self, address: u8, command: u8, value: u16) -> io::Result<()> {
+        Bus::write_word_data(self, address, command, value)
+    }
+
+    fn write_block_data(&mut self, address: u8, command: u8, bytes: &[u8]) -> io::Result<()> {
+        Bus::write_block_data(self, address, command, bytes)
+    }
+}
 
 /// One entry of OpenRGB's `corsair_dram_device_list`.
 struct Model {
@@ -308,6 +389,174 @@ fn static_effect_data() -> [u8; 20] {
     data
 }
 
+/// The modes of OpenRGB's `RGBController_CorsairDRAM`, in its order. The
+/// "Direct" mode only exists on protocol 4 and newer.
+fn mode_list(protocol: u8) -> Vec<ModeInfo> {
+    let auto_save = ModeFlags::AUTOMATIC_SAVE;
+    let pair = [Rgb::BLACK; 2];
+    let single = [Rgb::BLACK];
+    let up_down = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD;
+
+    // The speed, colour and brightness parameters most effects share
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOW, SPEED_FAST, SPEED_SLOW);
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+
+    let mut modes = Vec::new();
+
+    if protocol >= DIRECT_PROTOCOL {
+        modes.push(ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors());
+    }
+
+    modes.push(
+        ModeInfo::new("Custom", u32::from(MODE_STATIC))
+            .with_per_led_colors()
+            .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new(
+            "Color Shift",
+            u32::from(MODE_COLOR_SHIFT),
+        )))
+        .with_mode_colors(2, 2, &pair)
+        .with_random_colors()
+        .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new(
+            "Color Pulse",
+            u32::from(MODE_COLOR_PULSE),
+        )))
+        .with_mode_colors(2, 2, &pair)
+        .with_random_colors()
+        .with_flags(auto_save),
+    );
+    modes.push(
+        speed(ModeInfo::new("Rainbow Wave", u32::from(MODE_RAINBOW_WAVE)))
+            .with_directions(up_down, Direction::Down)
+            .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new(
+            "Color Wave",
+            u32::from(MODE_COLOR_WAVE),
+        )))
+        .with_directions(up_down, Direction::Down)
+        .with_mode_colors(2, 2, &pair)
+        .with_random_colors()
+        .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new("Visor", u32::from(MODE_VISOR))))
+            .with_directions(ModeFlags::DIRECTION_HV, Direction::Vertical)
+            .with_mode_colors(2, 2, &pair)
+            .with_random_colors()
+            .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new("Rain", u32::from(MODE_RAIN))))
+            .with_directions(ModeFlags::DIRECTION_UD, Direction::Down)
+            .with_mode_colors(2, 2, &pair)
+            .with_random_colors()
+            .with_flags(auto_save),
+    );
+    modes.push(
+        brightness(speed(ModeInfo::new("Marquee", u32::from(MODE_MARQUEE))))
+            .with_mode_colors(1, 1, &single)
+            .with_flags(auto_save),
+    );
+    modes.push(speed(ModeInfo::new("Rainbow", u32::from(MODE_RAINBOW))).with_flags(auto_save));
+    modes.push(
+        brightness(speed(ModeInfo::new(
+            "Sequential",
+            u32::from(MODE_SEQUENTIAL),
+        )))
+        .with_directions(ModeFlags::DIRECTION_UD, Direction::Down)
+        .with_mode_colors(1, 1, &single)
+        .with_random_colors()
+        .with_flags(auto_save),
+    );
+
+    modes
+}
+
+/// OpenRGB's mapping of a mode direction to the controller's direction
+/// byte; directions OpenRGB does not map stay 0.
+fn effect_direction(direction: Direction) -> u8 {
+    match direction {
+        Direction::Left => 0x02,
+        Direction::Right => 0x03,
+        Direction::Up => 0x00,
+        Direction::Down => 0x01,
+        Direction::Horizontal => 0x03,
+        Direction::Vertical => 0x01,
+        _ => 0x00,
+    }
+}
+
+/// The 20 byte effect configuration OpenRGB's `SetEffect` uploads.
+fn effect_data(mode: u8, settings: &ModeSettings) -> [u8; 20] {
+    let random = settings.color_mode == ColorMode::Random;
+    let mut colors = [0u8; 6];
+
+    if settings.color_mode == ColorMode::ModeSpecific {
+        if let Some(first) = settings.colors.first() {
+            colors[..3].copy_from_slice(&[first.r, first.g, first.b]);
+        }
+
+        if settings.colors.len() == 2 {
+            let second = settings.colors[1];
+            colors[3..].copy_from_slice(&[second.r, second.g, second.b]);
+        }
+    }
+
+    // Speed and brightness are at most 255 (checked by the mode)
+    let brightness = u8::try_from(settings.brightness).unwrap_or(u8::MAX);
+
+    let mut data = [0u8; 20];
+    data[0] = mode;
+    data[1] = u8::try_from(settings.speed).unwrap_or(u8::MAX);
+    data[2] = if random {
+        EFFECT_RANDOM_COLORS
+    } else {
+        EFFECT_CUSTOM_COLORS
+    };
+    data[3] = effect_direction(settings.direction);
+    data[4..7].copy_from_slice(&colors[..3]);
+    data[7] = brightness;
+    data[8..11].copy_from_slice(&colors[3..]);
+    data[11] = brightness;
+    data
+}
+
+/// OpenRGB `DeviceUpdateMode` for every mode but "Direct", plus
+/// `DeviceUpdateLEDs` for per-LED colours: the effect configuration, a
+/// pause, and the colour data of the static effect.
+fn send_mode(
+    bus: &mut impl Port,
+    address: u8,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    color_data: &[u8],
+) -> Result<(), Error> {
+    // Effect values are bytes
+    let value = u8::try_from(mode.value).unwrap_or(MODE_STATIC);
+
+    upload_configuration(
+        bus,
+        address,
+        &effect_data(value, settings),
+        ID_EFFECT_CONFIGURATION,
+    )?;
+    thread::sleep(EFFECT_DELAY);
+
+    if settings.color_mode == ColorMode::PerLed {
+        upload_configuration(bus, address, color_data, ID_COLOR_DATA)?;
+    }
+
+    Ok(())
+}
+
 /// Fields of the 32 byte device information block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
@@ -373,7 +622,7 @@ fn read_identity(bus: &mut Bus, address: u8) -> io::Result<Option<Identity>> {
 }
 
 /// Polls the status register until the busy bit (0x08) is clear.
-fn wait_ready(bus: &mut Bus, address: u8) -> bool {
+fn wait_ready(bus: &mut impl Port, address: u8) -> bool {
     for _ in 0..READY_RETRIES {
         if let Ok(status) = bus.read_byte_data(address, REG_STATUS) {
             if status & STATUS_BUSY == 0 {
@@ -390,7 +639,7 @@ fn wait_ready(bus: &mut Bus, address: u8) -> bool {
 /// Uploads `data` through the binary buffer and, when the device's CRC
 /// agrees, applies it as configuration `config_id`.
 fn upload_configuration(
-    bus: &mut Bus,
+    bus: &mut impl Port,
     address: u8,
     data: &[u8],
     config_id: u8,
@@ -425,7 +674,7 @@ fn upload_configuration(
 
 /// Sends a direct mode packet: block writes, or word writes when the
 /// adapter cannot do block writes.
-fn write_direct(bus: &mut Bus, address: u8, packet: &[u8]) -> io::Result<()> {
+fn write_direct(bus: &mut impl Port, address: u8, packet: &[u8]) -> io::Result<()> {
     let writes = direct_block_writes(packet);
     let (register, bytes) = &writes[0];
 
@@ -464,11 +713,45 @@ impl Device for CorsairDramDevice {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        let mut bus = smbus::lock(&self.bus);
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_colors(&mut *bus, colors)
+    }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.protocol)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = mode_list(self.protocol);
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        // OpenRGB sends nothing for "Direct"; the colours follow
+        if mode.value == u32::from(MODE_DIRECT) {
+            return self.set_colors(colors);
+        }
+
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_mode(&mut *bus, mode, settings, colors)
+    }
+}
+
+impl CorsairDramDevice {
+    /// The colour path of `set_colors`: direct packets on protocol 4 and
+    /// newer; on older controllers the static effect (selected once, unless
+    /// a mode has replaced it) and the colour data.
+    fn write_colors(&mut self, bus: &mut impl Port, colors: &[Rgb]) -> Result<(), Error> {
         if self.protocol >= DIRECT_PROTOCOL {
             let packet = direct_packet(colors, self.led_count, self.reverse);
-            return write_direct(&mut bus, self.address, &packet).map_err(|err| {
+            return write_direct(bus, self.address, &packet).map_err(|err| {
                 Error::io(
                     format!("writing the colours to 0x{:02x}", self.address),
                     err,
@@ -478,7 +761,7 @@ impl Device for CorsairDramDevice {
 
         if !self.static_selected {
             upload_configuration(
-                &mut bus,
+                bus,
                 self.address,
                 &static_effect_data(),
                 ID_EFFECT_CONFIGURATION,
@@ -487,7 +770,25 @@ impl Device for CorsairDramDevice {
         }
 
         let data = static_color_data(colors, self.led_count, self.reverse);
-        upload_configuration(&mut bus, self.address, &data, ID_COLOR_DATA)
+        upload_configuration(bus, self.address, &data, ID_COLOR_DATA)
+    }
+
+    /// `DeviceUpdateMode` for a mode other than "Direct".
+    fn write_mode(
+        &mut self,
+        bus: &mut impl Port,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let color_data = static_color_data(colors, self.led_count, self.reverse);
+
+        // Whatever the effect is, the static one is no longer selected
+        // unless that is the mode, so the next `set_colors` selects it again
+        self.static_selected = false;
+        send_mode(bus, self.address, mode, settings, &color_data)?;
+        self.static_selected = mode.value == u32::from(MODE_STATIC);
+        Ok(())
     }
 }
 
@@ -626,7 +927,395 @@ impl Driver for CorsairDram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
     use crate::openrgb;
+
+    /// A recording bus that behaves like the controller's checksum
+    /// register: it reports the CRC-8 of the bytes sent through the binary
+    /// buffer since the last start.
+    #[derive(Default)]
+    struct Recorder {
+        buffer: Vec<u8>,
+        /// (command, value) of every byte write, in order.
+        writes: Vec<(u8, u8)>,
+        /// Complete uploads: (configuration id, data).
+        uploads: Vec<(u8, Vec<u8>)>,
+        /// (command, bytes) of every block write, in order.
+        blocks: Vec<(u8, Vec<u8>)>,
+    }
+
+    impl Port for Recorder {
+        fn read_byte_data(&mut self, _address: u8, command: u8) -> io::Result<u8> {
+            match command {
+                REG_GET_CHECKSUM => Ok(crc8(&self.buffer)),
+                REG_STATUS => Ok(0),
+                _ => Err(io::Error::from_raw_os_error(5)),
+            }
+        }
+
+        fn write_byte_data(&mut self, _address: u8, command: u8, value: u8) -> io::Result<()> {
+            self.writes.push((command, value));
+
+            match command {
+                REG_BINARY_START => self.buffer.clear(),
+                REG_SET_BINARY_DATA => self.buffer.push(value),
+                REG_WRITE_CONFIGURATION => self.uploads.push((value, self.buffer.clone())),
+                _ => {}
+            }
+
+            Ok(())
+        }
+
+        fn write_word_data(&mut self, _address: u8, _command: u8, _value: u16) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_block_data(&mut self, _address: u8, command: u8, bytes: &[u8]) -> io::Result<()> {
+            self.blocks.push((command, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// A device of the given protocol on a bus that is never used: the
+    /// register traffic goes through a [`Recorder`] instead.
+    fn test_device(protocol: u8) -> CorsairDramDevice {
+        CorsairDramDevice {
+            info: DeviceInfo {
+                id: "test".into(),
+                name: "Corsair Test".into(),
+                vendor: "Corsair".into(),
+                kind: DeviceKind::Dram,
+                location: String::new(),
+                driver: "corsair_dram".into(),
+                zones: vec![ZoneInfo::fixed("DRAM", 2)],
+            },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(
+                Bus::open(std::path::Path::new("/dev/null"), false)
+                    .expect("/dev/null opens for reading and writing"),
+            )),
+            address: 0x58,
+            protocol,
+            led_count: 2,
+            reverse: false,
+            static_selected: false,
+        }
+    }
+
+    /// Checked settings of `name` as the configuration would build them.
+    fn settings_for(modes: &[ModeInfo], choice: ModeChoice) -> (ModeInfo, ModeSettings) {
+        let mode = modes
+            .iter()
+            .find(|mode| mode.name == choice.name)
+            .unwrap()
+            .clone();
+        let settings = mode.settings(&choice);
+        (mode, settings)
+    }
+
+    fn choice(name: &str) -> ModeChoice {
+        ModeChoice {
+            name: name.to_string(),
+            ..ModeChoice::default()
+        }
+    }
+
+    #[test]
+    fn mode_lists_match_openrgb() {
+        for protocol in [0, 3, 4, 5] {
+            assert!(check_modes(&mode_list(protocol)).is_empty());
+        }
+
+        let old: Vec<String> = mode_list(3).into_iter().map(|mode| mode.name).collect();
+        assert_eq!(
+            old,
+            [
+                "Custom",
+                "Color Shift",
+                "Color Pulse",
+                "Rainbow Wave",
+                "Color Wave",
+                "Visor",
+                "Rain",
+                "Marquee",
+                "Rainbow",
+                "Sequential"
+            ]
+        );
+
+        let new = mode_list(4);
+        assert_eq!(new.len(), 11);
+        assert_eq!(new[0].name, "Direct");
+        assert_eq!(new[0].value, 0xDD);
+        assert_eq!(new[0].flags, ModeFlags::PER_LED_COLOR);
+        assert!(!new[0].saves_automatically());
+        assert!(new[1..].iter().all(ModeInfo::saves_automatically));
+
+        let custom = &new[1];
+        assert_eq!((custom.name.as_str(), custom.value), ("Custom", 0x10));
+        assert_eq!(
+            custom.flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::AUTOMATIC_SAVE
+        );
+
+        let shift = &new[2];
+        assert_eq!((shift.speed_min, shift.speed_max), (0, 2));
+        assert_eq!((shift.brightness_min, shift.brightness_max), (0, 255));
+        assert_eq!(shift.defaults.brightness, 255);
+        assert_eq!((shift.colors_min, shift.colors_max), (2, 2));
+        assert_eq!(shift.defaults.colors, vec![Rgb::BLACK; 2]);
+        assert_eq!(shift.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            shift.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+
+        let wave = &new[4];
+        assert_eq!(wave.name, "Rainbow Wave");
+        assert_eq!(wave.defaults.direction, Direction::Down);
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert!(!wave.has_brightness());
+        assert_eq!(wave.defaults.color_mode, ColorMode::None);
+
+        let visor = &new[6];
+        assert_eq!(visor.defaults.direction, Direction::Vertical);
+        assert_eq!(
+            visor.directions(),
+            [Direction::Horizontal, Direction::Vertical]
+        );
+
+        let marquee = &new[8];
+        assert_eq!((marquee.colors_min, marquee.colors_max), (1, 1));
+        assert_eq!(marquee.color_modes(), [ColorMode::ModeSpecific]);
+
+        let sequential = &new[10];
+        assert_eq!(sequential.name, "Sequential");
+        assert_eq!(sequential.value, 9);
+        assert_eq!((sequential.colors_min, sequential.colors_max), (1, 1));
+        assert!(sequential.has(ModeFlags::RANDOM_COLOR));
+    }
+
+    #[test]
+    fn effect_with_speed_brightness_and_colours() {
+        let modes = mode_list(4);
+        let (mode, settings) = settings_for(
+            &modes,
+            ModeChoice {
+                name: "Color Pulse".to_string(),
+                speed: Some(2),
+                brightness: Some(128),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::default()
+            },
+        );
+
+        let mut bus = Recorder::default();
+        send_mode(&mut bus, 0x58, &mode, &settings, &[]).unwrap();
+
+        assert_eq!(bus.uploads.len(), 1);
+        let (id, data) = &bus.uploads[0];
+        assert_eq!(*id, ID_EFFECT_CONFIGURATION);
+        assert_eq!(
+            data[..],
+            [0x01, 2, 1, 2, 1, 2, 3, 128, 4, 5, 6, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            bus.writes[..2],
+            [(REG_RESET_BUFFER, 0), (REG_BINARY_START, 0)]
+        );
+    }
+
+    #[test]
+    fn random_colours_send_the_random_byte_and_no_colours() {
+        let modes = mode_list(4);
+        let (mode, settings) = settings_for(
+            &modes,
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                colors: Some(vec![Rgb::new(9, 9, 9), Rgb::new(9, 9, 9)]),
+                ..choice("Color Shift")
+            },
+        );
+
+        let mut bus = Recorder::default();
+        send_mode(&mut bus, 0x58, &mode, &settings, &[]).unwrap();
+
+        let data = &bus.uploads[0].1;
+        assert_eq!(data[0], 0x00);
+        assert_eq!(data[2], 0x00);
+        assert_eq!(data[4..7], [0, 0, 0]);
+        assert_eq!(data[7], 255);
+        assert_eq!(data[8..11], [0, 0, 0]);
+    }
+
+    #[test]
+    fn directions_map_like_openrgb() {
+        let modes = mode_list(4);
+
+        for (name, direction, byte) in [
+            ("Rainbow Wave", Direction::Left, 2),
+            ("Rainbow Wave", Direction::Right, 3),
+            ("Rainbow Wave", Direction::Up, 0),
+            ("Rainbow Wave", Direction::Down, 1),
+            ("Visor", Direction::Horizontal, 3),
+            ("Visor", Direction::Vertical, 1),
+        ] {
+            let (mode, settings) = settings_for(
+                &modes,
+                ModeChoice {
+                    direction: Some(direction),
+                    ..choice(name)
+                },
+            );
+            let mut bus = Recorder::default();
+            send_mode(&mut bus, 0x58, &mode, &settings, &[]).unwrap();
+            assert_eq!(bus.uploads[0].1[3], byte, "{name} {direction}");
+        }
+
+        // A mode without a direction sends the initial one, "left"
+        let (mode, settings) = settings_for(&modes, choice("Rainbow"));
+        let mut bus = Recorder::default();
+        send_mode(&mut bus, 0x58, &mode, &settings, &[]).unwrap();
+        assert_eq!(bus.uploads[0].1[..4], [0x08, 0, 1, 2]);
+        assert_eq!(bus.uploads[0].1[7], 0);
+    }
+
+    #[test]
+    fn single_colour_modes_leave_the_second_colour_zero() {
+        let modes = mode_list(4);
+        let (mode, settings) = settings_for(
+            &modes,
+            ModeChoice {
+                colors: Some(vec![Rgb::new(7, 8, 9)]),
+                ..choice("Marquee")
+            },
+        );
+
+        let mut bus = Recorder::default();
+        send_mode(&mut bus, 0x58, &mode, &settings, &[]).unwrap();
+
+        let data = &bus.uploads[0].1;
+        assert_eq!(data[0], 0x07);
+        assert_eq!(data[4..7], [7, 8, 9]);
+        assert_eq!(data[8..11], [0, 0, 0]);
+    }
+
+    #[test]
+    fn custom_mode_selects_the_static_effect_then_uploads_the_colours() {
+        let modes = mode_list(3);
+        let (mode, settings) = settings_for(&modes, choice("Custom"));
+        let data = static_color_data(&[Rgb::new(1, 2, 3)], 2, false);
+
+        let mut bus = Recorder::default();
+        send_mode(&mut bus, 0x58, &mode, &settings, &data).unwrap();
+
+        assert_eq!(bus.uploads.len(), 2);
+        assert_eq!(
+            bus.uploads[0],
+            (
+                ID_EFFECT_CONFIGURATION,
+                vec![0x10, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            )
+        );
+        assert_eq!(
+            bus.uploads[1],
+            (ID_COLOR_DATA, vec![1, 2, 3, 0xFF, 1, 2, 3, 0xFF])
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+
+        // Controllers without a direct mode: the next colours select the
+        // static effect again, exactly as on a fresh instance
+        let mut fresh = Recorder::default();
+        test_device(3).write_colors(&mut fresh, &colors).unwrap();
+        assert_eq!(fresh.uploads.len(), 2);
+
+        let modes = mode_list(3);
+        let (mode, settings) = settings_for(&modes, choice("Rainbow Wave"));
+        let mut device = test_device(3);
+        let mut bus = Recorder::default();
+        device
+            .write_mode(&mut bus, &mode, &settings, &colors)
+            .unwrap();
+        assert_eq!(bus.uploads.len(), 1);
+
+        let mut after = Recorder::default();
+        device.write_colors(&mut after, &colors).unwrap();
+        assert_eq!(after.uploads, fresh.uploads);
+
+        // "Custom" is the static effect itself: only the colours follow
+        let (mode, settings) = settings_for(&modes, choice("Custom"));
+        let mut device = test_device(3);
+        device
+            .write_mode(&mut Recorder::default(), &mode, &settings, &colors)
+            .unwrap();
+        let mut after = Recorder::default();
+        device.write_colors(&mut after, &colors).unwrap();
+        assert_eq!(after.uploads, fresh.uploads[1..]);
+
+        // Protocol 4 and newer: the direct packets are the same on a fresh
+        // instance and after an effect
+        let mut fresh = Recorder::default();
+        test_device(5).write_colors(&mut fresh, &colors).unwrap();
+        assert!(!fresh.blocks.is_empty());
+
+        let modes = mode_list(5);
+        let (mode, settings) = settings_for(&modes, choice("Rainbow Wave"));
+        let mut device = test_device(5);
+        device
+            .write_mode(&mut Recorder::default(), &mode, &settings, &colors)
+            .unwrap();
+        let mut after = Recorder::default();
+        device.write_colors(&mut after, &colors).unwrap();
+        assert_eq!(after.blocks, fresh.blocks);
+        assert!(after.uploads.is_empty());
+    }
+
+    #[test]
+    fn a_checksum_mismatch_is_an_error_and_applies_nothing() {
+        struct BadChecksum(Recorder);
+
+        impl Port for BadChecksum {
+            fn read_byte_data(&mut self, address: u8, command: u8) -> io::Result<u8> {
+                self.0.read_byte_data(address, command).map(|value| {
+                    if command == REG_GET_CHECKSUM {
+                        !value
+                    } else {
+                        value
+                    }
+                })
+            }
+
+            fn write_byte_data(&mut self, address: u8, command: u8, value: u8) -> io::Result<()> {
+                self.0.write_byte_data(address, command, value)
+            }
+
+            fn write_word_data(&mut self, a: u8, c: u8, v: u16) -> io::Result<()> {
+                self.0.write_word_data(a, c, v)
+            }
+
+            fn write_block_data(&mut self, a: u8, c: u8, b: &[u8]) -> io::Result<()> {
+                self.0.write_block_data(a, c, b)
+            }
+        }
+
+        let modes = mode_list(4);
+        let (mode, settings) = settings_for(&modes, choice("Rainbow"));
+        let mut bus = BadChecksum(Recorder::default());
+
+        assert!(send_mode(&mut bus, 0x58, &mode, &settings, &[]).is_err());
+        assert!(bus.0.uploads.is_empty());
+    }
 
     #[test]
     fn crc8_matches_the_smbus_check_value() {

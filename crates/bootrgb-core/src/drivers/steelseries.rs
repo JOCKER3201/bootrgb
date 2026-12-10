@@ -55,11 +55,11 @@
 //! - Apex M750: the three enable reports.
 //!
 //! Never sent: the save commands (`00 09` Rival 3/old Rival, `00 11` Aerox,
-//! `00 59` Sensei, `00 06 00 08` + `00 09` Apex 3), effect modes, OpenRGB's
-//! "Onboard" switch of the Apex (it is also what OpenRGB's destructor sends,
-//! so the keyboard keeps the colours after bootrgb exits), and the Rival
-//! 650's `SetLightEffectAll` (OpenRGB has no Rival 650 branch there and sends
-//! command 0x00 eight times).
+//! `00 59` Sensei, `00 06 00 08` + `00 09` Apex 3), OpenRGB's "Onboard"
+//! switch of the Apex unless the "Onboard" mode is chosen (it is also what
+//! OpenRGB's destructor sends, so the keyboard keeps the colours after
+//! bootrgb exits), and the Rival 650's `SetLightEffectAll` (OpenRGB has no
+//! Rival 650 branch there and sends command 0x00 eight times).
 //!
 //! Devices that store state by themselves: OpenRGB notes that the Rival 5
 //! saves its current state automatically; the Arctis Nova 3 "apply" report
@@ -67,12 +67,36 @@
 //! get `00 0D` after the colours. All three are part of OpenRGB's normal
 //! Direct path and are needed for the colours to show.
 //!
+//! # Lighting modes
+//!
+//! `modes()` lists what the OpenRGB `RGBController_SteelSeries*` of the
+//! family offers (`steelseries/modes.rs`): Rival and Rival 300/600/650/700
+//! "Pulsate", Sensei "Breathing" and "Rainbow", the Rival 3 family's
+//! "Breathing", "Spectrum Cycle" and "Rainbow Breathing" (per mouse table),
+//! Aerox wireless "Rainbow Breathing", Rival 5 "Reactive" and "Rainbow",
+//! Arctis Nova 3 "Off", "Breathe" and three "Color Shift" effects, Apex 3
+//! TKL "Rainbow Wave", and "Onboard" for the per-key Apex and Apex M750.
+//! `set_mode` sends what OpenRGB's `DeviceUpdateMode()` sends (plus the
+//! per-LED colours of modes that have them), in `steelseries/effects.rs`.
+//! None of these modes has OpenRGB's automatic-save or whole-device flag,
+//! there are no zone modes, and OpenRGB's save buttons stay unported
+//! (`MODE_FLAG_MANUAL_SAVE` is dropped). The report of an effect is the one
+//! OpenRGB sends on every colour update as well; the Arctis Nova 3 "apply"
+//! report that ends every effect is what OpenRGB's own "Save" sends too.
+//! Choosing "Direct" does what `set_colors` does, with the mode's brightness
+//! setting; after "Reactive" (Rival 5) or "Onboard" (Apex) the next
+//! `set_colors` first undoes them like OpenRGB's switch back to "Direct".
+//! The Apex "Onboard" mode has no brightness parameter: OpenRGB offers it
+//! only after a read-back request that detection does not send here.
+//!
 //! The regional LED names of the Apex (ISO/JP/Nordic SKUs) need the serial
 //! query, so the ANSI names are used; they do not change which colour goes
 //! where.
 
 mod apex_keys;
 mod devices;
+mod effects;
+mod modes;
 mod protocol;
 
 use std::collections::HashSet;
@@ -85,10 +109,11 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, Rgb};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use devices::{Family, Registration, REGISTRATIONS, STEELSERIES_VID};
-use protocol::{ApexQuirk, Op, Session};
+use protocol::{ApexQuirk, Op, Session, Update};
 
 const DRIVER_NAME: &str = "steelseries";
 
@@ -294,10 +319,7 @@ impl<T: Transport> SteelSeriesDevice<T> {
             family,
             product_id,
             values,
-            session: Session {
-                first: true,
-                apex_quirk: protocol::apex_quirk_for(product_id),
-            },
+            session: Session::new(product_id),
         }
     }
 
@@ -306,7 +328,9 @@ impl<T: Transport> SteelSeriesDevice<T> {
     }
 
     /// OpenRGB `SendInitialization()`: the firmware version decides
-    /// whether a Pro TKL / Apex 9 speaks the Gen3 protocol.
+    /// whether a Pro TKL / Apex 9 speaks the Gen3 protocol. Runs before the
+    /// first update, and again when an Apex returns from its onboard
+    /// lighting (Gen2 and newer).
     fn settle_apex_quirk(&mut self) -> Result<(), Error> {
         if self.family != Family::Apex || !protocol::apex_needs_firmware_query(self.product_id) {
             return Ok(());
@@ -335,6 +359,27 @@ impl<T: Transport> SteelSeriesDevice<T> {
             self.session.apex_quirk = ApexQuirk::Gen3;
         }
 
+        Ok(())
+    }
+
+    /// The preparation OpenRGB does before a Direct update: the Apex
+    /// firmware query before the first one, and again when the keyboard
+    /// leaves its onboard lighting (not for Gen1).
+    fn settle_before_direct(&mut self) -> Result<(), Error> {
+        if self.session.first
+            || (self.session.apex_onboard && self.session.apex_quirk != ApexQuirk::Gen1)
+        {
+            self.settle_apex_quirk()?;
+        }
+
+        Ok(())
+    }
+
+    /// Sends an update's reports and, once they went through, remembers
+    /// the state they leave behind.
+    fn commit(&mut self, update: Update) -> Result<(), Error> {
+        self.run(&update.ops)?;
+        self.session = update.session;
         Ok(())
     }
 
@@ -379,20 +424,63 @@ impl<T: Transport> Device for SteelSeriesDevice<T> {
             )));
         }
 
-        if self.session.first {
-            self.settle_apex_quirk()?;
-        }
-
-        let ops = protocol::plan(
+        self.settle_before_direct()?;
+        let update = protocol::plan_direct(
             self.family,
             self.product_id,
             &self.values,
             colors,
             &self.session,
+            None,
+            false,
         );
-        self.run(&ops)?;
-        self.session.first = false;
-        Ok(())
+        self.commit(update)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        modes::modes(self.family)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().into_iter().nth(index).ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        // The per-LED colours are only used by modes that show them
+        if settings.color_mode == ColorMode::PerLed && colors.len() != self.values.len() {
+            return Err(Error::config(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.values.len(),
+                colors.len()
+            )));
+        }
+
+        if mode.value == modes::APEX_DIRECT && matches!(self.family, Family::Apex | Family::ApexM) {
+            self.settle_before_direct()?;
+        } else if self.session.first {
+            self.settle_apex_quirk()?;
+        }
+
+        let update = effects::plan_mode(
+            self.family,
+            self.product_id,
+            &self.values,
+            colors,
+            &self.session,
+            &mode,
+            settings,
+        )
+        .ok_or_else(|| {
+            Error::unsupported(format!("{} cannot run mode {}", self.info.name, mode.name))
+        })?;
+        self.commit(update)
     }
 }
 
@@ -634,6 +722,147 @@ mod tests {
         assert!(matches!(&sent[0], Sent::Write(report) if report[1] == 0x61 && report.len() == 64));
     }
 
+    fn settings_for(device: &impl Device, name: &str) -> (usize, ModeSettings) {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&crate::mode::ModeChoice::new(name));
+        (index, settings)
+    }
+
+    #[test]
+    fn every_registration_offers_consistent_modes() {
+        for registration in &REGISTRATIONS {
+            let (device, _) = device(registration.product_id, vec![]);
+            let modes = device.modes();
+            assert!(!modes.is_empty(), "{}", registration.name);
+            assert!(
+                crate::mode::check_modes(&modes).is_empty(),
+                "{}",
+                registration.name
+            );
+            assert!(device.zone_modes(0).is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_what_set_colors_sends() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::WHITE, Rgb::BLACK, Rgb::new(9, 8, 7)];
+        let (mut by_colors, colors_log) = device(0x184C, vec![]);
+        by_colors.set_colors(&colors).unwrap();
+
+        let (mut by_mode, mode_log) = device(0x184C, vec![]);
+        let (index, settings) = settings_for(&by_mode, "Direct");
+        by_mode.set_mode(index, &settings, &colors).unwrap();
+
+        assert_eq!(*colors_log.lock().unwrap(), *mode_log.lock().unwrap());
+        assert_eq!(mode_log.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn rival3_breathing_sends_colours_then_the_effect() {
+        let (mut mouse, log) = device(0x184C, vec![]);
+        let (index, settings) = settings_for(&mouse, "Breathing");
+        mouse.set_mode(index, &settings, &[Rgb::WHITE; 4]).unwrap();
+
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(
+            sent[0],
+            Sent::Write(vec![0x00, 0x05, 0x00, 1, 0xFF, 0xFF, 0xFF, 0x00])
+        );
+        // Speed 1: effect 3 - 1
+        assert_eq!(sent[4], Sent::Write(vec![0x00, 0x06, 0x00, 0x02]));
+    }
+
+    #[test]
+    fn effects_without_colours_need_none() {
+        let (mut mouse, log) = device(0x184C, vec![]);
+        let (index, settings) = settings_for(&mouse, "Spectrum Cycle");
+        mouse.set_mode(index, &settings, &[]).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![Sent::Write(vec![0x00, 0x06, 0x00, 0x00])]
+        );
+
+        // Colours the mode shows must be complete
+        let (index, settings) = settings_for(&mouse, "Breathing");
+        assert!(mouse.set_mode(index, &settings, &[Rgb::WHITE]).is_err());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_unknown_modes_and_zone_modes() {
+        let (mut mouse, log) = device(0x1702, vec![]);
+        let settings = mouse.modes()[0].settings(&crate::mode::ModeChoice::new("Direct"));
+        assert!(mouse.set_mode(7, &settings, &[Rgb::WHITE]).is_err());
+        assert!(mouse.set_zone_mode(0, 0, &settings, &[Rgb::WHITE]).is_err());
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apex_onboard_round_trip_on_gen3() {
+        let mut reply = vec![0x90];
+        reply.extend_from_slice(b"1.19.7");
+        let (mut apex, log) = device(0x1614, vec![reply.clone(), reply]);
+        let (onboard, settings) = settings_for(&apex, "Onboard");
+        apex.set_mode(onboard, &settings, &[Rgb::BLACK; 112])
+            .unwrap();
+
+        // Firmware query, its answer, the init report, then the onboard switch
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(matches!(&sent[0], Sent::Write(report) if report[..3] == [0, 0x90, 0]));
+        assert_eq!(sent[1], Sent::Read);
+        assert!(matches!(&sent[2], Sent::Feature(report) if report[..2] == [0, 0x4B]));
+        assert!(matches!(&sent[3], Sent::Write(report) if report[..2] == [0, 0x41]));
+
+        // Colours again: the keyboard is initialised once more first
+        log.lock().unwrap().clear();
+        apex.set_colors(&[Rgb::BLACK; 112]).unwrap();
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(matches!(&sent[2], Sent::Feature(report) if report[..2] == [0, 0x4B]));
+        assert!(matches!(&sent[3], Sent::Feature(report) if report[1] == 0x40));
+
+        // And no further initialisation for the next update
+        log.lock().unwrap().clear();
+        apex.set_colors(&[Rgb::BLACK; 112]).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_updates_leave_the_session_alone() {
+        struct Broken;
+
+        impl Transport for Broken {
+            fn write_report(&mut self, _report: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("unplugged"))
+            }
+
+            fn send_feature(&mut self, _report: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("unplugged"))
+            }
+
+            fn read_report(&mut self, _buffer: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let registration = REGISTRATIONS
+            .iter()
+            .find(|registration| registration.product_id == 0x183C)
+            .unwrap();
+        let mut mouse = SteelSeriesDevice::new(
+            build_info(&node(0x183C, Some(0), &[]), registration),
+            Broken,
+            registration.family,
+            0x183C,
+        );
+        let (index, settings) = settings_for(&mouse, "Rainbow");
+        assert!(mouse.set_mode(index, &settings, &[Rgb::WHITE; 10]).is_err());
+        assert!(mouse.session.first);
+    }
+
     #[test]
     fn imports_openrgb_controllers() {
         let profile = r#"{"controllers": [{
@@ -661,5 +890,81 @@ mod tests {
         let mut other = controllers[0].clone();
         other.vendor = "Logitech".to_string();
         assert!(import_with(&other, &nodes).is_none());
+    }
+
+    /// The Gen3 firmware answer the Apex Pro TKL upgrades on.
+    fn gen3_reply() -> Vec<u8> {
+        let mut reply = vec![0x90];
+        reply.extend_from_slice(b"1.19.7");
+        reply
+    }
+
+    /// The traffic of `set_colors` on a fresh device and of `set_colors`
+    /// right after the mode `name` ran on another one.
+    fn colors_after_mode(
+        product_id: u16,
+        name: &str,
+        replies: &[Vec<u8>],
+    ) -> (Vec<Sent>, Vec<Sent>) {
+        let (mut fresh, fresh_log) = device(product_id, replies.to_vec());
+        let colors = vec![Rgb::new(10, 20, 30); fresh.info().led_count()];
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_log.lock().unwrap().clone();
+
+        let (mut mouse, log) = device(product_id, replies.to_vec());
+        let (index, settings) = settings_for(&mouse, name);
+        mouse.set_mode(index, &settings, &colors).unwrap();
+        log.lock().unwrap().clear();
+        mouse.set_colors(&colors).unwrap();
+        let actual = log.lock().unwrap().clone();
+
+        (expected, actual)
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let gen3 = vec![gen3_reply(), gen3_reply()];
+
+        for (product_id, name, replies) in [
+            (0x1702, "Pulsate", vec![]),
+            (0x1710, "Pulsate", vec![]),
+            (0x1724, "Pulsate", vec![]),
+            (0x172B, "Pulsate", vec![]),
+            (0x1700, "Pulsate", vec![]),
+            (0x1720, "Breathing", vec![]),
+            (0x1720, "Rainbow", vec![]),
+            (0x184C, "Breathing", vec![]),
+            (0x184C, "Spectrum Cycle", vec![]),
+            (0x184C, "Rainbow Breathing", vec![]),
+            (0x1838, "Rainbow Breathing", vec![]),
+            // Rival 5: the reactive effect is switched off by the first
+            // update of a node, also after a mode that did not send that
+            (0x183C, "Reactive", vec![]),
+            (0x183C, "Rainbow", vec![]),
+            (0x12EC, "Off", vec![]),
+            (0x12EC, "Breathe", vec![]),
+            (0x12EC, "Color Shift - Rainbow", vec![]),
+            (0x1612, "Onboard", vec![]),
+            (0x1614, "Onboard", gen3),
+            // Apex M750: LED control is enabled by the first update, also
+            // after "Onboard", which sends nothing
+            (0x0616, "Onboard", vec![]),
+        ] {
+            let (expected, actual) = colors_after_mode(product_id, name, &replies);
+
+            assert!(!expected.is_empty(), "{product_id:04x} {name}");
+            assert_eq!(actual, expected, "{product_id:04x} {name}");
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_resends_the_apex3_tkl_colours() {
+        // The wave sets the default brightness, so the colour update only
+        // differs from a fresh one by the brightness report it can skip.
+        let (expected, actual) = colors_after_mode(0x1622, "Rainbow Wave", &[]);
+
+        assert_eq!(expected.len(), 2);
+        assert_eq!(actual, expected[..1]);
+        assert!(matches!(&actual[0], Sent::Write(report) if report[..3] == [0, 0x21, 0xFF]));
     }
 }

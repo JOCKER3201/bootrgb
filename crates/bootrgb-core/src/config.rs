@@ -17,7 +17,17 @@
 //!       "enabled": true,
 //!       "colors": ["ff0000"],
 //!       "zone_sizes": [],
-//!       "options": { "lighting_source": "card" }
+//!       "options": { "lighting_source": "card" },
+//!       "mode": { "name": "Breathing", "speed": 2, "color_mode": "per-led" }
+//!     },
+//!     {
+//!       "id": "hid:048d:5711:usb-0000:0d:00.0-6",
+//!       "name": "X870 AORUS ELITE WIFI7",
+//!       "enabled": true,
+//!       "colors": ["0000ff"],
+//!       "zone_sizes": [],
+//!       "mode": { "name": "Color Cycle", "speed": 1 },
+//!       "zone_modes": [null, { "name": "Static", "colors": ["ffffff"] }]
 //!     }
 //!   ],
 //!   "disabled_drivers": ["wooting"],
@@ -39,6 +49,22 @@
 //! [`crate::DeviceOption`]s; [`apply`] writes one only when the device
 //! reports a different value, and sends no colours while the device's LEDs
 //! follow another controller ([`crate::Device::external_control`]).
+//! `mode` (left out when unset) picks one of the device's lighting modes by
+//! its OpenRGB name ([`crate::Device::modes`]) and the parameters the user
+//! set (`speed`, `brightness`, `direction`, `color_mode`, `colors`, all
+//! optional; the mode's own defaults fill the gaps, see
+//! [`crate::mode::ModeInfo::settings`]). Without `mode` the colours are shown
+//! as before ([`crate::Device::set_colors`]). `zone_modes` (left out when
+//! empty) holds one entry per zone for devices with zone-specific modes,
+//! `null` for zones that follow the device. [`apply_modes`] runs the device
+//! mode with the per-LED `colors`, then the zone modes; a mode name the
+//! device does not have is reported and the colours are shown instead. A
+//! mode with colours of its own takes them from the entry's `colors` when
+//! its `colors` are not set ([`crate::mode::ModeInfo::seed_choice`]).
+//! Parameters outside what the mode offers are clamped or ignored and
+//! reported as warnings ([`mode_warnings`]); members of a `mode` object or a
+//! `zone_modes` entry that this version does not know are kept on load,
+//! written back on save ([`ModeExtras`]) and reported as warnings too.
 //! `disabled_drivers` lists drivers that are not run. Drivers in
 //! [`crate::drivers::DEFAULT_DISABLED`] (Wooting, which users drive with
 //! Wootility) are off unless listed in `enabled_drivers`.
@@ -61,6 +87,7 @@ use crate::error::Error;
 use crate::hid;
 use crate::id::{self, DeviceId};
 use crate::json::{self, Value};
+use crate::mode::{find_mode, ColorMode, Direction, ModeChoice, ModeInfo};
 use crate::serial;
 use crate::smbus;
 use crate::usb;
@@ -100,7 +127,7 @@ pub fn user_config_path_in(home: &Path) -> PathBuf {
 }
 
 /// Settings for one device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceConfig {
     pub id: String,
     /// Name at the time of saving, so the file is readable by humans.
@@ -111,6 +138,52 @@ pub struct DeviceConfig {
     /// Wanted option values (`lighting_source` = `card`), see
     /// [`crate::DeviceOption`].
     pub options: Vec<(String, String)>,
+    /// The lighting mode of the whole device ([`crate::Device::modes`]);
+    /// `None` shows `colors` the way it always did
+    /// ([`crate::Device::set_colors`]).
+    pub mode: Option<ModeChoice>,
+    /// One entry per zone for devices with zone-specific modes
+    /// ([`crate::Device::zone_modes`]); `None` (or a missing entry) means
+    /// the zone follows the device. Empty for most devices.
+    pub zone_modes: Vec<Option<ModeChoice>>,
+    /// Members of `mode` and of the `zone_modes` entries this version does
+    /// not know, written back unchanged.
+    pub mode_extras: ModeExtras,
+}
+
+/// Members of a device entry's `mode` object and `zone_modes` entries that
+/// this version does not know. Like unknown top-level keys they are kept on
+/// load and written back on save (next to their mode, so they go when it
+/// goes), and [`apply_modes`] warns about them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModeExtras {
+    /// Unknown members of `mode`.
+    pub mode: Vec<(String, Value)>,
+    /// Per zone, the unknown members of its `zone_modes` entry; no trailing
+    /// empty entries.
+    pub zones: Vec<Vec<(String, Value)>>,
+}
+
+impl ModeExtras {
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_empty() && self.zones.is_empty()
+    }
+
+    /// The unknown members of zone `zone`'s entry.
+    pub fn zone(&self, zone: usize) -> &[(String, Value)] {
+        self.zones.get(zone).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces the unknown members of zone `zone`'s entry.
+    pub fn set_zone(&mut self, zone: usize, members: Vec<(String, Value)>) {
+        if self.zones.len() <= zone {
+            self.zones.resize(zone + 1, Vec::new());
+        }
+        self.zones[zone] = members;
+        while self.zones.last().is_some_and(Vec::is_empty) {
+            self.zones.pop();
+        }
+    }
 }
 
 impl DeviceConfig {
@@ -122,6 +195,31 @@ impl DeviceConfig {
             colors,
             zone_sizes: Vec::new(),
             options: Vec::new(),
+            mode: None,
+            zone_modes: Vec::new(),
+            mode_extras: ModeExtras::default(),
+        }
+    }
+
+    /// The mode configured for zone `zone`, `None` when it follows the
+    /// device.
+    pub fn zone_mode(&self, zone: usize) -> Option<&ModeChoice> {
+        self.zone_modes.get(zone).and_then(Option::as_ref)
+    }
+
+    /// Sets (or with `None` clears) the mode of zone `zone`; the list grows
+    /// as needed and loses trailing empty entries. Clearing it drops the
+    /// unknown members of its entry too.
+    pub fn set_zone_mode(&mut self, zone: usize, mode: Option<ModeChoice>) {
+        if mode.is_none() {
+            self.mode_extras.set_zone(zone, Vec::new());
+        }
+        if self.zone_modes.len() <= zone {
+            self.zone_modes.resize(zone + 1, None);
+        }
+        self.zone_modes[zone] = mode;
+        while self.zone_modes.last().is_some_and(Option::is_none) {
+            self.zone_modes.pop();
         }
     }
 
@@ -278,6 +376,8 @@ fn parse_device(value: &Value) -> Result<DeviceConfig, Error> {
             .collect::<Result<Vec<(String, String)>, Error>>()?,
     };
 
+    let (mode, zone_modes, mode_extras) = read_modes(value, &id)?;
+
     Ok(DeviceConfig {
         name: value
             .get("name")
@@ -289,7 +389,218 @@ fn parse_device(value: &Value) -> Result<DeviceConfig, Error> {
         colors,
         zone_sizes,
         options,
+        mode,
+        zone_modes,
+        mode_extras,
     })
+}
+
+/// A device entry's `mode`, its `zone_modes` and the members of their
+/// objects this version does not know, as [`read_modes`] returns them.
+pub type EntryModes = (Option<ModeChoice>, Vec<Option<ModeChoice>>, ModeExtras);
+
+/// The `mode` and `zone_modes` members of the device object `object`, read
+/// the way a configuration entry stores them, with the members of the mode
+/// objects this version does not know. `owner` names the entry in error
+/// messages. For front ends that keep modes in files of their own.
+pub fn read_modes(object: &Value, owner: &str) -> Result<EntryModes, Error> {
+    let mut extras = ModeExtras::default();
+
+    let mode = match object.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(mode) => {
+            let (choice, unknown) = parse_mode(mode, owner, "mode")?;
+            extras.mode = unknown;
+            Some(choice)
+        }
+    };
+
+    let mut zone_modes = Vec::new();
+    if let Some(list) = object
+        .get("zone_modes")
+        .filter(|list| **list != Value::Null)
+    {
+        let list = list
+            .as_array()
+            .ok_or_else(|| Error::config(format!("{owner}: `zone_modes` must be a list")))?;
+
+        for (zone, item) in list.iter().enumerate() {
+            zone_modes.push(match item {
+                Value::Null => None,
+                item => {
+                    let (choice, unknown) =
+                        parse_mode(item, owner, &format!("zone_modes[{zone}]"))?;
+                    extras.set_zone(zone, unknown);
+                    Some(choice)
+                }
+            });
+        }
+    }
+
+    Ok((mode, zone_modes, extras))
+}
+
+/// Appends `mode` and `zone_modes` to the members of a device object the
+/// way [`Config::to_value`] writes them (each left out when empty), with the
+/// unknown members of `extras` next to their mode. The inverse of
+/// [`read_modes`].
+pub fn write_modes(
+    members: &mut Vec<(String, Value)>,
+    mode: Option<&ModeChoice>,
+    zone_modes: &[Option<ModeChoice>],
+    extras: &ModeExtras,
+) {
+    if let Some(mode) = mode {
+        members.push(("mode".into(), mode_to_value(mode, &extras.mode)));
+    }
+
+    if zone_modes.iter().any(Option::is_some) {
+        members.push((
+            "zone_modes".into(),
+            Value::Array(
+                zone_modes
+                    .iter()
+                    .enumerate()
+                    .map(|(zone, mode)| {
+                        mode.as_ref()
+                            .map_or(Value::Null, |mode| mode_to_value(mode, extras.zone(zone)))
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+}
+
+/// The members of a mode object that [`parse_mode`] reads.
+const MODE_KEYS: [&str; 6] = [
+    "name",
+    "speed",
+    "brightness",
+    "direction",
+    "color_mode",
+    "colors",
+];
+
+/// `{"name": "Breathing", "speed": 2, "brightness": 100, "direction":
+/// "right", "color_mode": "per-led", "colors": ["ff0000"]}`; everything but
+/// `name` is optional. The members it does not know come back as well.
+fn parse_mode(
+    value: &Value,
+    id: &str,
+    what: &str,
+) -> Result<(ModeChoice, Vec<(String, Value)>), Error> {
+    let problem = |message: String| Error::config(format!("{id}: `{what}` {message}"));
+
+    let Some(members) = value.as_object() else {
+        return Err(problem("must be an object".into()));
+    };
+    let unknown = members
+        .iter()
+        .filter(|(key, _)| !MODE_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| problem("needs a `name`".into()))?
+        .to_string();
+
+    let number = |key: &str| match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(item) => match item.as_f64() {
+            Some(number) if number >= 0.0 && number.fract() == 0.0 && number <= u32::MAX as f64 => {
+                Ok(Some(number as u32))
+            }
+            _ => Err(problem(format!("`{key}` must be a whole number"))),
+        },
+    };
+
+    let direction = match value.get("direction") {
+        None | Some(Value::Null) => None,
+        Some(item) => Some(
+            item.as_str()
+                .and_then(Direction::parse)
+                .ok_or_else(|| problem("has an unknown `direction`".into()))?,
+        ),
+    };
+
+    let color_mode = match value.get("color_mode") {
+        None | Some(Value::Null) => None,
+        Some(item) => Some(
+            item.as_str()
+                .and_then(ColorMode::parse)
+                .ok_or_else(|| problem("has an unknown `color_mode`".into()))?,
+        ),
+    };
+
+    let colors = match value.get("colors") {
+        None | Some(Value::Null) => None,
+        Some(list) => Some(
+            list.as_array()
+                .ok_or_else(|| problem("`colors` must be a list".into()))?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .and_then(Rgb::parse)
+                        .ok_or_else(|| problem("`colors` must hold RRGGBB colours".into()))
+                })
+                .collect::<Result<Vec<Rgb>, Error>>()?,
+        ),
+    };
+
+    let choice = ModeChoice {
+        name,
+        speed: number("speed")?,
+        brightness: number("brightness")?,
+        direction,
+        color_mode,
+        colors,
+    };
+
+    Ok((choice, unknown))
+}
+
+/// The JSON form of `choice` followed by the unknown members `extra`;
+/// parameters left to the mode's defaults are left out.
+fn mode_to_value(choice: &ModeChoice, extra: &[(String, Value)]) -> Value {
+    let mut members = vec![("name".into(), Value::String(choice.name.clone()))];
+
+    if let Some(speed) = choice.speed {
+        members.push(("speed".into(), Value::Number(f64::from(speed))));
+    }
+    if let Some(brightness) = choice.brightness {
+        members.push(("brightness".into(), Value::Number(f64::from(brightness))));
+    }
+    if let Some(direction) = choice.direction {
+        members.push(("direction".into(), Value::String(direction.as_str().into())));
+    }
+    if let Some(color_mode) = choice.color_mode {
+        members.push((
+            "color_mode".into(),
+            Value::String(color_mode.as_str().into()),
+        ));
+    }
+    if let Some(colors) = &choice.colors {
+        members.push((
+            "colors".into(),
+            Value::Array(
+                colors
+                    .iter()
+                    .map(|color| Value::String(color.to_hex()))
+                    .collect(),
+            ),
+        ));
+    }
+    members.extend(
+        extra
+            .iter()
+            .filter(|(key, _)| !MODE_KEYS.contains(&key.as_str()))
+            .cloned(),
+    );
+
+    Value::Object(members)
 }
 
 impl Config {
@@ -411,6 +722,13 @@ impl Config {
                         ),
                     ));
                 }
+
+                write_modes(
+                    &mut members,
+                    device.mode.as_ref(),
+                    &device.zone_modes,
+                    &device.mode_extras,
+                );
 
                 Value::Object(members)
             })
@@ -563,7 +881,7 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<(), Error> {
 /// What [`apply`] did.
 #[derive(Debug, Default)]
 pub struct ApplyReport {
-    /// Devices whose colours were set.
+    /// Devices whose colours or lighting modes were set.
     pub applied: Vec<String>,
     /// Configured devices that are disabled.
     pub disabled: Vec<String>,
@@ -571,13 +889,28 @@ pub struct ApplyReport {
     pub missing: Vec<String>,
     /// Detected devices without an entry in the configuration.
     pub unconfigured: Vec<String>,
-    /// Devices where resizing, setting an option or setting colours failed.
+    /// Devices where resizing, setting an option, colours or a mode failed,
+    /// or whose configured mode the device does not have (one entry per
+    /// problem).
     pub failed: Vec<(String, Error)>,
     /// Options written, as `<id>: <key> = <value>`.
     pub options_set: Vec<String>,
     /// Devices whose colours were not sent, with the reason (their LEDs
     /// follow another controller).
     pub skipped: Vec<(String, String)>,
+    /// Lighting modes set, as `<id>: mode = <name>` for the device mode and
+    /// `<id> zone <n>: mode = <name>` for a zone mode.
+    pub modes_set: Vec<String>,
+    /// Configured modes that were not sent, with the reason: as
+    /// (`<id> zone <n>`, reason) when the device mode covers the whole
+    /// device, and as (`<id>`, reason) for an entry left alone because the
+    /// firmware keeps its modes itself ([`apply_found`] without
+    /// `resend_saved`).
+    pub modes_skipped: Vec<(String, String)>,
+    /// Configured mode parameters that were clamped or ignored, and unknown
+    /// members of mode objects ([`mode_warnings`]), as (`<id>`, warning).
+    /// They do not make the apply fail.
+    pub warnings: Vec<(String, String)>,
 }
 
 impl ApplyReport {
@@ -588,24 +921,39 @@ impl ApplyReport {
 
 /// Applies the configuration to detected devices: for every enabled device
 /// entry, first resizes zones, then writes the options whose value differs
-/// from what the device reports, then sets the colours. Disabled devices and
-/// devices without colours are left alone, and so are the colours of a
+/// from what the device reports, then sets the colours or the configured
+/// lighting modes ([`apply_modes`]). Disabled devices and devices without
+/// colours or modes are left alone, and so are the colours and modes of a
 /// device whose LEDs follow another controller.
 pub fn apply(config: &Config, devices: &mut [Box<dyn Device>]) -> ApplyReport {
-    apply_entries(config, devices, true)
+    apply_entries(config, devices, true, true)
 }
 
 /// [`apply`] for a part of the detected devices (one driver's, during
-/// detection): entries whose device is not among `devices` are left out
-/// of the report instead of being counted as missing.
-pub fn apply_found(config: &Config, devices: &mut [Box<dyn Device>]) -> ApplyReport {
-    apply_entries(config, devices, false)
+/// detection), as the boot service runs it: entries whose device is not
+/// among `devices` are left out of the report instead of being counted as
+/// missing.
+///
+/// Without `resend_saved`, an entry with a configured mode that the
+/// firmware stores itself on every change
+/// ([`crate::mode::ModeFlags::AUTOMATIC_SAVE`], see [`saved_modes`]) is
+/// left alone and reported in [`ApplyReport::modes_skipped`]: the device
+/// already shows that mode after a restart, and sending it again would
+/// rewrite its flash or onboard profile at every boot. Its colours are
+/// not sent either, since they would replace the stored mode.
+pub fn apply_found(
+    config: &Config,
+    devices: &mut [Box<dyn Device>],
+    resend_saved: bool,
+) -> ApplyReport {
+    apply_entries(config, devices, false, resend_saved)
 }
 
 fn apply_entries(
     config: &Config,
     devices: &mut [Box<dyn Device>],
     report_missing: bool,
+    resend_saved: bool,
 ) -> ApplyReport {
     let mut report = ApplyReport::default();
 
@@ -615,7 +963,7 @@ fn apply_entries(
         }
     }
 
-    'entries: for entry in &config.devices {
+    for entry in &config.devices {
         let Some(device) = devices
             .iter_mut()
             .find(|device| device.info().id == entry.id)
@@ -637,19 +985,9 @@ fn apply_entries(
             continue;
         }
 
-        for (zone, &size) in entry.zone_sizes.iter().enumerate() {
-            let Some(info) = device.info().zones.get(zone) else {
-                break;
-            };
-
-            if info.resizable.is_none() || info.led_count == size {
-                continue;
-            }
-
-            if let Err(err) = device.resize_zone(zone, size) {
-                report.failed.push((entry.id.clone(), err));
-                continue 'entries;
-            }
+        if let Err(err) = resize_zones(&mut **device, &entry.zone_sizes) {
+            report.failed.push((entry.id.clone(), err));
+            continue;
         }
 
         // A failed option is reported; the colours are still tried.
@@ -668,26 +1006,321 @@ fn apply_entries(
             continue;
         }
 
-        let colors = entry.colors_for(device.info().led_count());
+        if !resend_saved {
+            let saved = saved_modes(&**device, entry);
+            if !saved.is_empty() {
+                report.modes_skipped.push((
+                    entry.id.clone(),
+                    format!(
+                        "nothing sent: the firmware keeps {} itself (`bootrgb apply --force` \
+                         sends it again)",
+                        saved.join(", ")
+                    ),
+                ));
+                continue;
+            }
+        }
 
-        if colors.is_empty() {
+        let lighting = apply_modes(&mut **device, entry);
+
+        if lighting.sent {
+            report.applied.push(entry.id.clone());
+        }
+        if let Some(mode) = &lighting.mode {
+            report
+                .modes_set
+                .push(format!("{}: mode = {mode}", entry.id));
+        }
+        for (zone, mode) in &lighting.zone_modes {
+            report
+                .modes_set
+                .push(format!("{} zone {zone}: mode = {mode}", entry.id));
+        }
+        for (zone, reason) in lighting.skipped {
+            report
+                .modes_skipped
+                .push((format!("{} zone {zone}", entry.id), reason));
+        }
+        report.failed.extend(
+            lighting
+                .errors
+                .into_iter()
+                .map(|err| (entry.id.clone(), err)),
+        );
+        report.warnings.extend(
+            lighting
+                .warnings
+                .into_iter()
+                .map(|warning| (entry.id.clone(), warning)),
+        );
+    }
+
+    report
+}
+
+/// Resizes the resizable zones of `device` to `sizes` (one LED count per
+/// zone, as [`DeviceConfig::zone_sizes`] holds them); fixed zones,
+/// unchanged sizes and entries past the last zone are skipped. Stops at the
+/// first error.
+pub fn resize_zones(device: &mut dyn Device, sizes: &[usize]) -> Result<(), Error> {
+    for (zone, &size) in sizes.iter().enumerate() {
+        let Some(info) = device.info().zones.get(zone) else {
+            break;
+        };
+
+        if info.resizable.is_none() || info.led_count == size {
             continue;
         }
 
-        // A panicking driver must not cost the other devices their colours
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.set_colors(&colors)))
-                .unwrap_or_else(|_| {
-                    Err(Error::protocol("the driver panicked while setting colours"))
-                });
+        guarded("resizing a zone", || device.resize_zone(zone, size))?;
+    }
 
-        match result {
-            Ok(()) => report.applied.push(entry.id.clone()),
-            Err(err) => report.failed.push((entry.id.clone(), err)),
+    Ok(())
+}
+
+/// What is wrong with `entry`'s configured modes on `device` that does not
+/// stop them, one message per problem: parameters that
+/// [`ModeInfo::settings`] clamps or ignores ([`ModeInfo::check_choice`]) and
+/// members of the mode objects this version does not know
+/// ([`DeviceConfig::mode_extras`]). Mode names the device does not have are
+/// left to [`apply_modes`], which reports them as errors. No I/O.
+pub fn mode_warnings(device: &dyn Device, entry: &DeviceConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut check =
+        |prefix: &str, modes: &[ModeInfo], choice: &ModeChoice, extra: &[(String, Value)]| {
+            if let Some(index) = find_mode(modes, &choice.name) {
+                for problem in modes[index].check_choice(choice) {
+                    warnings.push(format!("{prefix}: {problem}"));
+                }
+            }
+            for (key, _) in extra {
+                warnings.push(format!(
+                    "{prefix}: unknown key `{key}` (ignored, kept in the file)"
+                ));
+            }
+        };
+
+    if let Some(choice) = &entry.mode {
+        check("mode", &device.modes(), choice, &entry.mode_extras.mode);
+    }
+
+    for (zone, choice) in entry.zone_modes.iter().enumerate() {
+        let Some(choice) = choice else {
+            continue;
+        };
+        let (prefix, modes) = match device.info().zones.get(zone) {
+            Some(info) => (
+                format!("zone {zone} ({}) mode", info.name),
+                device.zone_modes(zone),
+            ),
+            None => (format!("zone {zone} mode"), Vec::new()),
+        };
+        check(&prefix, &modes, choice, entry.mode_extras.zone(zone));
+    }
+
+    warnings
+}
+
+/// The configured modes of `entry` (device mode and zone modes) that the
+/// firmware stores itself on every change
+/// ([`crate::mode::ModeFlags::AUTOMATIC_SAVE`]), as `` `name` `` and
+/// `` `name` (zone n) ``. Modes the device does not have are left out.
+pub fn saved_modes(device: &dyn Device, entry: &DeviceConfig) -> Vec<String> {
+    let mut saved = Vec::new();
+
+    if let Some(choice) = &entry.mode {
+        let modes = device.modes();
+        if let Some(index) = find_mode(&modes, &choice.name) {
+            if modes[index].saves_automatically() {
+                saved.push(format!("`{}`", modes[index].name));
+            }
+        }
+    }
+    for (zone, choice) in entry.zone_modes.iter().enumerate() {
+        let Some(choice) = choice else {
+            continue;
+        };
+        let modes = device.zone_modes(zone);
+        if let Some(index) = find_mode(&modes, &choice.name) {
+            if modes[index].saves_automatically() {
+                saved.push(format!("`{}` (zone {zone})", modes[index].name));
+            }
+        }
+    }
+
+    saved
+}
+
+/// What [`apply_modes`] did to one device.
+#[derive(Debug, Default)]
+pub struct ModesReport {
+    /// Whether colours or a mode reached the device.
+    pub sent: bool,
+    /// The name of the device mode that was set; `None` when the colours
+    /// went through [`Device::set_colors`] or nothing was sent.
+    pub mode: Option<String>,
+    /// Zone modes that were set: (zone index, mode name).
+    pub zone_modes: Vec<(usize, String)>,
+    /// Configured zone modes that were not sent: (zone index, reason).
+    pub skipped: Vec<(usize, String)>,
+    /// What went wrong: unknown modes or zones, driver errors.
+    pub errors: Vec<Error>,
+    /// What was clamped, ignored or not understood ([`mode_warnings`]).
+    pub warnings: Vec<String>,
+}
+
+/// Shows one device entry's lighting, after options and zone sizes: with
+/// `mode` set, runs that mode of [`Device::modes`] with the entry's
+/// parameters ([`ModeInfo::settings`]) and per-LED colours; without it (or
+/// when the device has no mode of that name, which is reported as an
+/// error) shows the colours with [`Device::set_colors`], as long as there
+/// are any. Then runs every configured zone mode with that zone's colours,
+/// unless the device mode has [`crate::mode::ModeFlags::REQUIRES_ENTIRE_DEVICE`].
+/// Modes get white for every LED when the entry has no colours. A mode with
+/// colours of its own whose choice sets none takes them from the entry's
+/// colours ([`ModeInfo::seed_choice`]). Parameters that do not fit are
+/// clamped and reported in [`ModesReport::warnings`]. Does not look at
+/// [`Device::external_control`] or at `enabled`; [`apply`] does.
+pub fn apply_modes(device: &mut dyn Device, entry: &DeviceConfig) -> ModesReport {
+    let mut report = ModesReport {
+        warnings: mode_warnings(&*device, entry),
+        ..ModesReport::default()
+    };
+    let led_count = device.info().led_count();
+    let colors = entry.colors_for(led_count);
+    let led_colors = if colors.is_empty() {
+        vec![Rgb::WHITE; led_count]
+    } else {
+        colors.clone()
+    };
+    let mut device_mode: Option<ModeInfo> = None;
+
+    let show_colors = match &entry.mode {
+        None => true,
+        Some(choice) => {
+            let modes = device.modes();
+
+            match find_mode(&modes, &choice.name) {
+                Some(index) => {
+                    let mode = &modes[index];
+                    let settings = mode.settings(&mode.seed_choice(choice, &colors));
+
+                    match guarded("setting a mode", || {
+                        device.set_mode(index, &settings, &led_colors)
+                    }) {
+                        Ok(()) => {
+                            report.sent = true;
+                            report.mode = Some(mode.name.clone());
+                        }
+                        Err(err) => report.errors.push(err),
+                    }
+                    device_mode = Some(mode.clone());
+                    false
+                }
+                None => {
+                    report
+                        .errors
+                        .push(unknown_mode(&device.info().name, &choice.name, &modes));
+                    true
+                }
+            }
+        }
+    };
+
+    if show_colors && !colors.is_empty() {
+        match guarded("setting colours", || device.set_colors(&colors)) {
+            Ok(()) => report.sent = true,
+            Err(err) => report.errors.push(err),
+        }
+    }
+
+    for (zone, choice) in entry.zone_modes.iter().enumerate() {
+        let Some(choice) = choice else {
+            continue;
+        };
+        let name = device.info().name.clone();
+
+        let Some(info) = device.info().zones.get(zone) else {
+            report.errors.push(Error::config(format!(
+                "{name}: zone {zone} has a mode, but the device has {} zone(s)",
+                device.info().zones.len()
+            )));
+            continue;
+        };
+
+        if let Some(mode) = device_mode
+            .as_ref()
+            .filter(|mode| mode.requires_entire_device())
+        {
+            report.skipped.push((
+                zone,
+                format!(
+                    "`{}` not sent: the device mode `{}` covers the whole device",
+                    choice.name, mode.name
+                ),
+            ));
+            continue;
+        }
+
+        let zone_name = info.name.clone();
+        let offset = device.info().zone_offset(zone);
+        let leds = offset..offset + info.led_count;
+        let zone_colors = led_colors[leds.clone()].to_vec();
+        let configured = colors.get(leds).unwrap_or(&[]).to_vec();
+        let modes = device.zone_modes(zone);
+
+        let Some(index) = find_mode(&modes, &choice.name) else {
+            report.errors.push(unknown_mode(
+                &format!("{name} zone {zone} ({zone_name})"),
+                &choice.name,
+                &modes,
+            ));
+            continue;
+        };
+        let mode = &modes[index];
+        let settings = mode.settings(&mode.seed_choice(choice, &configured));
+
+        match guarded("setting a zone mode", || {
+            device.set_zone_mode(zone, index, &settings, &zone_colors)
+        }) {
+            Ok(()) => {
+                report.sent = true;
+                report.zone_modes.push((zone, mode.name.clone()));
+            }
+            Err(err) => report.errors.push(err),
         }
     }
 
     report
+}
+
+/// The error for a configured mode name `wanted` that `modes` lacks.
+fn unknown_mode(what: &str, wanted: &str, modes: &[ModeInfo]) -> Error {
+    if modes.is_empty() {
+        return Error::config(format!(
+            "{what}: unknown mode `{wanted}`; it has no lighting modes"
+        ));
+    }
+
+    let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+    Error::config(format!(
+        "{what}: unknown mode `{wanted}`; modes: {}",
+        names.join(", ")
+    ))
+}
+
+/// Runs a driver call; a panicking driver must not cost the other devices
+/// their colours.
+fn guarded(what: &str, action: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .unwrap_or_else(|_| Err(Error::protocol(format!("the driver panicked while {what}"))))
+}
+
+/// The compact JSON text of `choice` as the configuration stores it under
+/// `mode` or in `zone_modes`, for front ends that tell users what to
+/// write.
+pub fn mode_json(choice: &ModeChoice) -> String {
+    mode_to_value(choice, &[]).to_json()
 }
 
 /// Writes option `key` = `value` unless the device already reports that
@@ -824,6 +1457,15 @@ mod tests {
                     colors: vec![Rgb::new(0, 255, 0), Rgb::new(1, 2, 3)],
                     zone_sizes: vec![],
                     options: vec![],
+                    mode: Some(ModeChoice {
+                        speed: Some(2),
+                        direction: Some(Direction::Right),
+                        color_mode: Some(ColorMode::ModeSpecific),
+                        colors: Some(vec![Rgb::new(0, 0, 255)]),
+                        ..ModeChoice::new("Breathing")
+                    }),
+                    zone_modes: vec![],
+                    mode_extras: ModeExtras::default(),
                 },
                 DeviceConfig {
                     id: "hid:048d:5711:usb-0000:0d:00.0-6".into(),
@@ -832,6 +1474,15 @@ mod tests {
                     colors: vec![Rgb::new(255, 0, 0)],
                     zone_sizes: vec![0, 30],
                     options: vec![("lighting_source".into(), "card".into())],
+                    mode: None,
+                    zone_modes: vec![
+                        None,
+                        Some(ModeChoice {
+                            brightness: Some(50),
+                            ..ModeChoice::new("Spectrum Cycle")
+                        }),
+                    ],
+                    mode_extras: ModeExtras::default(),
                 },
             ],
             disabled_drivers: vec!["logitech_hidpp20".into()],
@@ -1216,5 +1867,570 @@ mod tests {
         assert!(DeviceConfig::new("y", "", Vec::new())
             .colors_for(4)
             .is_empty());
+    }
+
+    #[test]
+    fn modes_in_the_file() {
+        let text = r#"{"version": 1, "devices": [{"id": "a",
+            "mode": {"name": "Breathing", "speed": 3, "color_mode": "random"},
+            "zone_modes": [null, {"name": "Static", "colors": ["00ff00"]}]}]}"#;
+        let config = Config::parse(text).unwrap();
+        let device = &config.devices[0];
+        assert_eq!(
+            device.mode,
+            Some(ModeChoice {
+                speed: Some(3),
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::new("Breathing")
+            })
+        );
+        assert_eq!(device.zone_mode(0), None);
+        assert_eq!(device.zone_mode(1).unwrap().name, "Static");
+        assert_eq!(device.zone_mode(7), None);
+        assert_eq!(Config::parse(&config.to_json()).unwrap(), config);
+
+        let plain = DeviceConfig::new("b", "", vec![Rgb::WHITE]);
+        let json = Config {
+            devices: vec![plain],
+            ..Config::default()
+        }
+        .to_json();
+        assert!(!json.contains("\"mode\"") && !json.contains("zone_modes"));
+
+        for bad in [
+            r#"{"version": 1, "devices": [{"id": "a", "mode": "Static"}]}"#,
+            r#"{"version": 1, "devices": [{"id": "a", "mode": {"speed": 1}}]}"#,
+            r#"{"version": 1, "devices": [{"id": "a", "mode": {"name": "X", "speed": -1}}]}"#,
+            r#"{"version": 1, "devices": [{"id": "a", "mode": {"name": "X", "direction": "in"}}]}"#,
+            r#"{"version": 1, "devices": [{"id": "a", "mode": {"name": "X", "colors": ["red"]}}]}"#,
+            r#"{"version": 1, "devices": [{"id": "a", "zone_modes": {"0": {"name": "X"}}}]}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zone_mode_list_stays_short() {
+        let mut device = DeviceConfig::new("a", "", Vec::new());
+        device.set_zone_mode(2, Some(ModeChoice::new("Static")));
+        assert_eq!(device.zone_modes.len(), 3);
+        device.set_zone_mode(0, Some(ModeChoice::new("Wave")));
+        device.set_zone_mode(2, None);
+        assert_eq!(device.zone_modes, [Some(ModeChoice::new("Wave"))]);
+        device.set_zone_mode(0, None);
+        assert!(device.zone_modes.is_empty());
+    }
+
+    /// A device with device modes and zone modes that records every call.
+    struct Moody {
+        info: DeviceInfo,
+        external: bool,
+        calls: Calls,
+    }
+
+    fn moody(external: bool) -> (Box<dyn Device>, Calls) {
+        let calls = Calls::default();
+        let device = Box::new(Moody {
+            info: DeviceInfo {
+                id: "board".into(),
+                name: "Board".into(),
+                vendor: String::new(),
+                kind: DeviceKind::Motherboard,
+                location: String::new(),
+                driver: "test".into(),
+                zones: vec![ZoneInfo::fixed("logo", 2), ZoneInfo::fixed("header", 3)],
+            },
+            external,
+            calls: calls.clone(),
+        });
+        (device, calls)
+    }
+
+    fn hex(colors: &[Rgb]) -> String {
+        colors
+            .iter()
+            .map(|color| color.to_hex())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    impl Device for Moody {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("colors {}", hex(colors)));
+            Ok(())
+        }
+
+        fn external_control(&self) -> Option<String> {
+            self.external.then(|| "follows the board".to_string())
+        }
+
+        fn modes(&self) -> Vec<ModeInfo> {
+            vec![
+                ModeInfo::new("Direct", 0).with_per_led_colors(),
+                ModeInfo::new("Breathing", 2)
+                    .with_speed(4, 0, 2)
+                    .with_per_led_colors()
+                    .with_random_colors(),
+                ModeInfo::new("Wave", 5)
+                    .with_speed(0, 10, 5)
+                    .with_directions(crate::mode::ModeFlags::DIRECTION_LR, Direction::Right)
+                    .with_flags(crate::mode::ModeFlags::REQUIRES_ENTIRE_DEVICE),
+                ModeInfo::new("Stored", 7).with_flags(crate::mode::ModeFlags::AUTOMATIC_SAVE),
+                // Like Fusion 2 USB "Static": mode colours, black by default
+                ModeInfo::new("Glow", 8).with_mode_colors(1, 2, &[Rgb::BLACK]),
+            ]
+        }
+
+        fn set_mode(
+            &mut self,
+            index: usize,
+            settings: &crate::mode::ModeSettings,
+            colors: &[Rgb],
+        ) -> Result<(), Error> {
+            let own = if settings.colors.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", hex(&settings.colors))
+            };
+            self.calls.lock().unwrap().push(format!(
+                "mode {index} speed {} {} {}{own} {}",
+                settings.speed,
+                settings.direction,
+                settings.color_mode,
+                hex(colors)
+            ));
+            Ok(())
+        }
+
+        fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+            if zone == 1 {
+                vec![
+                    ModeInfo::new("Static", 1).with_per_led_colors(),
+                    ModeInfo::new("Flashing", 3).with_mode_colors(1, 2, &[Rgb::WHITE]),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn set_zone_mode(
+            &mut self,
+            zone: usize,
+            index: usize,
+            settings: &crate::mode::ModeSettings,
+            colors: &[Rgb],
+        ) -> Result<(), Error> {
+            self.calls.lock().unwrap().push(format!(
+                "zone {zone} mode {index} [{}] {}",
+                hex(&settings.colors),
+                hex(colors)
+            ));
+            Ok(())
+        }
+    }
+
+    fn board_config(mode: Option<ModeChoice>, zone_modes: Vec<Option<ModeChoice>>) -> Config {
+        let mut entry = DeviceConfig::new(
+            "board",
+            "Board",
+            vec![Rgb::new(1, 0, 0), Rgb::new(2, 0, 0), Rgb::new(3, 0, 0)],
+        );
+        entry.mode = mode;
+        entry.zone_modes = zone_modes;
+        Config {
+            devices: vec![entry],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn applies_the_device_mode_with_settings_and_colours() {
+        let (device, calls) = moody(false);
+        let mode = ModeChoice {
+            speed: Some(9),
+            color_mode: Some(ColorMode::Random),
+            ..ModeChoice::new("breathing")
+        };
+        let report = apply(&board_config(Some(mode), vec![]), &mut [device]);
+        assert!(report.is_success(), "{:?}", report.failed);
+        assert_eq!(report.applied, ["board"]);
+        assert_eq!(report.modes_set, ["board: mode = Breathing"]);
+        // Speed clamped into 4 (slowest) .. 0 (fastest); colours padded to 5 LEDs
+        assert_eq!(
+            recorded(&calls),
+            ["mode 1 speed 4 left random 010000 020000 030000 030000 030000"]
+        );
+
+        // Without a mode the colours go out as before
+        let (device, calls) = moody(false);
+        let report = apply(&board_config(None, vec![]), &mut [device]);
+        assert!(report.modes_set.is_empty());
+        assert_eq!(report.applied, ["board"]);
+        assert_eq!(
+            recorded(&calls),
+            ["colors 010000 020000 030000 030000 030000"]
+        );
+    }
+
+    #[test]
+    fn unknown_modes_are_reported_and_the_colours_shown() {
+        let (device, calls) = moody(false);
+        let report = apply(
+            &board_config(Some(ModeChoice::new("Rainbow")), vec![]),
+            &mut [device],
+        );
+        assert!(!report.is_success());
+        assert_eq!(report.applied, ["board"]);
+        assert!(report.modes_set.is_empty());
+        let message = report.failed[0].1.to_string();
+        assert!(
+            message.contains("unknown mode `Rainbow`; modes: Direct, Breathing, Wave"),
+            "{message}"
+        );
+        assert_eq!(
+            recorded(&calls),
+            ["colors 010000 020000 030000 030000 030000"]
+        );
+
+        // A device without modes, and an unknown zone mode
+        let (device, calls) = Switchable::boxed(Some("card"), false);
+        let mut config = gpu_config(None);
+        config.devices[0].mode = Some(ModeChoice::new("Static"));
+        let report = apply(&config, &mut [device]);
+        assert!(report.failed[0].1.to_string().contains("no lighting modes"));
+        assert_eq!(recorded(&calls), ["colors"]);
+
+        let (device, calls) = moody(false);
+        let report = apply(
+            &board_config(None, vec![None, Some(ModeChoice::new("Wave"))]),
+            &mut [device],
+        );
+        let message = report.failed[0].1.to_string();
+        assert!(
+            message.contains("zone 1 (header): unknown mode `Wave`; modes: Static, Flashing"),
+            "{message}"
+        );
+        assert_eq!(recorded(&calls).len(), 1);
+    }
+
+    #[test]
+    fn zone_modes_follow_the_device_mode() {
+        let (device, calls) = moody(false);
+        let flashing = ModeChoice {
+            colors: Some(vec![Rgb::new(9, 9, 9)]),
+            ..ModeChoice::new("Flashing")
+        };
+        let report = apply(
+            &board_config(Some(ModeChoice::new("Direct")), vec![None, Some(flashing)]),
+            &mut [device],
+        );
+        assert!(report.is_success(), "{:?}", report.failed);
+        assert_eq!(
+            report.modes_set,
+            ["board: mode = Direct", "board zone 1: mode = Flashing"]
+        );
+        assert_eq!(
+            recorded(&calls),
+            [
+                "mode 0 speed 0 left per-led 010000 020000 030000 030000 030000",
+                "zone 1 mode 1 [090909] 030000 030000 030000",
+            ]
+        );
+
+        // Zone modes without a device mode: colours first
+        let (device, calls) = moody(false);
+        let report = apply(
+            &board_config(None, vec![None, Some(ModeChoice::new("Static"))]),
+            &mut [device],
+        );
+        assert_eq!(report.modes_set, ["board zone 1: mode = Static"]);
+        assert_eq!(
+            recorded(&calls),
+            [
+                "colors 010000 020000 030000 030000 030000",
+                "zone 1 mode 0 [] 030000 030000 030000",
+            ]
+        );
+
+        // A zone that does not exist
+        let (device, _) = moody(false);
+        let mut zone_modes = vec![None; 4];
+        zone_modes[3] = Some(ModeChoice::new("Static"));
+        let report = apply(&board_config(None, zone_modes), &mut [device]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.applied, ["board"]);
+    }
+
+    #[test]
+    fn boot_leaves_modes_the_firmware_stores_alone() {
+        let stored = || board_config(Some(ModeChoice::new("Stored")), vec![]);
+
+        let (device, calls) = moody(false);
+        let report = apply_found(&stored(), &mut [device], false);
+        assert!(report.is_success());
+        assert!(report.applied.is_empty());
+        assert!(report.modes_set.is_empty());
+        assert_eq!(report.modes_skipped.len(), 1);
+        assert_eq!(report.modes_skipped[0].0, "board");
+        assert!(report.modes_skipped[0].1.contains("`Stored`"));
+        assert!(recorded(&calls).is_empty());
+
+        // `--force` and the interactive paths send it
+        let (device, calls) = moody(false);
+        let report = apply_found(&stored(), &mut [device], true);
+        assert_eq!(report.modes_set, ["board: mode = Stored"]);
+        assert_eq!(recorded(&calls).len(), 1);
+
+        let (device, calls) = moody(false);
+        let report = apply(&stored(), &mut [device]);
+        assert_eq!(report.modes_set, ["board: mode = Stored"]);
+        assert_eq!(recorded(&calls).len(), 1);
+
+        // Other modes and plain colours still go out at boot
+        let (device, calls) = moody(false);
+        let report = apply_found(&board_config(None, vec![]), &mut [device], false);
+        assert_eq!(report.applied, ["board"]);
+        assert_eq!(recorded(&calls).len(), 1);
+    }
+
+    #[test]
+    fn whole_device_modes_skip_zone_modes() {
+        let (device, calls) = moody(false);
+        let wave = ModeChoice {
+            direction: Some(Direction::Left),
+            ..ModeChoice::new("Wave")
+        };
+        let report = apply(
+            &board_config(Some(wave), vec![None, Some(ModeChoice::new("Static"))]),
+            &mut [device],
+        );
+        assert!(report.is_success());
+        assert_eq!(report.modes_set, ["board: mode = Wave"]);
+        assert_eq!(report.modes_skipped.len(), 1);
+        assert_eq!(report.modes_skipped[0].0, "board zone 1");
+        assert!(report.modes_skipped[0]
+            .1
+            .contains("covers the whole device"));
+        assert_eq!(recorded(&calls).len(), 1);
+        assert!(recorded(&calls)[0].starts_with("mode 2 speed 5 left none"));
+    }
+
+    #[test]
+    fn modes_without_colours_and_under_external_control() {
+        // No colours configured: the mode still runs, with white LEDs
+        let (device, calls) = moody(false);
+        let mut config = board_config(Some(ModeChoice::new("Breathing")), vec![]);
+        config.devices[0].colors.clear();
+        let report = apply(&config, &mut [device]);
+        assert_eq!(report.applied, ["board"]);
+        assert_eq!(
+            recorded(&calls),
+            ["mode 1 speed 2 left per-led ffffff ffffff ffffff ffffff ffffff"]
+        );
+
+        // Another controller drives the LEDs: no mode, no zone mode
+        let (device, calls) = moody(true);
+        let report = apply(
+            &board_config(
+                Some(ModeChoice::new("Breathing")),
+                vec![None, Some(ModeChoice::new("Static"))],
+            ),
+            &mut [device],
+        );
+        assert!(report.applied.is_empty() && report.modes_set.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert!(recorded(&calls).is_empty());
+    }
+
+    #[test]
+    fn mode_colours_come_from_the_configured_colours() {
+        // Device colours 01, 02, 03, 03, 03: each once, at most two
+        let (device, calls) = moody(false);
+        let report = apply(
+            &board_config(
+                Some(ModeChoice::new("Glow")),
+                vec![None, Some(ModeChoice::new("Flashing"))],
+            ),
+            &mut [device],
+        );
+        assert!(report.is_success(), "{:?}", report.failed);
+        assert_eq!(
+            recorded(&calls),
+            [
+                "mode 4 speed 0 left mode-specific [010000 020000] \
+                 010000 020000 030000 030000 030000",
+                "zone 1 mode 1 [030000] 030000 030000 030000",
+            ]
+        );
+
+        // No colours configured: the mode's black becomes white, other
+        // initial colours stay
+        let (device, calls) = moody(false);
+        let mut config = board_config(
+            Some(ModeChoice::new("Glow")),
+            vec![None, Some(ModeChoice::new("Flashing"))],
+        );
+        config.devices[0].colors.clear();
+        apply(&config, &mut [device]);
+        assert_eq!(
+            recorded(&calls),
+            [
+                "mode 4 speed 0 left mode-specific [ffffff] \
+                 ffffff ffffff ffffff ffffff ffffff",
+                "zone 1 mode 1 [ffffff] ffffff ffffff ffffff",
+            ]
+        );
+
+        // Colours the choice sets win
+        let (device, calls) = moody(false);
+        let glow = ModeChoice {
+            colors: Some(vec![Rgb::new(9, 9, 9)]),
+            ..ModeChoice::new("Glow")
+        };
+        apply(&board_config(Some(glow), vec![]), &mut [device]);
+        assert!(recorded(&calls)[0].contains("[090909]"));
+    }
+
+    #[test]
+    fn parameters_that_do_not_fit_are_warnings() {
+        let (device, calls) = moody(false);
+        let breathing = ModeChoice {
+            speed: Some(9),
+            direction: Some(Direction::Up),
+            ..ModeChoice::new("Breathing")
+        };
+        let flashing = ModeChoice {
+            colors: Some(vec![Rgb::WHITE; 3]),
+            ..ModeChoice::new("Flashing")
+        };
+        let report = apply(
+            &board_config(Some(breathing), vec![None, Some(flashing)]),
+            &mut [device],
+        );
+        assert!(report.is_success(), "{:?}", report.failed);
+        assert_eq!(
+            report.warnings,
+            [
+                (
+                    "board".to_string(),
+                    "mode: speed 9 is outside 4 (slow) to 0 (fast)".to_string()
+                ),
+                (
+                    "board".to_string(),
+                    "mode: `Breathing` has no direction".to_string()
+                ),
+                (
+                    "board".to_string(),
+                    "zone 1 (header) mode: `Flashing` takes 1 to 2 colours, not 3".to_string()
+                ),
+            ]
+        );
+        // Clamped and sent all the same
+        assert_eq!(recorded(&calls).len(), 2);
+
+        // A choice that fits has none
+        let (device, _) = moody(false);
+        let report = apply(
+            &board_config(Some(ModeChoice::new("Breathing")), vec![]),
+            &mut [device],
+        );
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn unknown_mode_members_are_kept_and_reported() {
+        let text = r#"{"version": 1, "devices": [{"id": "board",
+            "colors": ["010000"],
+            "mode": {"name": "Breathing", "speed": 3, "fade": {"in": 2}},
+            "zone_modes": [null, {"name": "Static", "layer": 1}]}]}"#;
+        let config = Config::parse(text).unwrap();
+        let entry = &config.devices[0];
+        assert_eq!(
+            entry.mode_extras.mode,
+            [(
+                "fade".to_string(),
+                Value::Object(vec![("in".into(), Value::Number(2.0))])
+            )]
+        );
+        assert!(entry.mode_extras.zone(0).is_empty());
+        assert_eq!(entry.mode_extras.zone(1)[0].0, "layer");
+
+        // Written back next to their modes
+        let saved = config.to_json();
+        assert!(saved.contains("\"fade\": {"), "{saved}");
+        assert!(saved.contains("\"layer\": 1"), "{saved}");
+        assert_eq!(Config::parse(&saved).unwrap(), config);
+
+        let (device, _) = moody(false);
+        let report = apply(&config, &mut [device]);
+        assert!(report.is_success(), "{:?}", report.failed);
+        let warnings: Vec<&str> = report.warnings.iter().map(|(_, w)| w.as_str()).collect();
+        assert_eq!(
+            warnings,
+            [
+                "mode: unknown key `fade` (ignored, kept in the file)",
+                "zone 1 (header) mode: unknown key `layer` (ignored, kept in the file)",
+            ]
+        );
+
+        // Dropping a zone mode drops its unknown members
+        let mut entry = entry.clone();
+        entry.set_zone_mode(1, None);
+        assert!(entry.mode_extras.zones.is_empty());
+        assert_eq!(entry.mode_extras.mode.len(), 1);
+        let mut members = Vec::new();
+        write_modes(&mut members, None, &entry.zone_modes, &entry.mode_extras);
+        assert!(members.is_empty(), "no mode, no extras");
+    }
+
+    #[test]
+    fn modes_read_and_written_on_their_own() {
+        let object = json::parse(
+            r#"{"mode": {"name": "Wave", "x": true}, "zone_modes": [{"name": "Static"}]}"#,
+        )
+        .unwrap();
+        let (mode, zone_modes, extras) = read_modes(&object, "state").unwrap();
+        assert_eq!(mode, Some(ModeChoice::new("Wave")));
+        assert_eq!(zone_modes, [Some(ModeChoice::new("Static"))]);
+        let mut members = Vec::new();
+        write_modes(&mut members, mode.as_ref(), &zone_modes, &extras);
+        assert_eq!(Value::Object(members), object);
+
+        let broken = json::parse(r#"{"zone_modes": 3}"#).unwrap();
+        assert!(read_modes(&broken, "state").is_err());
+    }
+
+    #[test]
+    fn the_example_configuration_loads() {
+        let config = Config::parse(include_str!("../../../config.example.json")).unwrap();
+        assert!(config.devices.iter().any(|device| device.mode.is_some()));
+        assert!(config
+            .devices
+            .iter()
+            .any(|device| device.zone_modes.iter().any(Option::is_some)));
+        assert!(config
+            .devices
+            .iter()
+            .all(|device| device.mode_extras.is_empty()));
+    }
+
+    #[test]
+    fn mode_json_is_the_file_form() {
+        let choice = ModeChoice {
+            speed: Some(2),
+            colors: Some(vec![Rgb::new(255, 0, 0)]),
+            ..ModeChoice::new("Breathing")
+        };
+        assert_eq!(
+            mode_json(&choice),
+            r#"{"name":"Breathing","speed":2,"colors":["ff0000"]}"#
+        );
     }
 }

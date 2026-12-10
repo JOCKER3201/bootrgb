@@ -53,6 +53,12 @@
 //! * V3: one output report of 2046 bytes, report id 4, `04 D1 DA 0B`
 //!   followed by the same RGB565 frame.
 //!
+//! # Lighting modes
+//!
+//! OpenRGB (`effects :x:`) offers one mode, "Direct" (value 0xFFFF, per-LED
+//! colours), and its `DeviceUpdateMode()` is empty; the keyboard's own
+//! effects belong to Wootility and are not ported.
+//!
 //! Features the OpenRGB driver does not have (profiles, key mapping,
 //! analog settings) are not touched.
 
@@ -68,10 +74,14 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "wooting";
 const VENDOR: &str = "Wooting";
+
+/// OpenRGB's value of the Direct mode.
+const DIRECT_MODE_VALUE: u32 = 0xFFFF;
 
 /// The driver is off unless the user enables it (the owner uses
 /// Wootility). The integrator must honour this when building the default
@@ -469,6 +479,27 @@ impl<T: Transport> Device for WootingKeyboard<T> {
         }
 
         Ok(())
+    }
+
+    /// OpenRGB's `RGBController_WootingKeyboard` has one mode, Direct.
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", DIRECT_MODE_VALUE).with_per_led_colors()]
+    }
+
+    /// Direct sends the colours; OpenRGB's `DeviceUpdateMode()` does nothing.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            ))),
+        }
     }
 }
 
@@ -883,6 +914,49 @@ mod tests {
         assert_eq!(names.len(), layouts::FULL.keys.len());
         assert_eq!(names[0], "Key: Escape");
         assert_eq!(led_names(0x1511)[0], "Lightbar 14");
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        use crate::mode::{check_modes, ColorMode};
+
+        for protocol in [Protocol::V1, Protocol::V2, Protocol::V3] {
+            let device = keyboard(protocol, Size::Full);
+            let modes = device.modes();
+
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0xFFFF);
+            assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+            assert!(!modes[0].saves_automatically());
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_what_set_colors_sends() {
+        let mut by_mode = keyboard(Protocol::V2, Size::Full);
+        let mut by_colors = keyboard(Protocol::V2, Size::Full);
+        let count = by_mode.layout.keys.len();
+        let colors: Vec<Rgb> = (0..count).map(|i| Rgb::new(i as u8, 7, 9)).collect();
+        let settings = by_mode.modes()[0].settings(&crate::mode::ModeChoice::new("Direct"));
+
+        by_mode.set_mode(0, &settings, &colors).unwrap();
+        by_colors.set_colors(&colors).unwrap();
+
+        assert_eq!(by_mode.io.writes, by_colors.io.writes);
+        assert_eq!(by_mode.io.features, by_colors.io.features);
+        assert_eq!(by_mode.io.writes.len(), 1);
+    }
+
+    #[test]
+    fn unknown_mode_is_rejected_without_writing() {
+        let mut device = keyboard(Protocol::V3, Size::Tkl);
+        let settings = ModeSettings::default();
+
+        assert!(device.set_mode(1, &settings, &[]).is_err());
+        assert!(device.io.writes.is_empty());
+        assert!(device.io.features.is_empty());
     }
 
     #[test]

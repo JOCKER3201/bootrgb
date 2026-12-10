@@ -26,6 +26,11 @@
 //! switching besides the Cerberus profile 1 OpenRGB always uses, no firmware
 //! requests, no resets).
 //!
+//! Lighting modes: every device lists OpenRGB's modes (Cerberus 7, Sagaris 8,
+//! Strix Claw 2) and sends them through `set_mode`, all marked
+//! `AUTOMATIC_SAVE` as in OpenRGB. None of these controllers has zone modes
+//! or a save command.
+//!
 //! The per-device protocols live in the submodules.
 
 mod cerberus;

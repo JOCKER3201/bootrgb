@@ -4,6 +4,10 @@
 /// OpenRGB `mouse_type`, reduced to what bootrgb needs.
 pub struct MouseType {
     pub pid: u16,
+    /// `speed_min` and `speed_max` (larger numbers are slower).
+    pub speed_min: u8,
+    pub speed_max: u8,
+    pub brightness_min: u8,
     pub brightness_max: u8,
     /// The mouse has a native direct mode (report 0x51 0x29).
     pub direct: bool,
@@ -16,6 +20,9 @@ pub struct MouseType {
 pub static MOUSE_TYPES: &[MouseType] = &[
     MouseType {
         pid: 0x18DD,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -23,6 +30,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1845,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -30,6 +40,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1877,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -37,6 +50,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18B1,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -44,6 +60,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18CD,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[1, 2],
@@ -51,6 +70,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x189E,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -58,6 +80,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18A0,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -65,6 +90,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x197B,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0, 1, 2],
@@ -72,6 +100,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1C8D,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0, 1],
@@ -79,6 +110,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x197D,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0, 1, 2],
@@ -86,6 +120,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x197F,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0, 1, 2],
@@ -93,6 +130,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1981,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0, 1, 2],
@@ -100,6 +140,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A70,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0],
@@ -107,6 +150,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A72,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0],
@@ -114,6 +160,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18E5,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -121,6 +170,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18E3,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -128,6 +180,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1958,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -135,6 +190,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A18,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0, 1, 2],
@@ -142,6 +200,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A1A,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0, 1, 2],
@@ -149,6 +210,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1977,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0, 1, 2],
@@ -156,6 +220,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1979,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0, 1, 2],
@@ -163,6 +230,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1846,
+        speed_min: 255,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -170,6 +240,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1906,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -177,6 +250,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1908,
+        speed_min: 15,
+        speed_max: 1,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -184,6 +260,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1847,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0],
@@ -191,6 +270,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x18E1,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -198,6 +280,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x189E,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -205,6 +290,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1956,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -212,6 +300,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x19D2,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1, 2],
@@ -219,6 +310,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1947,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -226,6 +320,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1949,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -233,6 +330,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A88,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0, 1],
@@ -240,6 +340,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x195C,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -247,6 +350,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x195E,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -254,6 +360,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1960,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -261,6 +370,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1962,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0, 1],
@@ -268,6 +380,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A66,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0],
@@ -275,6 +390,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A68,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: true,
         zones: &[0],
@@ -282,6 +400,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1910,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0],
@@ -289,6 +410,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1A9B,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[0],
@@ -296,6 +420,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0x1898,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 4,
         direct: false,
         zones: &[0],
@@ -303,6 +430,9 @@ pub static MOUSE_TYPES: &[MouseType] = &[
     },
     MouseType {
         pid: 0xFFFF,
+        speed_min: 0,
+        speed_max: 0,
+        brightness_min: 0,
         brightness_max: 100,
         direct: false,
         zones: &[4],

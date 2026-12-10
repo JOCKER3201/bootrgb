@@ -26,6 +26,17 @@
 //! sent; OpenRGB marks every mode of this controller "automatic save", so the
 //! firmware itself may keep the last written configuration across power
 //! cycles. The reset command is never used.
+//!
+//! Lighting modes: the 15 or 16 modes of OpenRGB's `RGBController_ZotacV2GPU`
+//! (Static, Breath, Fade, Wink, Flash on cards with more than one zone,
+//! Random, Slide, Rainbow, Marquee, Drip, Duet and Path, with the "(circuit)"
+//! variants), all with OpenRGB's `MODE_FLAG_AUTOMATIC_SAVE`. Like OpenRGB,
+//! only the synchronised configuration is used (one effect for the whole
+//! card) and the sound-activated effects Shine and Dance are left out.
+//! [`Device::set_mode`] sends what `DeviceUpdateMode()` sends: the card is
+//! switched on, then the configuration goes to the "synchronized" zone of the
+//! idle and of the active profile. No reset command and no zone modes
+//! (OpenRGB has none for this controller).
 
 use std::io;
 
@@ -33,6 +44,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -55,7 +67,45 @@ const CONFIG_ACTIVE: u8 = 0x01;
 const SYNC_SYNCHRONIZED: u8 = 0x01;
 
 const MODE_STATIC: u8 = 0x00;
+const MODE_BREATH: u8 = 0x01;
+const MODE_FADE: u8 = 0x02;
+const MODE_WINK: u8 = 0x03;
+const MODE_FLASH: u8 = 0x04;
+const MODE_RANDOM: u8 = 0x06;
+const MODE_SLIDE: u8 = 0x07;
+const MODE_RAINBOW: u8 = 0x08;
+const MODE_MARQUEE: u8 = 0x09;
+const MODE_DRIP: u8 = 0x0A;
+const MODE_DUET: u8 = 0x17;
+const MODE_PATH: u8 = 0x18;
 const BRIGHTNESS_FULL: u8 = 100;
+
+const DIRECTION_LEFT: u8 = 0x00;
+const DIRECTION_RIGHT: u8 = 0x01;
+
+const CIRCUIT_ON: u8 = 0x00;
+const CIRCUIT_OFF: u8 = 0x01;
+
+/// OpenRGB's speed and brightness ranges and initial values.
+const SPEED_MIN: u32 = 0;
+const SPEED_MAX: u32 = 100;
+const SPEED_DEFAULT: u32 = 20;
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 100;
+
+/// `ZOTAC_V2_GPU_DUET_PRESETS`: the two colours of each Duet preset.
+const DUET_PRESETS: [(Rgb, Rgb); 4] = [
+    (Rgb::new(0x32, 0xCF, 0xA7), Rgb::new(0x93, 0x34, 0xC2)),
+    (Rgb::new(0x00, 0xC9, 0x14), Rgb::new(0x00, 0x20, 0xF5)),
+    (Rgb::new(0xD1, 0xFC, 0x00), Rgb::new(0xF1, 0x0C, 0x00)),
+    (Rgb::new(0xFF, 0x68, 0x7C), Rgb::new(0xD4, 0x00, 0x4D)),
+];
+
+/// The initial colour of every single-colour mode.
+const INITIAL_COLOR: Rgb = Rgb::new(0, 0, 255);
+
+/// Suffix of the "circuit" variants of Rainbow, Marquee, Drip and Duet.
+const CIRCUIT_SUFFIX: &str = "(circuit)";
 
 const SUBSYSTEM_VENDOR_ZOTAC: u16 = 0x19DA;
 
@@ -361,9 +411,174 @@ fn read_version(link: &mut dyn Link) -> Option<String> {
     Some(parse_version(&block))
 }
 
+/// Which parameters an effect of OpenRGB's mode list offers.
+#[derive(Clone, Copy)]
+struct Params {
+    brightness: bool,
+    speed: bool,
+    direction: bool,
+}
+
+impl Params {
+    const NONE: Params = Params {
+        brightness: false,
+        speed: false,
+        direction: false,
+    };
+}
+
+/// One mode as the OpenRGB constructor builds it: automatic save, the
+/// parameters in `params`, and `colors` as the mode's own colours.
+fn effect(name: &str, value: u8, params: Params, colors: &[Rgb]) -> ModeInfo {
+    let mut mode = ModeInfo::new(name, u32::from(value)).with_flags(ModeFlags::AUTOMATIC_SAVE);
+
+    if params.brightness {
+        mode = mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, u32::from(BRIGHTNESS_FULL));
+    }
+
+    if params.speed {
+        mode = mode.with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT);
+    }
+
+    if params.direction {
+        mode = mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Left);
+    }
+
+    if !colors.is_empty() {
+        mode = mode.with_mode_colors(colors.len(), colors.len(), colors);
+    }
+
+    mode
+}
+
+/// The modes of OpenRGB's `RGBController_ZotacV2GPU` constructor. Flash
+/// spans several zones, so only cards with more than one have it.
+fn mode_list(layout: Layout) -> Vec<ModeInfo> {
+    let blue = [INITIAL_COLOR];
+    let speed = Params {
+        speed: true,
+        ..Params::NONE
+    };
+    let brightness_speed = Params {
+        brightness: true,
+        speed: true,
+        direction: false,
+    };
+    let moving = Params {
+        direction: true,
+        ..speed
+    };
+    let brightness_moving = Params {
+        brightness: true,
+        ..moving
+    };
+    let duet = [DUET_PRESETS[1].0, DUET_PRESETS[1].1];
+
+    let mut modes = vec![
+        effect(
+            "Static",
+            MODE_STATIC,
+            Params {
+                brightness: true,
+                ..Params::NONE
+            },
+            &blue,
+        ),
+        effect("Breath", MODE_BREATH, brightness_speed, &blue),
+        effect("Fade", MODE_FADE, speed, &[]),
+        effect("Wink", MODE_WINK, brightness_speed, &blue),
+    ];
+
+    if layout.zones > 1 {
+        modes.push(effect("Flash", MODE_FLASH, speed, &[]));
+    }
+
+    modes.push(effect("Random", MODE_RANDOM, brightness_speed, &blue));
+    modes.push(effect("Slide", MODE_SLIDE, brightness_moving, &blue));
+    modes.push(effect("Rainbow", MODE_RAINBOW, moving, &[]));
+    modes.push(effect("Rainbow (circuit)", MODE_RAINBOW, moving, &[]));
+    modes.push(effect("Marquee", MODE_MARQUEE, brightness_moving, &blue));
+    modes.push(effect(
+        "Marquee (circuit)",
+        MODE_MARQUEE,
+        brightness_moving,
+        &blue,
+    ));
+    modes.push(effect("Drip", MODE_DRIP, brightness_moving, &blue));
+    modes.push(effect(
+        "Drip (circuit)",
+        MODE_DRIP,
+        brightness_moving,
+        &blue,
+    ));
+    modes.push(effect("Duet", MODE_DUET, moving, &duet));
+    modes.push(effect("Duet (circuit)", MODE_DUET, moving, &duet));
+    modes.push(effect(
+        "Path",
+        MODE_PATH,
+        Params {
+            brightness: true,
+            ..moving
+        },
+        &[],
+    ));
+
+    modes
+}
+
+/// The configuration OpenRGB's `DeviceUpdateMode()` builds from the active
+/// mode and its settings.
+fn mode_config(mode: &ModeInfo, settings: &ModeSettings) -> ZoneConfig {
+    let value = mode.value as u8;
+    let color1 = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+    let color2 = settings.colors.get(1).copied().unwrap_or(Rgb::BLACK);
+
+    // "This is probably not strictly necessary" in OpenRGB: Duet names its
+    // preset when the colours match one, else the "custom" index after them
+    let color_preset = if value == MODE_DUET {
+        DUET_PRESETS
+            .iter()
+            .position(|&(first, second)| first == color1 && second == color2)
+            .unwrap_or(DUET_PRESETS.len())
+    } else {
+        0
+    };
+
+    let circuit = if matches!(value, MODE_RAINBOW | MODE_MARQUEE | MODE_DRIP | MODE_DUET) {
+        if mode.name.contains(CIRCUIT_SUFFIX) {
+            CIRCUIT_ON
+        } else {
+            CIRCUIT_OFF
+        }
+    } else {
+        0
+    };
+
+    ZoneConfig {
+        mode: value,
+        color1,
+        color2,
+        color_preset: color_preset as u8,
+        speed: settings.speed as u8,
+        brightness: settings.brightness as u8,
+        direction: if settings.direction == Direction::Right {
+            DIRECTION_RIGHT
+        } else {
+            DIRECTION_LEFT
+        },
+        circuit,
+    }
+}
+
 /// Shows `color` on the whole card: `TurnOnOff(true)`, then the Static
 /// configuration for the idle and the active profile.
 fn write_color(link: &mut dyn Link, layout: Layout, color: Rgb) -> io::Result<()> {
+    write_config(link, layout, &ZoneConfig::static_color(color))
+}
+
+/// OpenRGB's `DeviceUpdateMode()`: `TurnOnOff(true)`, then `config` for the
+/// idle and the active profile of the synchronized zone.
+fn write_config(link: &mut dyn Link, layout: Layout, config: &ZoneConfig) -> io::Result<()> {
     // TurnOnOff(true): everything else zero
     link.write(&command_packet(
         true,
@@ -374,7 +589,6 @@ fn write_color(link: &mut dyn Link, layout: Layout, color: Rgb) -> io::Result<()
         &ZoneConfig::default(),
     ))?;
 
-    let config = ZoneConfig::static_color(color);
     let zone = layout.synchronized_zone();
 
     for profile in [CONFIG_IDLE, CONFIG_ACTIVE] {
@@ -384,7 +598,7 @@ fn write_color(link: &mut dyn Link, layout: Layout, color: Rgb) -> io::Result<()
             zone,
             profile,
             SYNC_SYNCHRONIZED,
-            &config,
+            config,
         ))?;
     }
 
@@ -567,11 +781,42 @@ impl Device for ZotacGpu {
         write_color(&mut link, self.layout, *color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.layout)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let config = mode_config(mode, settings);
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut link = BusLink {
+            bus: &mut bus,
+            address: ADDRESS,
+        };
+
+        write_config(&mut link, self.layout, &config).map_err(|err| {
+            Error::io(
+                format!("writing mode {} to {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use crate::openrgb;
     use std::collections::HashSet;
 
@@ -749,6 +994,344 @@ mod tests {
                     0
                 ]
             );
+        }
+    }
+
+    fn mode_index(modes: &[ModeInfo], name: &str) -> usize {
+        modes
+            .iter()
+            .position(|mode| mode.name == name)
+            .unwrap_or_else(|| panic!("no mode {name}"))
+    }
+
+    /// What `set_mode` would send for the named mode with `choice`.
+    fn mode_packets(layout: Layout, name: &str, choice: &ModeChoice) -> Vec<Vec<u8>> {
+        let modes = mode_list(layout);
+        let mode = &modes[mode_index(&modes, name)];
+        let config = mode_config(mode, &mode.settings(choice));
+        let mut fake = Fake::default();
+
+        write_config(&mut fake, layout, &config).unwrap();
+        fake.writes
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for (version, layout) in LAYOUTS {
+            let modes = mode_list(layout);
+
+            assert!(check_modes(&modes).is_empty(), "{version}");
+            assert_eq!(
+                modes.len(),
+                if layout.zones > 1 { 16 } else { 15 },
+                "{version}"
+            );
+            assert!(modes.iter().all(ModeInfo::saves_automatically));
+            assert_eq!(
+                modes.iter().any(|mode| mode.name == "Flash"),
+                layout.zones > 1,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list(Layout::new(2, false));
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Breath",
+                "Fade",
+                "Wink",
+                "Flash",
+                "Random",
+                "Slide",
+                "Rainbow",
+                "Rainbow (circuit)",
+                "Marquee",
+                "Marquee (circuit)",
+                "Drip",
+                "Drip (circuit)",
+                "Duet",
+                "Duet (circuit)",
+                "Path",
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [0, 1, 2, 3, 4, 6, 7, 8, 8, 9, 9, 10, 10, 0x17, 0x17, 0x18]
+        );
+
+        let automatic = ModeFlags::AUTOMATIC_SAVE;
+        let statik = &modes[0];
+        assert_eq!(
+            statik.flags,
+            automatic | ModeFlags::BRIGHTNESS | ModeFlags::MODE_SPECIFIC_COLOR
+        );
+        assert_eq!(statik.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(statik.defaults.colors, vec![Rgb::new(0, 0, 255)]);
+        assert_eq!((statik.colors_min, statik.colors_max), (1, 1));
+        assert_eq!(
+            (
+                statik.brightness_min,
+                statik.brightness_max,
+                statik.defaults.brightness
+            ),
+            (0, 100, 100)
+        );
+
+        let fade = &modes[2];
+        assert_eq!(fade.flags, automatic | ModeFlags::SPEED);
+        assert_eq!(fade.defaults.color_mode, ColorMode::None);
+        assert_eq!(
+            (fade.speed_min, fade.speed_max, fade.defaults.speed),
+            (0, 100, 20)
+        );
+
+        let slide = &modes[mode_index(&modes, "Slide")];
+        assert_eq!(
+            slide.flags,
+            automatic
+                | ModeFlags::BRIGHTNESS
+                | ModeFlags::SPEED
+                | ModeFlags::MODE_SPECIFIC_COLOR
+                | ModeFlags::DIRECTION_LR
+        );
+        assert_eq!(slide.defaults.direction, Direction::Left);
+
+        let rainbow = &modes[mode_index(&modes, "Rainbow")];
+        assert_eq!(
+            rainbow.flags,
+            automatic | ModeFlags::SPEED | ModeFlags::DIRECTION_LR
+        );
+
+        let duet = &modes[mode_index(&modes, "Duet")];
+        assert_eq!(
+            duet.flags,
+            automatic | ModeFlags::SPEED | ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::DIRECTION_LR
+        );
+        assert_eq!((duet.colors_min, duet.colors_max), (2, 2));
+        assert_eq!(
+            duet.defaults.colors,
+            vec![Rgb::new(0x00, 0xC9, 0x14), Rgb::new(0x00, 0x20, 0xF5)]
+        );
+
+        let path = &modes[mode_index(&modes, "Path")];
+        assert_eq!(
+            path.flags,
+            automatic | ModeFlags::BRIGHTNESS | ModeFlags::SPEED | ModeFlags::DIRECTION_LR
+        );
+        assert_eq!(path.defaults.color_mode, ColorMode::None);
+
+        // Without the Flash mode the later ones keep their order
+        let single = mode_list(Layout::new(1, true));
+        assert_eq!(single[4].name, "Random");
+    }
+
+    #[test]
+    fn static_mode_equals_set_colors() {
+        // The Static mode with the colour set_colors shows, at full brightness
+        let blue = Rgb::new(1, 2, 3);
+        let choice = ModeChoice {
+            name: "Static".into(),
+            colors: Some(vec![blue]),
+            ..ModeChoice::default()
+        };
+        let layout = Layout::new(2, false);
+        let mut direct = Fake::default();
+        write_color(&mut direct, layout, blue).unwrap();
+
+        assert_eq!(mode_packets(layout, "Static", &choice), direct.writes);
+    }
+
+    /// `ZotacGpu::set_colors` needs a real bus, so [`write_color`], which it
+    /// calls, is tested: it keeps no state and rewrites the whole Static
+    /// configuration (power on, idle and active profile) every time.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(1, 2, 3);
+
+        for (version, layout) in LAYOUTS {
+            let mut fresh = Fake::default();
+            write_color(&mut fresh, layout, color).unwrap();
+            assert_eq!(fresh.writes.len(), 3, "{version}");
+
+            for mode in mode_list(layout) {
+                let config = mode_config(&mode, &mode.defaults);
+                let mut fake = Fake::default();
+                write_config(&mut fake, layout, &config).unwrap();
+                fake.writes.clear();
+
+                write_color(&mut fake, layout, color).unwrap();
+
+                assert_eq!(fake.writes, fresh.writes, "{version} after {}", mode.name);
+                // Every profile is back to the Static mode
+                assert!(fake.writes[1..]
+                    .iter()
+                    .all(|packet| packet[7] == MODE_STATIC));
+            }
+        }
+    }
+
+    #[test]
+    fn breath_sends_speed_brightness_and_colour() {
+        let choice = ModeChoice {
+            name: "Breath".into(),
+            speed: Some(55),
+            brightness: Some(40),
+            colors: Some(vec![Rgb::new(0x11, 0x22, 0x33)]),
+            ..ModeChoice::default()
+        };
+        let packets = mode_packets(Layout::new(1, true), "Breath", &choice);
+
+        assert_eq!(packets.len(), 3);
+        assert_eq!(
+            packets[0],
+            vec![0xA0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // Zone 2 (one zone plus the external strip, then the synchronized one)
+        for (index, profile) in [(1, 0u8), (2, 1u8)] {
+            assert_eq!(
+                packets[index],
+                vec![
+                    0xA0, 1, 0, 0, 0, profile, 2, 0x01, 0x11, 0x22, 0x33, 55, 40, 0, 0, 1, 0, 0, 0,
+                    0, 0
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn modes_without_brightness_or_speed_send_zero() {
+        let packets = mode_packets(Layout::new(2, false), "Fade", &ModeChoice::default());
+
+        // Speed 20 (initial), brightness 0, no colours
+        assert_eq!(
+            packets[1],
+            vec![0xA0, 1, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+        );
+
+        let packets = mode_packets(Layout::new(2, false), "Static", &ModeChoice::default());
+        // Static has no speed: byte 11 is 0, brightness 100
+        assert_eq!(packets[1][11..13], [0, 100]);
+    }
+
+    #[test]
+    fn direction_and_circuit() {
+        let right = ModeChoice {
+            direction: Some(Direction::Right),
+            ..ModeChoice::default()
+        };
+        let layout = Layout::new(2, false);
+
+        // Rainbow: direction right, circuit off (0x01)
+        let rainbow = mode_packets(layout, "Rainbow", &right);
+        assert_eq!(rainbow[1][7], 0x08);
+        assert_eq!(rainbow[1][13], 1);
+        assert_eq!(rainbow[1][16], CIRCUIT_OFF);
+
+        // The circuit variant: same value, circuit on (0x00), left by default
+        let circuit = mode_packets(layout, "Rainbow (circuit)", &ModeChoice::default());
+        assert_eq!(circuit[1][7], 0x08);
+        assert_eq!(circuit[1][13], 0);
+        assert_eq!(circuit[1][16], CIRCUIT_ON);
+
+        // Modes outside the circuit family send 0
+        assert_eq!(mode_packets(layout, "Slide", &right)[1][16], 0);
+        assert_eq!(mode_packets(layout, "Path", &right)[1][16], 0);
+        assert_eq!(mode_packets(layout, "Path", &right)[1][13], 1);
+
+        let marquee = mode_packets(layout, "Marquee (circuit)", &right);
+        assert_eq!(marquee[1][7], 0x09);
+        assert_eq!(marquee[1][16], CIRCUIT_ON);
+        let drip = mode_packets(layout, "Drip", &ModeChoice::default());
+        assert_eq!(drip[1][7], 0x0A);
+        assert_eq!(drip[1][16], CIRCUIT_OFF);
+    }
+
+    #[test]
+    fn duet_sends_two_colours_and_the_preset() {
+        let layout = Layout::new(5, true);
+
+        // The initial colours are preset 1
+        let initial = mode_packets(layout, "Duet", &ModeChoice::default());
+        assert_eq!(
+            initial[1],
+            vec![
+                0xA0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                6,
+                0x17,
+                0x00,
+                0xC9,
+                0x14,
+                20,
+                0,
+                0,
+                0,
+                1,
+                CIRCUIT_OFF,
+                0x00,
+                0x20,
+                0xF5,
+                1
+            ]
+        );
+
+        // Any other pair is the custom preset, one past the four presets
+        let custom = ModeChoice {
+            colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+            ..ModeChoice::default()
+        };
+        let packets = mode_packets(layout, "Duet (circuit)", &custom);
+        assert_eq!(packets[2][5..9], [1, 6, 0x17, 1]);
+        assert_eq!(packets[2][16], CIRCUIT_ON);
+        assert_eq!(packets[2][17..21], [4, 5, 6, 4]);
+
+        // The last preset
+        let last = ModeChoice {
+            colors: Some(vec![DUET_PRESETS[3].0, DUET_PRESETS[3].1]),
+            ..ModeChoice::default()
+        };
+        assert_eq!(mode_packets(layout, "Duet", &last)[1][20], 3);
+
+        // Other modes never send a preset
+        assert_eq!(
+            mode_packets(layout, "Path", &ModeChoice::default())[1][20],
+            0
+        );
+    }
+
+    #[test]
+    fn modes_never_send_a_reset() {
+        for (_, layout) in LAYOUTS {
+            for mode in mode_list(layout) {
+                let packets = mode_packets(
+                    layout,
+                    &mode.name,
+                    &ModeChoice {
+                        name: mode.name.clone(),
+                        ..ModeChoice::default()
+                    },
+                );
+
+                assert_eq!(packets.len(), 3, "{}", mode.name);
+                assert!(packets.iter().all(|packet| packet[2] == 0), "{}", mode.name);
+                // Always the synchronized zone, never another zone
+                assert!(packets[1..]
+                    .iter()
+                    .all(|packet| packet[6] == layout.synchronized_zone()));
+            }
         }
     }
 

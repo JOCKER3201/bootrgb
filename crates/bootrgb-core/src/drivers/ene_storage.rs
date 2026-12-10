@@ -3,8 +3,10 @@
 //! (NVMe admin pass-through). Ported from OpenRGB's `ROGArionDetect.cpp`,
 //! `XPGSpectrixS40GDetect_Linux.cpp` and the matching `ENESMBusInterface_*`
 //! classes (release 1.1, GPL-2.0-or-later,
-//! https://gitlab.com/CalcProgrammer1/OpenRGB). The register layer and the
-//! colour writes are those of `ene_smbus`.
+//! https://gitlab.com/CalcProgrammer1/OpenRGB). The register layer, the
+//! colour writes and the lighting modes are those of `ene_smbus` (OpenRGB
+//! uses the same `RGBController_ENESMBus` for both): ten modes, no mode 14,
+//! effect colours at 0x8160 sent in blocks of up to 24 bytes.
 //!
 //! Needs the core modules `scsi` and `nvme` (they hold the unsafe ioctl
 //! code), which are not part of the stage 1 core.
@@ -529,5 +531,16 @@ mod tests {
     fn registers_both_drivers() {
         let names: Vec<&str> = drivers().iter().map(|driver| driver.name()).collect();
         assert_eq!(names, ["ene_rog_arion", "ene_xpg_spectrix_s40g"]);
+    }
+
+    #[test]
+    fn arion_modes_are_the_ene_table() {
+        let layout = Layout::rog_arion();
+        let modes = super::super::ene_smbus::mode_list(layout.supports_mode_14);
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 10);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[9].name, "Random Flicker");
     }
 }

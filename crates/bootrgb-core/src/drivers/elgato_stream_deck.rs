@@ -17,6 +17,9 @@
 //! the 1016 payload bytes (the encoder's output is about 700 bytes).
 //! Images live in the device's RAM; there is no save command. OpenRGB never
 //! changes the display brightness and neither does bootrgb.
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); its `DeviceUpdateMode()` does nothing, so
+//! [`Device::set_mode`] only sends the key images like [`Device::set_colors`].
 
 mod jpeg;
 
@@ -27,6 +30,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x0FD9;
@@ -173,6 +177,12 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), NAME, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct Deck<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -209,11 +219,32 @@ impl<T: Transport> Device for Deck<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -336,5 +367,30 @@ mod tests {
         assert!(import_with(&controller, &nodes).is_some());
         controller.colors.truncate(3);
         assert!(import_with(&controller, &nodes).is_none());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+    }
+
+    #[test]
+    fn direct_mode_writes_one_report_per_key() {
+        let mut deck = deck();
+        let modes = deck.modes();
+        let colors = vec![Rgb::new(10, 20, 30); 15];
+
+        deck.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        assert_eq!(deck.io.writes.len(), 15);
+        assert_eq!(deck.io.writes[3][..4], [0x02, 0x07, 3, 0x01]);
+        assert!(deck.set_mode(1, &modes[0].defaults, &colors).is_err());
+        assert_eq!(deck.io.writes.len(), 15);
     }
 }

@@ -24,6 +24,10 @@
 //! 0 to 15 and 16 to 31. OpenRGB reads 32 colours although a mat has 20 or
 //! 2 LEDs (it reads past its colour list); the unused slots are black here.
 //! Nothing is stored in the mat.
+//!
+//! Modes: OpenRGB has one, "Direct" (value 0xFFFF, per-LED colours), and
+//! its `DeviceUpdateMode` sends the colours, so [`Device::set_mode`] does
+//! what [`Device::set_colors`] does.
 
 use std::io;
 
@@ -32,6 +36,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const HYPERX_VID: u16 = 0x0951;
@@ -40,6 +45,9 @@ const HYPERX_FURY_A_XL_PID: u16 = 0x1741;
 
 const HYPERX_VID_2: u16 = 0x03F0;
 const HYPERX_PULSEFIRE_PID: u16 = 0x0F8D;
+
+/// OpenRGB's value of the Direct mode.
+const DIRECT_MODE_VALUE: u32 = 0xFFFF;
 
 const REPORT_LEN: usize = 65;
 /// Colour slots in the two direct reports together.
@@ -258,6 +266,31 @@ impl<S: Sink + Send> Device for Mousemat<S> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mousemat_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // DeviceUpdateMode() sends the colours
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// `RGBController_HyperXMousemat`: "Direct" only, for every model.
+fn mousemat_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", DIRECT_MODE_VALUE).with_per_led_colors()]
 }
 
 #[cfg(test)]
@@ -394,6 +427,30 @@ mod tests {
         assert!(mat.sink.0.iter().all(|report| report.len() == 65));
         assert_eq!(&mat.sink.0[1][1..5], [0x81, 9, 8, 7]);
         assert_eq!(&mat.sink.0[2][17..21], [0x81, 0, 0, 0]);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_sends_the_colours() {
+        let modes = mousemat_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].defaults.color_mode, crate::ColorMode::PerLed);
+
+        let mut mat = mat(&MODELS[0]);
+        let colors = [Rgb::new(9, 8, 7); 20];
+        mat.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        assert_eq!(mat.sink.0.len(), 3);
+        assert_eq!(
+            mat.sink.0,
+            update_reports(&colors)
+                .iter()
+                .map(|report| report.to_vec())
+                .collect::<Vec<_>>()
+        );
+        assert!(mat.set_mode(1, &modes[0].defaults, &colors).is_err());
+        assert_eq!(mat.sink.0.len(), 3);
     }
 
     #[test]

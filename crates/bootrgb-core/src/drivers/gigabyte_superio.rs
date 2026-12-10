@@ -48,8 +48,15 @@
 //! 4. A second `ChipEntry`, the colour registers 0xB3/0xB4/0xB5 and
 //!    0xC3/0xC4/0xC5 = R, G, B (both banks), and `ChipExit`.
 //!
-//! The Rainbow, Breathing and Flashing effects of OpenRGB are not ported
-//! (bootrgb only shows fixed colours).
+//! # Modes
+//!
+//! The five OpenRGB modes: `Direct` and `Static` (both 0, the static effect
+//! plus the colour, exactly [`Device::set_colors`]), `Rainbow` (1),
+//! `Breathing` (2) and `Flashing` (3). `DeviceUpdateMode` is `SetMode`: the
+//! chip entry, the effect's register writes (`GIGABYTE_SUPERIO_*_REGISTER_n`
+//! / `_VALUE_n`) and the chip exit; all four modes have per-LED colours, so
+//! the colour registers are written afterwards like `DeviceUpdateLEDs` does.
+//! Nothing is persistent: the controller has no save command.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -57,6 +64,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 
 const DRIVER_NAME: &str = "gigabyte_superio";
 const VENDOR: &str = "Gigabyte";
@@ -100,6 +108,45 @@ const STATIC_EFFECT: [(u8, u8); 6] = [
     (0xB2, 0x20),
     (0xC0, 0x0F),
     (0xC1, 0x00),
+    (0xC2, 0x10),
+];
+
+/// `GIGABYTE_MODE1_*`: the mode values (and OpenRGB's `Direct` value).
+const MODE_STATIC: u32 = 0x00;
+const MODE_RAINBOW: u32 = 0x01;
+const MODE_BREATHING: u32 = 0x02;
+const MODE_FLASHING: u32 = 0x03;
+
+/// `GIGABYTE_SUPERIO_RAINBOW_REGISTER_1..8` and their values (register 0xB0
+/// and 0xC0 are written twice, as in OpenRGB).
+const RAINBOW_EFFECT: [(u8, u8); 8] = [
+    (0xB0, 0x00),
+    (0xB1, 0x00),
+    (0xB2, 0xA0),
+    (0xB0, 0x7F),
+    (0xC0, 0x00),
+    (0xC1, 0x00),
+    (0xC2, 0x90),
+    (0xC0, 0x7F),
+];
+
+/// `GIGABYTE_SUPERIO_BREATHING_REGISTER_1..6` and their values.
+const BREATHING_EFFECT: [(u8, u8); 6] = [
+    (0xB0, 0x8F),
+    (0xB1, 0x00),
+    (0xB2, 0x20),
+    (0xC0, 0x8F),
+    (0xC1, 0x00),
+    (0xC2, 0x10),
+];
+
+/// `GIGABYTE_SUPERIO_FLASHING_REGISTER_1..6` and their values.
+const FLASHING_EFFECT: [(u8, u8); 6] = [
+    (0xB0, 0x0F),
+    (0xB1, 0x08),
+    (0xB2, 0x20),
+    (0xC0, 0x0F),
+    (0xC1, 0x08),
     (0xC2, 0x10),
 ];
 
@@ -192,15 +239,30 @@ fn chip_exit(io: &mut dyn PortIo, ioreg: u16) -> io::Result<()> {
     superio_outb(io, ioreg, REG_CONFIG_CONTROL, CHIP_EXIT_VALUE)
 }
 
-/// OpenRGB `SetMode(GIGABYTE_MODE1_STATIC)`.
-fn select_static_effect(io: &mut dyn PortIo, ioreg: u16) -> io::Result<()> {
+/// OpenRGB `SetMode(value)`: the chip entry, the effect's registers and the
+/// chip exit. Unknown mode values write nothing (OpenRGB's `switch` has no
+/// default either).
+fn select_effect(io: &mut dyn PortIo, ioreg: u16, mode: u32) -> io::Result<()> {
+    let effect: &[(u8, u8)] = match mode {
+        MODE_STATIC => &STATIC_EFFECT,
+        MODE_RAINBOW => &RAINBOW_EFFECT,
+        MODE_BREATHING => &BREATHING_EFFECT,
+        MODE_FLASHING => &FLASHING_EFFECT,
+        _ => &[],
+    };
+
     chip_entry(io, ioreg)?;
 
-    for (register, value) in STATIC_EFFECT {
+    for &(register, value) in effect {
         superio_outb(io, ioreg, register, value)?;
     }
 
     chip_exit(io, ioreg)
+}
+
+/// OpenRGB `SetMode(GIGABYTE_MODE1_STATIC)`.
+fn select_static_effect(io: &mut dyn PortIo, ioreg: u16) -> io::Result<()> {
+    select_effect(io, ioreg, MODE_STATIC)
 }
 
 /// OpenRGB `SetColor`.
@@ -240,6 +302,60 @@ impl Device for AmbientLed {
             .and_then(|()| write_color(self.port.as_mut(), self.ioreg, color))
             .map_err(|err| Error::io(context, err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list().into_iter().nth(index).ok_or_else(|| {
+            Error::unsupported(format!("{}: no lighting mode {index}", self.info.name))
+        })?;
+
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
+        }
+
+        let context = format!(
+            "{}: writing the Super I/O at 0x{:X}",
+            self.info.name, self.ioreg
+        );
+
+        let color =
+            if settings.color_mode == ColorMode::PerLed {
+                Some(*colors.first().ok_or_else(|| {
+                    Error::protocol(format!("{}: no colour given", self.info.name))
+                })?)
+            } else {
+                None
+            };
+
+        select_effect(self.port.as_mut(), self.ioreg, mode.value)
+            .map_err(|err| Error::io(context.clone(), err))?;
+
+        if let Some(color) = color {
+            write_color(self.port.as_mut(), self.ioreg, color)
+                .map_err(|err| Error::io(context, err))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// The modes of `RGBController_GigabyteSuperIORGB`.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", MODE_STATIC).with_per_led_colors(),
+        ModeInfo::new("Static", MODE_STATIC).with_per_led_colors(),
+        ModeInfo::new("Rainbow", MODE_RAINBOW).with_per_led_colors(),
+        ModeInfo::new("Breathing", MODE_BREATHING).with_per_led_colors(),
+        ModeInfo::new("Flashing", MODE_FLASHING).with_per_led_colors(),
+    ]
 }
 
 fn device_info(board_name: &str, ioreg: u16) -> DeviceInfo {
@@ -344,6 +460,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -517,6 +634,135 @@ mod tests {
         assert!(led.set_colors(&[]).is_err());
     }
 
+    fn ambient_led(ports: &MockPorts) -> AmbientLed {
+        AmbientLed {
+            info: device_info("X570 UD", 0x4E),
+            ioreg: 0x4E,
+            port: Box::new(ports.clone()),
+        }
+    }
+
+    fn per_led_settings(led: &AmbientLed, name: &str) -> (usize, ModeSettings) {
+        let modes = led.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (index, modes[index].settings(&crate::ModeChoice::new(name)))
+    }
+
+    #[test]
+    fn mode_list_is_consistent_and_matches_openrgb() {
+        let ports = chip(0x8620);
+        let led = ambient_led(&ports);
+        let modes = led.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        let listed: Vec<(&str, u32)> = modes.iter().map(|m| (m.name.as_str(), m.value)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Direct", 0),
+                ("Static", 0),
+                ("Rainbow", 1),
+                ("Breathing", 2),
+                ("Flashing", 3)
+            ]
+        );
+        assert!(modes.iter().all(|m| m.flags == ModeFlags::PER_LED_COLOR));
+        assert!(modes
+            .iter()
+            .all(|m| m.defaults.color_mode == ColorMode::PerLed));
+    }
+
+    #[test]
+    fn direct_and_static_do_what_set_colors_does() {
+        let colors = [Rgb::new(1, 2, 3)];
+        let reference = chip(0x8620);
+        ambient_led(&reference).set_colors(&colors).unwrap();
+
+        for name in ["Direct", "Static"] {
+            let ports = chip(0x8620);
+            let mut led = ambient_led(&ports);
+            let (index, settings) = per_led_settings(&led, name);
+
+            led.set_mode(index, &settings, &colors).unwrap();
+            assert_eq!(data_writes(&ports, 0x4E), data_writes(&reference, 0x4E));
+        }
+    }
+
+    #[test]
+    fn effects_write_their_registers_then_the_colour() {
+        let cases: [(&str, Vec<(u8, u8)>); 3] = [
+            (
+                "Rainbow",
+                vec![
+                    (0xB0, 0x00),
+                    (0xB1, 0x00),
+                    (0xB2, 0xA0),
+                    (0xB0, 0x7F),
+                    (0xC0, 0x00),
+                    (0xC1, 0x00),
+                    (0xC2, 0x90),
+                    (0xC0, 0x7F),
+                ],
+            ),
+            (
+                "Breathing",
+                vec![
+                    (0xB0, 0x8F),
+                    (0xB1, 0x00),
+                    (0xB2, 0x20),
+                    (0xC0, 0x8F),
+                    (0xC1, 0x00),
+                    (0xC2, 0x10),
+                ],
+            ),
+            (
+                "Flashing",
+                vec![
+                    (0xB0, 0x0F),
+                    (0xB1, 0x08),
+                    (0xB2, 0x20),
+                    (0xC0, 0x0F),
+                    (0xC1, 0x08),
+                    (0xC2, 0x10),
+                ],
+            ),
+        ];
+
+        for (name, registers) in cases {
+            let ports = chip(0x8620);
+            let mut led = ambient_led(&ports);
+            let (index, settings) = per_led_settings(&led, name);
+
+            led.set_mode(index, &settings, &[Rgb::new(0xAA, 0xBB, 0xCC)])
+                .unwrap();
+
+            let mut expected = vec![(0x07, 0x00)];
+            expected.extend(registers);
+            expected.extend([
+                (0x02, 0x01),
+                (0x07, 0x00),
+                (0xB3, 0xAA),
+                (0xB4, 0xBB),
+                (0xB5, 0xCC),
+                (0xC3, 0xAA),
+                (0xC4, 0xBB),
+                (0xC5, 0xCC),
+                (0x02, 0x01),
+            ]);
+            assert_eq!(data_writes(&ports, 0x4E), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_missing_mode_or_colour() {
+        let ports = chip(0x8620);
+        let mut led = ambient_led(&ports);
+        let (index, settings) = per_led_settings(&led, "Rainbow");
+
+        assert!(led.set_mode(9, &settings, &[Rgb::BLACK]).is_err());
+        assert!(led.set_mode(index, &settings, &[]).is_err());
+    }
+
     #[test]
     fn device_description() {
         let info = device_info("X570 UD", 0x2E);
@@ -526,5 +772,25 @@ mod tests {
         assert_eq!(info.location, "SIO: 0x2E");
         assert_eq!(info.led_count(), 1);
         assert_eq!(info.kind, DeviceKind::Motherboard);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3)];
+        let reference = chip(0x8620);
+        ambient_led(&reference).set_colors(&colors).unwrap();
+        let fresh = data_writes(&reference, 0x4E);
+
+        // Every call selects the static effect before the colour, which
+        // replaces the registers of each effect.
+        for name in ["Rainbow", "Breathing", "Flashing"] {
+            let ports = chip(0x8620);
+            let mut led = ambient_led(&ports);
+            let (index, settings) = per_led_settings(&led, name);
+            led.set_mode(index, &settings, &colors).unwrap();
+            let after_mode = data_writes(&ports, 0x4E).len();
+            led.set_colors(&colors).unwrap();
+            assert_eq!(data_writes(&ports, 0x4E)[after_mode..], fresh, "{name}");
+        }
     }
 }

@@ -79,6 +79,16 @@
 //! packets of the mode OpenRGB uses for a per-LED or static colour. No
 //! separate save command exists or is sent. See each submodule for the
 //! packets.
+//!
+//! # Lighting modes
+//!
+//! Every device lists OpenRGB's modes (`Device::modes`) with the same names,
+//! order, values, flags, ranges and initial settings, and `set_mode` sends
+//! what OpenRGB's `DeviceUpdateMode` (plus `DeviceUpdateLEDs` for per-LED
+//! modes) sends. All modes except those of the 0x010C keyboards carry
+//! OpenRGB's `MODE_FLAG_AUTOMATIC_SAVE`: the firmware stores each mode
+//! change in its configuration memory. None of these controllers has
+//! zone-specific modes.
 
 mod genesis_xenon200;
 mod gmow;
@@ -95,7 +105,9 @@ use std::path::{Path, PathBuf};
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
+use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::ModeInfo;
 use crate::openrgb::OpenRgbController;
 
 /// Sinowealth's USB vendor id.
@@ -125,6 +137,20 @@ impl FeatureIo for HidDevice {
     fn get_feature(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.get_feature_report(buffer)
     }
+}
+
+/// Mode `index` of `modes`, or an error naming the device.
+fn mode_at(modes: Vec<ModeInfo>, index: usize, device: &str) -> Result<ModeInfo, Error> {
+    modes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| Error::unsupported(format!("{device}: no mode {index}")))
+}
+
+/// Colour `index` of `colors`, black where the list is shorter (OpenRGB
+/// reads zero-initialised mode colours there).
+fn color_at(colors: &[Rgb], index: usize) -> Rgb {
+    colors.get(index).copied().unwrap_or(Rgb::BLACK)
 }
 
 /// What OpenRGB's detector function does with a matching node.

@@ -3,6 +3,18 @@
 //! frames on fixed HID++ feature indices, keys grouped by colour into
 //! "big" frames (one colour, up to 13 keys, 0x6F) and "little" frames (up
 //! to 4 key/colour pairs, 0x1F), then a commit (0x7F).
+//!
+//! Lighting modes are OpenRGB's. G815 effects go to feature index 0x0D
+//! function 0x3D on the keyboard and logo zones, followed by a commit
+//! (OpenRGB marks the index "TODO: check"; Static and Off send only the
+//! commit, as in OpenRGB). G915 effects are 0x8071 SetEffect on the
+//! keyboard and logo zones after OpenRGB's software-control and 0x4522
+//! sequences; OpenRGB sets their persistence byte (16) to 1, it is 0 here.
+//!
+//! Every `set_colors` starts with OpenRGB's `InitializeDirect` (the
+//! sequence OpenRGB sends when Direct is selected after an effect), so
+//! colours sent after `set_mode`, in the same process or a new one, end the
+//! effect like on a freshly detected keyboard.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -12,10 +24,12 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::hidpp::{write_and_read, Link, LONG_LEN, REPORT_LONG, REPORT_SHORT};
 use super::keys::{KeyEntry, G815_KEYS, G915_KEYS, G915_TKL_KEY_COUNT};
+use super::legacy::{SPEED_FASTEST, SPEED_NORMAL, SPEED_SLOWEST};
 use super::LOGITECH_VID;
 
 pub const DRIVER_G815: &str = "logitech_g815";
@@ -172,6 +186,180 @@ pub fn commit(indices: &Indices) -> [u8; LONG_LEN] {
     long(indices, indices.per_key, COMMIT, &[])
 }
 
+// ---------------------------------------------------------------------------
+// Lighting modes
+// ---------------------------------------------------------------------------
+
+const G815_MODE_OFF: u32 = 0x00;
+const G815_MODE_STATIC: u32 = 0x01;
+const G815_MODE_BREATHING: u32 = 0x02;
+const G815_MODE_CYCLE: u32 = 0x03;
+const G815_MODE_DIRECT: u32 = 0x05;
+
+const G915_MODE_OFF: u32 = 0x00;
+const G915_MODE_STATIC: u32 = 0x01;
+const G915_MODE_BREATHING: u32 = 0x02;
+const G915_MODE_CYCLE: u32 = 0x03;
+const G915_MODE_WAVE: u32 = 0x04;
+const G915_MODE_RIPPLE: u32 = 0x05;
+const G915_MODE_DIRECT: u32 = 0xFF;
+const G915_LOGO_MODE_CYCLE: u8 = 0x02;
+const G915_LOGO_MODE_BREATHING: u8 = 0x03;
+const G915_SPEED_RIPPLE_SLOW: u32 = 200;
+const G915_SPEED_RIPPLE_NORMAL: u32 = 20;
+const G915_SPEED_RIPPLE_FAST: u32 = 2;
+
+const G815_ZONE_KEYBOARD: u8 = 0x00;
+const G815_ZONE_LOGO: u8 = 0x01;
+const G915_ZONE_KEYBOARD: u8 = 0x01;
+const G915_ZONE_LOGO: u8 = 0x00;
+
+/// OpenRGB's G815 or G915 mode list.
+pub fn keyboard_modes(g915: bool) -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let one_color = |mode: ModeInfo| mode.with_mode_colors(1, 1, &[Rgb::BLACK]);
+
+    if !g915 {
+        return vec![
+            ModeInfo::new("Direct", G815_MODE_DIRECT).with_per_led_colors(),
+            one_color(ModeInfo::new("Static", G815_MODE_STATIC)),
+            ModeInfo::new("Off", G815_MODE_OFF),
+            speed(ModeInfo::new("Cycle", G815_MODE_CYCLE)),
+            speed(one_color(ModeInfo::new("Breathing", G815_MODE_BREATHING))),
+        ];
+    }
+
+    vec![
+        ModeInfo::new("Direct", G915_MODE_DIRECT).with_per_led_colors(),
+        one_color(ModeInfo::new("Static", G915_MODE_STATIC)),
+        ModeInfo::new("Off", G915_MODE_OFF),
+        speed(one_color(ModeInfo::new("Breathing", G915_MODE_BREATHING)))
+            .with_brightness(1, 100, 100),
+        speed(ModeInfo::new("Spectrum Cycle", G915_MODE_CYCLE)).with_brightness(1, 100, 100),
+        // OpenRGB offers no direction (its flags are commented out) and
+        // starts at MODE_DIRECTION_HORIZONTAL | MODE_DIRECTION_RIGHT, i.e.
+        // Vertical; the packet always sends 0x01
+        speed(ModeInfo::new("Rainbow Wave", G915_MODE_WAVE))
+            .with_brightness(1, 100, 100)
+            .with_directions(ModeFlags::NONE, Direction::Vertical),
+        one_color(ModeInfo::new("Reactive (Ripple)", G915_MODE_RIPPLE)).with_speed(
+            G915_SPEED_RIPPLE_SLOW,
+            G915_SPEED_RIPPLE_FAST,
+            G915_SPEED_RIPPLE_NORMAL,
+        ),
+    ]
+}
+
+/// G815 `SendMode`: feature index 0x0D function 0x3D (device 0xFF). Only
+/// Cycle and Breathing are sent; OpenRGB returns early for the others.
+pub fn g815_mode(zone: u8, mode: u8, speed: u32, color: Rgb) -> Option<[u8; LONG_LEN]> {
+    let mut report = [0u8; LONG_LEN];
+    report[..9].copy_from_slice(&[
+        REPORT_LONG,
+        0xFF,
+        0x0D,
+        0x3D,
+        zone,
+        mode,
+        color.r,
+        color.g,
+        color.b,
+    ]);
+    let [high, low] = (speed.wrapping_mul(100) as u16).to_be_bytes();
+
+    match u32::from(mode) {
+        G815_MODE_CYCLE => {
+            report[0x0B] = high;
+            report[0x0C] = low;
+            report[0x0D] = 0x64;
+        }
+        G815_MODE_BREATHING => {
+            report[0x09] = high;
+            report[0x0A] = low;
+            report[0x0C] = 0x64;
+        }
+        _ => return None,
+    }
+
+    Some(report)
+}
+
+/// G915 `InitializeModeSet`: 0x8071 SetSWControl `[1, 3, 7]`.
+pub fn g915_initialize_mode_set(indices: &Indices) -> [u8; LONG_LEN] {
+    long(indices, indices.rgb_effects, 0x5E, &[0x01, 0x03, 0x07])
+}
+
+/// G915 `BeginModeSet`: 0x4522 functions 3 and 1.
+pub fn g915_begin_mode_set(indices: &Indices) -> [[u8; LONG_LEN]; 2] {
+    [
+        long(indices, indices.disable_keys, 0x3E, &[]),
+        long(indices, indices.disable_keys, 0x1E, &[]),
+    ]
+}
+
+/// The logo zone's mode for a keyboard mode (G915 `SetMode`).
+fn g915_logo_mode(mode: u8) -> u8 {
+    match u32::from(mode) {
+        G915_MODE_BREATHING => G915_LOGO_MODE_BREATHING,
+        G915_MODE_CYCLE | G915_MODE_WAVE => G915_LOGO_MODE_CYCLE,
+        G915_MODE_RIPPLE => G915_MODE_STATIC as u8,
+        _ => mode,
+    }
+}
+
+/// G915 `SendMode`: 0x8071 SetEffect (function 1) for one zone, volatile
+/// (persistence byte 0; OpenRGB writes 1).
+pub fn g915_mode(
+    indices: &Indices,
+    zone: u8,
+    mode: u8,
+    speed: u32,
+    brightness: u32,
+    color: Rgb,
+) -> [u8; LONG_LEN] {
+    let mut report = long(
+        indices,
+        indices.rgb_effects,
+        0x1E,
+        &[zone, mode, color.r, color.g, color.b],
+    );
+    let speed = if u32::from(mode) == G915_MODE_RIPPLE {
+        speed as u16
+    } else {
+        speed.wrapping_mul(100) as u16
+    };
+    let [high, low] = speed.to_be_bytes();
+    let level = brightness as u8;
+    let keyboard = zone == G915_ZONE_KEYBOARD;
+    let logo = zone == G915_ZONE_LOGO;
+
+    if u32::from(mode) == G915_MODE_STATIC {
+        report[0x09] = 0x02;
+    } else if (u32::from(mode) == G915_MODE_BREATHING && keyboard)
+        || (mode == G915_LOGO_MODE_BREATHING && logo)
+    {
+        report[0x09] = high;
+        report[0x0A] = low;
+        report[0x0C] = level;
+    } else if (u32::from(mode) == G915_MODE_CYCLE && keyboard)
+        || (mode == G915_LOGO_MODE_CYCLE && logo)
+    {
+        report[0x0B] = high;
+        report[0x0C] = low;
+        report[0x0D] = level;
+    } else if u32::from(mode) == G915_MODE_WAVE {
+        report[0x0C] = low;
+        // Direction 0x01: horizontal
+        report[0x0D] = 0x01;
+        report[0x0E] = level;
+        report[0x0F] = high;
+    } else if u32::from(mode) == G915_MODE_RIPPLE {
+        report[0x0B] = low;
+    }
+
+    report
+}
+
 pub struct KeyboardDevice<L: Link> {
     info: DeviceInfo,
     link: L,
@@ -212,6 +400,67 @@ impl<L: Link> Device for KeyboardDevice<L> {
         }
 
         self.write(&commit(&self.indices))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        keyboard_modes(self.g915)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
+        }
+
+        let value = mode.value as u8;
+        let color = if settings.color_mode == ColorMode::ModeSpecific {
+            settings.colors.first().copied().unwrap_or(Rgb::BLACK)
+        } else {
+            Rgb::BLACK
+        };
+
+        if !self.g915 {
+            for zone in [G815_ZONE_KEYBOARD, G815_ZONE_LOGO] {
+                if let Some(report) = g815_mode(zone, value, settings.speed, color) {
+                    self.write(&report)?;
+                }
+            }
+
+            return self.write(&commit(&self.indices));
+        }
+
+        let indices = self.indices;
+        self.write(&g915_initialize_mode_set(&indices))?;
+
+        for report in g915_begin_mode_set(&indices) {
+            self.write(&report)?;
+        }
+
+        for (zone, zone_mode) in [
+            (G915_ZONE_KEYBOARD, value),
+            (G915_ZONE_LOGO, g915_logo_mode(value)),
+        ] {
+            let report = g915_mode(
+                &indices,
+                zone,
+                zone_mode,
+                settings.speed,
+                settings.brightness,
+                color,
+            );
+            self.write(&report)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -521,6 +770,156 @@ mod tests {
             frames.iter().map(|f| f.0).collect::<Vec<_>>(),
             vec![FRAME_BIG, FRAME_BIG]
         );
+    }
+
+    /// The reports a [`FakeLink`] recorded.
+    type Written = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    fn keyboard(g915: bool) -> (KeyboardDevice<FakeLink>, Written) {
+        let link = FakeLink::silent();
+        let written = link.written.clone();
+        let info = DeviceInfo {
+            id: "x".to_string(),
+            name: "Keyboard".to_string(),
+            vendor: "Logitech".to_string(),
+            kind: DeviceKind::Keyboard,
+            location: String::new(),
+            driver: String::new(),
+            zones: vec![ZoneInfo::fixed("Keyboard", 2)],
+        };
+        let device = KeyboardDevice {
+            info,
+            link,
+            indices: if g915 {
+                G915_WIRELESS_INDICES
+            } else {
+                G815_INDICES
+            },
+            codes: vec![0x01, 0x02],
+            g915,
+        };
+        (device, written)
+    }
+
+    fn set(
+        device: &mut KeyboardDevice<FakeLink>,
+        name: &str,
+        adjust: impl FnOnce(&mut ModeSettings),
+    ) {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).expect("mode");
+        let mut settings = modes[index].defaults.clone();
+        adjust(&mut settings);
+        device.set_mode(index, &settings, &[Rgb::WHITE; 2]).unwrap();
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for g915 in [false, true] {
+            let modes = keyboard_modes(g915);
+            assert!(crate::mode::check_modes(&modes).is_empty(), "{modes:?}");
+        }
+        assert_eq!(keyboard_modes(false).len(), 5);
+        assert_eq!(keyboard_modes(true)[6].name, "Reactive (Ripple)");
+    }
+
+    #[test]
+    fn g815_breathing_and_static() {
+        let (mut device, written) = keyboard(false);
+        set(&mut device, "Breathing", |settings| {
+            settings.colors = vec![Rgb::new(0x10, 0x20, 0x30)];
+            settings.speed = 0x0A;
+        });
+
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(
+            reports[0][..13],
+            [0x11, 0xFF, 0x0D, 0x3D, 0x00, 0x02, 0x10, 0x20, 0x30, 0x03, 0xE8, 0, 0x64]
+        );
+        assert_eq!(reports[1][4], 0x01);
+        assert_eq!(reports[2][..4], [0x11, 0xFF, 0x10, COMMIT]);
+
+        written.lock().unwrap().clear();
+        set(&mut device, "Static", |_| {});
+        // OpenRGB sends no mode packet for Static, only the commit
+        assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn g915_cycle_wave_and_ripple() {
+        let (mut device, written) = keyboard(true);
+        set(&mut device, "Spectrum Cycle", |settings| {
+            settings.brightness = 50
+        });
+
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports.len(), 5);
+        assert_eq!(reports[0][..7], [0x11, 0x01, 0x0A, 0x5E, 0x01, 0x03, 0x07]);
+        assert_eq!(reports[1][..4], [0x11, 0x01, 0x0F, 0x3E]);
+        assert_eq!(reports[2][..4], [0x11, 0x01, 0x0F, 0x1E]);
+        // Keyboard zone 1, cycle 0x03, speed 5000 = 0x1388, brightness 50
+        assert_eq!(
+            reports[3][..14],
+            [0x11, 0x01, 0x0A, 0x1E, 0x01, 0x03, 0, 0, 0, 0, 0, 0x13, 0x88, 50]
+        );
+        assert_eq!(reports[3][16], 0x00);
+        // Logo zone 0, logo cycle 0x02, same layout
+        assert_eq!(
+            reports[4][4..14],
+            [0x00, 0x02, 0, 0, 0, 0, 0, 0x13, 0x88, 50]
+        );
+
+        written.lock().unwrap().clear();
+        set(&mut device, "Rainbow Wave", |_| {});
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(
+            reports[3][4..17],
+            [0x01, 0x04, 0, 0, 0, 0, 0, 0, 0x88, 0x01, 100, 0x13, 0]
+        );
+
+        written.lock().unwrap().clear();
+        let red = Rgb::new(0xFF, 0, 0);
+        set(&mut device, "Reactive (Ripple)", |settings| {
+            settings.colors = vec![red]
+        });
+        let reports = written.lock().unwrap().clone();
+        // Ripple speed is not multiplied
+        assert_eq!(reports[3][4..12], [0x01, 0x05, 0xFF, 0, 0, 0, 0, 20]);
+        // Logo: static with the colour
+        assert_eq!(reports[4][4..10], [0x00, 0x01, 0xFF, 0, 0, 0x02]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(0x10, 0x20, 0x30), Rgb::new(0x40, 0x50, 0x60)];
+
+        for g915 in [false, true] {
+            let (mut fresh, written) = keyboard(g915);
+            fresh.set_colors(&colors).unwrap();
+            let expected = written.lock().unwrap().clone();
+            let indices = fresh.indices;
+
+            // OpenRGB InitializeDirect first: it turns the effects off
+            let init: Vec<Vec<u8>> = initialize_direct(&indices)
+                .iter()
+                .map(|report| report.to_vec())
+                .collect();
+            assert_eq!(expected[..4], init[..]);
+            assert_eq!(expected.last(), Some(&commit(&indices).to_vec()));
+
+            for mode in keyboard_modes(g915) {
+                if mode.name == "Direct" {
+                    continue;
+                }
+
+                let (mut device, written) = keyboard(g915);
+                set(&mut device, &mode.name, |_| {});
+                written.lock().unwrap().clear();
+                device.set_colors(&colors).unwrap();
+                assert_eq!(*written.lock().unwrap(), expected, "{}", mode.name);
+            }
+        }
     }
 
     #[test]

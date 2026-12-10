@@ -14,12 +14,15 @@
 //!
 //! `set_colors` sends OpenRGB's "Direct" mode, a 32 byte feature report
 //! (report id 0x20) with the static single-colour effect, brightness 3
-//! (maximum), speed 2 and clockwise direction. The effect modes (breathing,
-//! flashing, waves, spectrum cycle) are not ported: bootrgb only needs a
-//! colour. The mousemat has one LED and no save command.
+//! (maximum), speed 2 and clockwise direction. The lighting modes are
+//! those of `RGBController_AOCMousemat` (Direct, Spectrum Cycle, Breathing,
+//! Flashing, Wave, Rainbow Wave); each is the same feature report with the
+//! mode, brightness, speed, direction and the LED colour filled in. The
+//! mousemat has one LED and no save command.
 //!
 //! Device id: `hid:3938:1162:<serial or port path>`.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::DeviceConfig;
@@ -27,6 +30,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "aoc_mousemat";
@@ -45,9 +49,30 @@ const REPORT_ID: u8 = 0x20;
 
 /// `AOC_MOUSEMAT_MODE_STATIC_SINGLE_COLOR`.
 const MODE_STATIC: u8 = 0x00;
-const BRIGHTNESS_HIGH: u8 = 0x03;
-const SPEED_MEDIUM: u8 = 0x02;
+/// `AOC_MOUSEMAT_MODE_STATIC_RANDOM`.
+const MODE_STATIC_RANDOM: u32 = 0x80;
+/// `AOC_MOUSEMAT_MODE_BREATHING_SINGLE_COLOR`.
+const MODE_BREATHING: u32 = 0x01;
+/// `AOC_MOUSEMAT_MODE_BREATHING_RANDOM`.
+const MODE_BREATHING_RANDOM: u32 = 0x81;
+/// `AOC_MOUSEMAT_MODE_BLINK_SINGLE_COLOR`.
+const MODE_BLINK: u32 = 0x02;
+/// `AOC_MOUSEMAT_MODE_BLINK_RANDOM`.
+const MODE_BLINK_RANDOM: u32 = 0x82;
+/// `AOC_MOUSEMAT_MODE_WAVE_SINGLE_COLOR`.
+const MODE_WAVE: u32 = 0x03;
+/// `AOC_MOUSEMAT_MODE_WAVE_RANDOM`.
+const MODE_WAVE_RANDOM: u32 = 0x83;
+
+const SPEED_SLOW: u32 = 0x03;
+const SPEED_MEDIUM: u32 = 0x02;
+const SPEED_FAST: u32 = 0x01;
+
+const BRIGHTNESS_OFF: u32 = 0x00;
+const BRIGHTNESS_HIGH: u32 = 0x03;
+
 const DIRECTION_CLOCKWISE: u8 = 0x00;
+const DIRECTION_COUNTERCLOCKWISE: u8 = 0x01;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(AocMousematDriver)]
@@ -91,19 +116,93 @@ fn report(mode: u8, brightness: u8, speed: u8, direction: u8, color: Rgb) -> [u8
 fn direct_report(color: Rgb) -> [u8; REPORT_LEN] {
     report(
         MODE_STATIC,
-        BRIGHTNESS_HIGH,
-        SPEED_MEDIUM,
+        BRIGHTNESS_HIGH as u8,
+        SPEED_MEDIUM as u8,
         DIRECTION_CLOCKWISE,
         color,
     )
 }
 
-struct AocMousemat {
-    info: DeviceInfo,
-    device: HidDevice,
+/// The `RGBController_AOCMousemat` constructor: every mode has brightness,
+/// all but "Direct" run in the firmware.
+fn mode_list() -> Vec<ModeInfo> {
+    let timed = |mode: ModeInfo| {
+        mode.with_brightness(BRIGHTNESS_OFF, BRIGHTNESS_HIGH, BRIGHTNESS_HIGH)
+            .with_speed(SPEED_SLOW, SPEED_FAST, SPEED_MEDIUM)
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_STATIC))
+            .with_per_led_colors()
+            .with_brightness(BRIGHTNESS_OFF, BRIGHTNESS_HIGH, BRIGHTNESS_HIGH),
+        timed(ModeInfo::new("Spectrum Cycle", MODE_STATIC_RANDOM).with_random_colors()),
+        timed(
+            ModeInfo::new("Breathing", MODE_BREATHING)
+                .with_per_led_colors()
+                .with_random_colors(),
+        ),
+        timed(
+            ModeInfo::new("Flashing", MODE_BLINK)
+                .with_per_led_colors()
+                .with_random_colors(),
+        ),
+        timed(
+            ModeInfo::new("Wave", MODE_WAVE)
+                .with_per_led_colors()
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        ),
+        timed(
+            ModeInfo::new("Rainbow Wave", MODE_WAVE_RANDOM)
+                .with_random_colors()
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        ),
+    ]
 }
 
-impl Device for AocMousemat {
+/// `RGBController_AOCMousemat::DeviceUpdateMode` for the effect modes: the
+/// random colour mode sets the 0x80 bit of breathing and flashing, a left
+/// direction runs counter-clockwise, and the LED colour is sent as it is.
+fn mode_report(value: u32, settings: &ModeSettings, color: Rgb) -> [u8; REPORT_LEN] {
+    let direction = if settings.direction == Direction::Left {
+        DIRECTION_COUNTERCLOCKWISE
+    } else {
+        DIRECTION_CLOCKWISE
+    };
+    let value = match (settings.color_mode, value) {
+        (ColorMode::Random, MODE_BREATHING) => MODE_BREATHING_RANDOM,
+        (ColorMode::Random, MODE_BLINK) => MODE_BLINK_RANDOM,
+        _ => value,
+    };
+
+    report(
+        value as u8,
+        settings.brightness as u8,
+        settings.speed as u8,
+        direction,
+        color,
+    )
+}
+
+/// Feature report output, so the write sequences can be tested.
+trait Sink {
+    fn send_feature(&mut self, data: &[u8]) -> io::Result<()>;
+}
+
+impl Sink for HidDevice {
+    fn send_feature(&mut self, data: &[u8]) -> io::Result<()> {
+        self.send_feature_report(data).map(|_| ())
+    }
+}
+
+/// The mousemat keeps no host-side state: every report carries the whole
+/// lighting state (mode, brightness, speed, direction, colour), so the
+/// next `set_colors` after an effect mode replaces the effect.
+struct AocMousemat<S = HidDevice> {
+    info: DeviceInfo,
+    device: S,
+}
+
+impl<S: Sink + Send> Device for AocMousemat<S> {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -118,9 +217,34 @@ impl Device for AocMousemat {
         };
 
         self.device
-            .send_feature_report(&direct_report(*color))
-            .map(|_| ())
+            .send_feature(&direct_report(*color))
             .map_err(|err| Error::io(format!("{}: sending the colour", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+
+        if mode.value == u32::from(MODE_STATIC) {
+            return self.set_colors(colors);
+        }
+
+        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+        self.device
+            .send_feature(&mode_report(mode.value, settings, color))
+            .map_err(|err| Error::io(format!("{}: sending the mode", self.info.name), err))
     }
 }
 
@@ -215,6 +339,7 @@ impl Driver for AocMousematDriver {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::check_modes;
 
     fn node(interface: Option<u8>, page: u16, usage: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -259,11 +384,147 @@ mod tests {
         );
     }
 
+    fn settings_of(mode: &ModeInfo) -> ModeSettings {
+        mode.settings(&crate::mode::ModeChoice::new(mode.name.clone()))
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(
+            modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            [
+                "Direct",
+                "Spectrum Cycle",
+                "Breathing",
+                "Flashing",
+                "Wave",
+                "Rainbow Wave"
+            ]
+        );
+        assert_eq!(
+            modes.iter().map(|m| m.value).collect::<Vec<_>>(),
+            [0x00, 0x80, 0x01, 0x02, 0x03, 0x83]
+        );
+        assert!(!modes[0].has_speed() && modes[0].has_brightness());
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::Random);
+        assert_eq!((modes[2].speed_min, modes[2].speed_max), (3, 1));
+        assert_eq!(modes[4].directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(modes[4].defaults.direction, Direction::Left);
+        assert!(!modes.iter().any(ModeInfo::saves_automatically));
+    }
+
+    #[test]
+    fn breathing_uses_the_random_bit_only_in_random_colour_mode() {
+        let modes = mode_list();
+        let breathing = &modes[2];
+        let mut settings = settings_of(breathing);
+        settings.speed = 1;
+        settings.brightness = 2;
+        settings.direction = Direction::Right;
+
+        let report = mode_report(breathing.value, &settings, Rgb::new(1, 2, 3));
+        assert_eq!(&report[..9], &[0x20, 0x02, 0x01, 0x00, 0x01, 0x01, 1, 2, 3]);
+
+        settings.color_mode = ColorMode::Random;
+        let report = mode_report(breathing.value, &settings, Rgb::new(1, 2, 3));
+        assert_eq!(report[5], 0x81);
+
+        let flashing = &modes[3];
+        settings.color_mode = ColorMode::Random;
+        assert_eq!(mode_report(flashing.value, &settings, Rgb::BLACK)[5], 0x82);
+    }
+
+    #[test]
+    fn wave_direction_left_is_counter_clockwise() {
+        let modes = mode_list();
+        let wave = &modes[4];
+        let settings = settings_of(wave);
+
+        assert_eq!(settings.direction, Direction::Left);
+        let report = mode_report(wave.value, &settings, Rgb::new(9, 8, 7));
+        assert_eq!(&report[..9], &[0x20, 0x03, 0x02, 0x01, 0x01, 0x03, 9, 8, 7]);
+
+        let mut settings = settings;
+        settings.direction = Direction::Right;
+        assert_eq!(mode_report(wave.value, &settings, Rgb::BLACK)[3], 0x00);
+    }
+
+    #[test]
+    fn spectrum_and_rainbow_wave_keep_their_values() {
+        let modes = mode_list();
+        let spectrum = mode_report(modes[1].value, &settings_of(&modes[1]), Rgb::BLACK);
+        let rainbow = mode_report(modes[5].value, &settings_of(&modes[5]), Rgb::BLACK);
+
+        assert_eq!(spectrum[5], 0x80);
+        assert_eq!(rainbow[5], 0x83);
+        assert_eq!(rainbow[3], 0x01);
+    }
+
     #[test]
     fn effect_report_carries_mode_speed_and_direction() {
         let report = report(0x83, 0x01, 0x03, 0x01, Rgb::BLACK);
 
         assert_eq!(&report[..6], &[0x20, 0x01, 0x03, 0x01, 0x01, 0x83]);
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Sink for Recorder {
+        fn send_feature(&mut self, data: &[u8]) -> io::Result<()> {
+            self.sent.push(data.to_vec());
+            Ok(())
+        }
+    }
+
+    fn mousemat() -> AocMousemat<Recorder> {
+        AocMousemat {
+            info: device_info(&node(Some(1), 0xFF19, 0xFF19), "hid:test".into()),
+            device: Recorder::default(),
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = [Rgb::new(10, 20, 30)];
+        let mut fresh = mousemat();
+        fresh.set_colors(&color).unwrap();
+
+        for index in 1..mode_list().len() {
+            let mut mat = mousemat();
+            let modes = mat.modes();
+            let settings = settings_of(&modes[index]);
+
+            mat.set_mode(index, &settings, &[Rgb::WHITE]).unwrap();
+            assert_ne!(
+                mat.device.sent[0], fresh.device.sent[0],
+                "{}",
+                modes[index].name
+            );
+
+            mat.device.sent.clear();
+            mat.set_colors(&color).unwrap();
+            assert_eq!(mat.device.sent, fresh.device.sent, "{}", modes[index].name);
+        }
+
+        // The colour path is the static single-colour mode
+        assert_eq!(fresh.device.sent[0][5], MODE_STATIC);
+    }
+
+    #[test]
+    fn direct_mode_behaves_like_set_colors() {
+        let color = [Rgb::new(1, 2, 3)];
+        let mut mat = mousemat();
+        let settings = settings_of(&mat.modes()[0]);
+
+        mat.set_mode(0, &settings, &color).unwrap();
+        assert_eq!(mat.device.sent, [direct_report(color[0]).to_vec()]);
     }
 
     #[test]

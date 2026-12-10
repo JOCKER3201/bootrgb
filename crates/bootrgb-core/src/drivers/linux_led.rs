@@ -45,6 +45,9 @@
 //! skipped with a message (OpenRGB would create a device that writes
 //! nowhere).
 //!
+//! Modes: OpenRGB offers only "Direct" (per-LED colours) and its
+//! `DeviceUpdateMode` does nothing, so `set_mode` is `set_colors`.
+//!
 //! The device has one zone "RGB Light" with one LED. Id:
 //! `sysfs-led:<rgb_path>` or `sysfs-led:<red>+<green>+<blue>` (paths
 //! without the trailing slash). Detection only looks at the files; it
@@ -64,6 +67,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "linux_led";
@@ -371,6 +375,25 @@ impl Device for SysfsLed {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -464,6 +487,37 @@ mod tests {
         assert_eq!(led.info().led_count(), 1);
         assert_eq!(led.info().kind, DeviceKind::LedStrip);
         assert_eq!(led.info().location, "/sys/class/leds/x");
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_writes_like_set_colors() {
+        use crate::mode::check_modes;
+
+        let dir =
+            std::env::temp_dir().join(format!("bootrgb-linux-led-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("brightness"), "0").unwrap();
+        fs::write(dir.join("multi_intensity"), "0 0 0").unwrap();
+        let spec = LedSpec {
+            name: "Test".to_string(),
+            target: Target::Multicolor(dir.clone()),
+        };
+        let mut led = SysfsLed::new(spec);
+        let modes = led.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        led.set_mode(0, &modes[0].defaults, &[Rgb::new(4, 5, 6)])
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("multi_intensity")).unwrap(),
+            "4 5 6"
+        );
+        assert_eq!(fs::read_to_string(dir.join("brightness")).unwrap(), "255");
+        assert!(led.set_mode(1, &modes[0].defaults, &[]).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

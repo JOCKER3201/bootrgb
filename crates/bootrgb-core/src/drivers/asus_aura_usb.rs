@@ -36,6 +36,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, ZoneInfo};
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::ModeInfo;
 use crate::openrgb::OpenRgbController;
 
 mod ally;
@@ -333,6 +334,17 @@ fn drain(io: &mut dyn Transport) {
     }
 }
 
+/// The only mode of controllers whose OpenRGB `DeviceUpdateMode` does
+/// nothing: "Direct" with per-LED colours and protocol value `value`.
+fn direct_only_modes(value: u32) -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", value).with_per_led_colors()]
+}
+
+/// The error for a mode index past the end of a device's mode list.
+fn no_such_mode(index: usize) -> crate::error::Error {
+    crate::error::Error::unsupported(format!("no mode {index}"))
+}
+
 /// Writes one report, mapping errors to [`crate::error::Error`].
 fn write(io: &mut dyn Transport, data: &[u8], what: &str) -> Result<(), crate::error::Error> {
     io.write(data)
@@ -478,6 +490,13 @@ mod tests {
             unique_id("hid:0b05:1979:x".into(), &taken),
             "hid:0b05:1979:x#2"
         );
+    }
+
+    #[test]
+    fn direct_only_modes_are_consistent() {
+        let modes = direct_only_modes(0);
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes[0].name, "Direct");
     }
 
     #[test]

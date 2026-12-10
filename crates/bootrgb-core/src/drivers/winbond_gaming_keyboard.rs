@@ -33,6 +33,18 @@
 //!    from 0-255 to 0-193 (0xC1) as the keyboard expects; then, on the
 //!    logo keyboard, a static logo packet with the logo colour.
 //!
+//! Lighting modes: OpenRGB's ten (Custom, Static, Neon, Breathing, Wave,
+//! Snake and the keypress effects Aurora, Ripple and Reactive), all flagged
+//! "automatic save" because the firmware stores the mode itself. `set_mode`
+//! sends what `SetMode` does: the key mode packet `01 07 00 00 00 0E
+//! <effect> <brightness> <speed> <colour 1> <colour 2> <direction> <random>`
+//! and, on the logo keyboard, the logo packet `01 08 ...` with the nearest
+//! logo effect (Neon becomes logo neon, Snake becomes Wave, the keypress
+//! effects and Custom become static). Custom then sends the eight colour
+//! packets (`SetLEDsData`) with the chosen brightness for the logo. The
+//! brightness range is 0-4; Custom and Static send OpenRGB's fixed speed 2.
+//! The logo's own mode is not selectable separately, as in OpenRGB.
+//!
 //! Differences from OpenRGB:
 //! - The mode packet carries the maximum brightness 4 (OpenRGB's default
 //!   is 1) so the configured colour is shown as configured. The
@@ -56,6 +68,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use layout::{Layout, Led, Size, LOGO_MESSAGE};
@@ -77,6 +90,15 @@ const CMD_COLORS: u8 = 9;
 const CMD_VERSION: u8 = 0x0D;
 
 const EFFECT_STATIC: u8 = 0;
+const EFFECT_BREATHE: u8 = 1;
+const EFFECT_WAVE: u8 = 2;
+const EFFECT_NEON: u8 = 3;
+/// Logo-only neon.
+const EFFECT_LOGO_NEON: u8 = 4;
+const EFFECT_SNAKE: u8 = 5;
+const EFFECT_REACTIVE: u8 = 6;
+const EFFECT_AURORA: u8 = 7;
+const EFFECT_RIPPLE: u8 = 8;
 const EFFECT_CUSTOM: u8 = 10;
 /// Highest brightness the keyboard knows (0-4).
 const BRIGHTNESS: u8 = 4;
@@ -351,6 +373,139 @@ fn colour_packets(leds: &[Led], colors: &[Rgb]) -> ([[u8; REPORT_LEN]; 8], Rgb) 
     (packets, logo)
 }
 
+/// OpenRGB's `WINBOND_GK_MODE_*` modes in the order `RGBController` lists
+/// them. All of them are saved by the firmware itself.
+fn winbond_modes() -> Vec<ModeInfo> {
+    let red_black = [Rgb::new(255, 0, 0), Rgb::BLACK];
+    let brightness = |mode: ModeInfo| mode.with_brightness(0, 4, 1);
+    let effect = |name: &str, value: u8| {
+        brightness(
+            ModeInfo::new(name, u32::from(value))
+                .with_speed(0, 4, 2)
+                .with_mode_colors(0, 2, &red_black)
+                .with_random_colors()
+                .with_color_mode(ColorMode::Random),
+        )
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+
+    // Custom and Static have no speed control, but their packet carries
+    // OpenRGB's initial speed 2
+    let mut custom = brightness(ModeInfo::new("Custom", u32::from(EFFECT_CUSTOM)))
+        .with_per_led_colors()
+        .with_flags(ModeFlags::AUTOMATIC_SAVE);
+    let mut fixed = brightness(
+        ModeInfo::new("Static", u32::from(EFFECT_STATIC)).with_mode_colors(1, 1, &[Rgb::WHITE]),
+    )
+    .with_flags(ModeFlags::AUTOMATIC_SAVE);
+
+    for mode in [&mut custom, &mut fixed] {
+        mode.speed_min = 0;
+        mode.speed_max = 4;
+        mode.defaults.speed = 2;
+    }
+
+    vec![
+        custom,
+        fixed,
+        effect("Neon", EFFECT_NEON),
+        effect("Breathing", EFFECT_BREATHE),
+        effect("Wave", EFFECT_WAVE).with_directions(
+            ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD | ModeFlags::DIRECTION_HV,
+            Direction::Right,
+        ),
+        effect("Snake", EFFECT_SNAKE).with_directions(ModeFlags::DIRECTION_UD, Direction::Down),
+        // The following modes only show an effect while a key is pressed
+        effect("Aurora (on keypress)", EFFECT_AURORA)
+            .with_directions(ModeFlags::DIRECTION_HV, Direction::Horizontal),
+        effect("Ripple (on keypress)", EFFECT_RIPPLE),
+        effect("Reactive (on keypress)", EFFECT_REACTIVE),
+    ]
+}
+
+/// OpenRGB `getDirection`: the keyboard's direction byte (0 right, 1 left,
+/// 2 up, 3 down, 4 to outside, 5 to inside, 6 clockwise, 7 counter-
+/// clockwise) for a mode direction.
+fn direction_byte(direction: Direction, effect: u8) -> u8 {
+    match effect {
+        EFFECT_WAVE => match direction {
+            Direction::Left => 1,
+            Direction::Right => 0,
+            Direction::Up => 2,
+            Direction::Down => 3,
+            Direction::Horizontal => 4,
+            Direction::Vertical => 5,
+            _ => 0,
+        },
+        EFFECT_SNAKE => {
+            if direction == Direction::Down {
+                6
+            } else {
+                7
+            }
+        }
+        EFFECT_AURORA => {
+            if direction == Direction::Horizontal {
+                4
+            } else {
+                5
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The packets of OpenRGB's `SetMode`: the key mode and, with a logo light,
+/// the logo mode that matches it.
+fn effect_packets(has_logo: bool, effect: u8, settings: &ModeSettings) -> Vec<[u8; REPORT_LEN]> {
+    // Blue and black unless the mode brings colours
+    let mut colors = [[0, 0, 255], [0, 0, 0]];
+
+    for (slot, color) in colors.iter_mut().zip(&settings.colors) {
+        *slot = [color.r, color.g, color.b];
+    }
+
+    let direction = direction_byte(settings.direction, effect);
+    let full_color = settings.color_mode == ColorMode::Random || effect == EFFECT_CUSTOM;
+    let speed = settings.speed as u8;
+    let brightness = settings.brightness as u8;
+    let mut packets = vec![mode_packet(
+        false, effect, colors, full_color, direction, speed, brightness,
+    )];
+
+    if has_logo {
+        // The logo knows static, neon, breathing and wave; pick the one
+        // that fits the key effect
+        let mut logo_effect = effect;
+        let mut logo_direction = direction;
+        let mut logo_speed = speed;
+
+        if effect == EFFECT_NEON {
+            logo_effect = EFFECT_LOGO_NEON;
+        } else if effect == EFFECT_SNAKE {
+            logo_effect = EFFECT_WAVE;
+            logo_direction = u8::from(direction == 6);
+        } else if effect > EFFECT_SNAKE {
+            // Keypress effects and Custom: no equivalent, use static
+            logo_effect = EFFECT_STATIC;
+            logo_direction = 0;
+            logo_speed = 0;
+        }
+
+        packets.push(mode_packet(
+            true,
+            logo_effect,
+            colors,
+            full_color,
+            logo_direction,
+            logo_speed,
+            brightness,
+        ));
+    }
+
+    packets
+}
+
 struct Winbond<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -375,6 +530,32 @@ impl<T: Transport> Winbond<T> {
             .write_report(packet)
             .map(|_| ())
             .map_err(|err| Error::io("writing to the Winbond keyboard", err))
+    }
+
+    /// `SetLEDsData`: the eight colour packets and, with a logo light, the
+    /// static logo packet with the logo colour at `brightness`.
+    fn write_colours(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
+        let (packets, logo) = colour_packets(&self.leds, colors);
+
+        for packet in &packets {
+            self.write(packet)?;
+        }
+
+        if self.has_logo {
+            let colors = [[logo.r, logo.g, logo.b], [0, 0, 0]];
+            let packet = mode_packet(
+                true,
+                EFFECT_STATIC,
+                colors,
+                false,
+                0,
+                LOGO_STATIC_SPEED,
+                brightness,
+            );
+            self.write(&packet)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -401,24 +582,47 @@ impl<T: Transport> Device for Winbond<T> {
             self.mode_sent = true;
         }
 
-        let (packets, logo) = colour_packets(&self.leds, colors);
+        self.write_colours(colors, BRIGHTNESS)?;
 
-        for packet in &packets {
-            self.write(packet)?;
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        winbond_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = winbond_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such lighting mode"))?;
+
+        if colors.len() != self.leds.len() {
+            return Err(Error::config(format!(
+                "{}: expected {} colours, got {}",
+                self.info.name,
+                self.leds.len(),
+                colors.len()
+            )));
         }
 
-        if self.has_logo {
-            let colors = [[logo.r, logo.g, logo.b], [0, 0, 0]];
-            let packet = mode_packet(
-                true,
-                EFFECT_STATIC,
-                colors,
-                false,
-                0,
-                LOGO_STATIC_SPEED,
-                BRIGHTNESS,
-            );
+        // `set_colors` has to send the Custom mode packet again, even when a
+        // write below fails half way through
+        self.mode_sent = false;
+
+        // `DeviceUpdateMode`
+        for packet in effect_packets(self.has_logo, mode.value as u8, settings) {
             self.write(&packet)?;
+        }
+
+        // `DeviceUpdateLEDs`, for the per-key Custom mode
+        if mode.value == u32::from(EFFECT_CUSTOM) {
+            self.write_colours(colors, settings.brightness as u8)?;
         }
 
         Ok(())
@@ -555,6 +759,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -787,6 +992,261 @@ mod tests {
 
         device.set_colors(&colors).unwrap();
         assert_eq!(writes.lock().unwrap().len(), 11 + 9);
+    }
+
+    fn tkl_device() -> (Winbond<Fake>, Writes) {
+        let profile = Profile::from_product("PCMK TKL");
+        let leds = leds_for(&profile, Layout::Iso);
+        let info = build_info(&node(), &profile, "V1.05.03", leds.len() - 1);
+        let (io, writes) = fake(None);
+        (Winbond::new(info, io, leds, true), writes)
+    }
+
+    fn settings_of(modes: &[ModeInfo], name: &str, choice: ModeChoice) -> (usize, ModeSettings) {
+        let index = find_mode(modes, name).unwrap();
+        (index, modes[index].settings(&choice))
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = winbond_modes();
+        assert!(check_modes(&modes).is_empty());
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Static",
+                "Neon",
+                "Breathing",
+                "Wave",
+                "Snake",
+                "Aurora (on keypress)",
+                "Ripple (on keypress)",
+                "Reactive (on keypress)"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [10, 0, 3, 1, 2, 5, 7, 8, 6]);
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+        assert!(modes.iter().all(|mode| mode.has_brightness()));
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(modes[1].defaults.colors, vec![Rgb::WHITE]);
+        assert_eq!((modes[1].colors_min, modes[1].colors_max), (1, 1));
+        assert!(!modes[0].has_speed() && !modes[1].has_speed());
+        assert_eq!(modes[0].defaults.speed, 2);
+
+        let wave = &modes[4];
+        assert_eq!(wave.defaults.color_mode, ColorMode::Random);
+        assert_eq!((wave.colors_min, wave.colors_max), (0, 2));
+        assert_eq!(wave.defaults.colors, vec![Rgb::new(255, 0, 0), Rgb::BLACK]);
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+                Direction::Horizontal,
+                Direction::Vertical
+            ]
+        );
+        assert_eq!(modes[5].defaults.direction, Direction::Down);
+        assert_eq!(modes[6].defaults.direction, Direction::Horizontal);
+        assert_eq!((wave.brightness_min, wave.brightness_max), (0, 4));
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (0, 4, 2)
+        );
+    }
+
+    #[test]
+    fn static_mode_packets() {
+        let (mut device, writes) = tkl_device();
+        let modes = device.modes();
+        let choice = ModeChoice {
+            name: "Static".to_string(),
+            brightness: Some(3),
+            colors: Some(vec![Rgb::new(1, 2, 3)]),
+            ..ModeChoice::default()
+        };
+        let (index, settings) = settings_of(&modes, "Static", choice);
+        device
+            .set_mode(index, &settings, &vec![Rgb::BLACK; 89])
+            .unwrap();
+
+        let writes = writes.lock().unwrap();
+        // key mode and logo mode, no colour packets
+        assert_eq!(writes.len(), 2);
+        assert_eq!(
+            &writes[0][..17],
+            &[1, 7, 0, 0, 0, 0x0E, 0, 3, 2, 1, 2, 3, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &writes[1][..17],
+            &[1, 8, 0, 0, 0, 0x0D, 0, 3, 2, 1, 2, 3, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn random_colours_wave_and_direction() {
+        let (mut device, writes) = tkl_device();
+        let modes = device.modes();
+        let choice = ModeChoice {
+            name: "Wave".to_string(),
+            speed: Some(4),
+            brightness: Some(2),
+            direction: Some(Direction::Vertical),
+            ..ModeChoice::default()
+        };
+        let (index, settings) = settings_of(&modes, "Wave", choice);
+        assert_eq!(settings.color_mode, ColorMode::Random);
+        device
+            .set_mode(index, &settings, &vec![Rgb::BLACK; 89])
+            .unwrap();
+
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        // Wave, brightness 2, speed 4, red and black, vertical = to inside, random
+        assert_eq!(
+            &writes[0][..17],
+            &[1, 7, 0, 0, 0, 0x0E, 2, 2, 4, 255, 0, 0, 0, 0, 0, 5, 1]
+        );
+        // The logo has Wave as well
+        assert_eq!(
+            &writes[1][..17],
+            &[1, 8, 0, 0, 0, 0x0D, 2, 2, 4, 255, 0, 0, 0, 0, 0, 5, 1]
+        );
+    }
+
+    #[test]
+    fn mode_colours_without_random() {
+        let (mut device, writes) = tkl_device();
+        let modes = device.modes();
+        let choice = ModeChoice {
+            name: "Breathing".to_string(),
+            color_mode: Some(ColorMode::ModeSpecific),
+            colors: Some(vec![Rgb::new(9, 8, 7)]),
+            ..ModeChoice::default()
+        };
+        let (index, settings) = settings_of(&modes, "Breathing", choice);
+        device
+            .set_mode(index, &settings, &vec![Rgb::BLACK; 89])
+            .unwrap();
+
+        let writes = writes.lock().unwrap();
+        // One colour: the second keeps the default black; not random
+        assert_eq!(
+            &writes[0][..17],
+            &[1, 7, 0, 0, 0, 0x0E, 1, 1, 2, 9, 8, 7, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(writes[1][6], 1);
+    }
+
+    #[test]
+    fn logo_follows_the_key_effect() {
+        let modes = winbond_modes();
+        let neon = modes[find_mode(&modes, "Neon").unwrap()].settings(&ModeChoice::new("Neon"));
+        let packets = effect_packets(true, EFFECT_NEON, &neon);
+        assert_eq!((packets[0][6], packets[1][6]), (3, 4));
+
+        let snake = &modes[find_mode(&modes, "Snake").unwrap()];
+        // Down = clockwise (6) -> logo wave to the left (1)
+        let settings = snake.settings(&ModeChoice::new("Snake"));
+        let packets = effect_packets(true, EFFECT_SNAKE, &settings);
+        assert_eq!((packets[0][6], packets[0][15]), (5, 6));
+        assert_eq!((packets[1][6], packets[1][15]), (2, 1));
+        // Up = counter-clockwise (7) -> logo wave to the right (0)
+        let up = snake.settings(&ModeChoice {
+            name: "Snake".to_string(),
+            direction: Some(Direction::Up),
+            ..ModeChoice::default()
+        });
+        let packets = effect_packets(true, EFFECT_SNAKE, &up);
+        assert_eq!((packets[0][15], packets[1][6], packets[1][15]), (7, 2, 0));
+
+        // Keypress effects: static logo, no speed, no direction
+        let aurora = modes[find_mode(&modes, "Aurora (on keypress)").unwrap()]
+            .settings(&ModeChoice::new("Aurora (on keypress)"));
+        let packets = effect_packets(true, EFFECT_AURORA, &aurora);
+        assert_eq!((packets[0][6], packets[0][8], packets[0][15]), (7, 2, 4));
+        assert_eq!((packets[1][6], packets[1][8], packets[1][15]), (0, 0, 0));
+
+        // No logo light: key packet only
+        assert_eq!(effect_packets(false, EFFECT_AURORA, &aurora).len(), 1);
+    }
+
+    #[test]
+    fn custom_mode_sends_the_colours_with_its_brightness() {
+        let (mut device, writes) = tkl_device();
+        let modes = device.modes();
+        let choice = ModeChoice {
+            name: "Custom".to_string(),
+            brightness: Some(3),
+            ..ModeChoice::default()
+        };
+        let (index, settings) = settings_of(&modes, "Custom", choice);
+        assert_eq!(settings.color_mode, ColorMode::PerLed);
+        let mut colors = vec![Rgb::new(255, 0, 0); 89];
+        colors[88] = Rgb::new(1, 2, 3);
+        device.set_mode(index, &settings, &colors).unwrap();
+        assert!(device.set_mode(index, &settings, &colors[..88]).is_err());
+
+        {
+            let writes = writes.lock().unwrap();
+            // key mode, logo mode, eight colour packets, logo colour
+            assert_eq!(writes.len(), 11);
+            assert_eq!(
+                &writes[0][..17],
+                &[1, 7, 0, 0, 0, 0x0E, 10, 3, 2, 0, 0, 255, 0, 0, 0, 0, 1]
+            );
+            // Custom has no logo equivalent: static, speed 0
+            assert_eq!(
+                &writes[1][..17],
+                &[1, 8, 0, 0, 0, 0x0D, 0, 3, 0, 0, 0, 255, 0, 0, 0, 0, 1]
+            );
+            assert_eq!(&writes[2][..6], &[1, 9, 0, 0, 0, 0x36]);
+            assert_eq!(
+                &writes[10][..13],
+                &[1, 8, 0, 0, 0, 0x0D, 0, 3, 3, 1, 2, 3, 0]
+            );
+        }
+
+        // After another mode, set_colors sends the Custom mode packet again
+        let (neon, settings) = settings_of(&modes, "Neon", ModeChoice::new("Neon"));
+        device.set_mode(neon, &settings, &colors).unwrap();
+        let before = writes.lock().unwrap().len();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(writes.lock().unwrap().len() - before, 11);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors: Vec<Rgb> = (0..89u8).map(|led| Rgb::new(led, 255 - led, 9)).collect();
+        let (mut fresh, fresh_writes) = tkl_device();
+
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_writes.lock().unwrap().clone();
+
+        // A new instance (another process) starts with the Custom mode
+        // packets: key mode 10, then the logo mode
+        assert_eq!(expected[0][6], EFFECT_CUSTOM);
+        assert_eq!(&expected[1][..2], &[1, 8]);
+
+        for (index, mode) in winbond_modes().iter().enumerate() {
+            let (mut device, writes) = tkl_device();
+
+            // The mode is entered once, as `set_colors` does before it
+            // shows the first colours
+            device.set_colors(&colors).unwrap();
+            device.set_mode(index, &mode.defaults, &colors).unwrap();
+            writes.lock().unwrap().clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(*writes.lock().unwrap(), expected, "after {}", mode.name);
+        }
     }
 
     #[test]

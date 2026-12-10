@@ -8,14 +8,27 @@
 //! Packets are 65 bytes (report id 0 + 64), byte 1 is the command. Replies
 //! are read with a 50 ms timeout; OpenRGB re-sends a request until a reply
 //! arrives (forever), bootrgb gives up after [`MAX_ATTEMPTS`] tries.
+//!
+//! Detection ([`probe`]) is read-only. On revision 9 it sends one
+//! `GET_ENABLED_MODES` request (`GET_IS_MODE_ENABLED`) for every mode id of
+//! OpenRGB's revision 9 list, because that revision cannot report the list
+//! in one reply and the lighting modes are fixed once the device is built;
+//! revisions B and later send a single request. See
+//! `rev9_probe_asks_for_every_mode_once`.
+//!
+//! Colours always start with `SET_MODE` to Direct (or Static when the
+//! firmware has no Direct mode), so they end any running firmware effect;
+//! nothing about the mode is remembered between calls.
 
 use std::thread;
 use std::time::Duration;
 
 use super::hsv::{self, Hsv};
 use super::keycodes;
+use super::modes;
 use super::{drain, RawHid};
 use crate::device::Rgb;
+use crate::mode::{ColorMode, ModeSettings};
 
 pub const PACKET_SIZE: usize = 65;
 pub const READ_TIMEOUT: Duration = Duration::from_millis(50);
@@ -41,27 +54,6 @@ const FLAG_INDICATOR: u8 = 0x08;
 
 pub const MODE_DIRECT: u8 = 1;
 pub const MODE_SOLID_COLOR: u8 = 2;
-
-/// The order in which OpenRGB's `RGBController_QMKOpenRGBRev9` numbers the
-/// enabled modes: Direct first, then mode ids 2 to 42.
-const MODE_ORDER_REV9: [u8; 42] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-    27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
-];
-
-/// Revisions B, C and D: mode ids 2 to 42, Direct last (QMK appends its
-/// custom Direct effect after the built-in ones).
-const MODE_ORDER_REV_B: [u8; 42] = [
-    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-    28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 1,
-];
-
-/// Revision E: Rainbow Moving Chevron moved before Cycle Out In, plus Pixel
-/// Rain, Pixel Flow and Pixel Fractal, Direct last.
-const MODE_ORDER_REV_E: [u8; 45] = [
-    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-    28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 1,
-];
 
 /// The protocol revisions OpenRGB 1.1 knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,14 +99,6 @@ impl Revision {
     /// after the keys.
     pub fn is_indexed(self) -> bool {
         matches!(self, Revision::RevD | Revision::RevE)
-    }
-
-    fn mode_order(self) -> &'static [u8] {
-        match self {
-            Revision::Rev9 => &MODE_ORDER_REV9,
-            Revision::RevB | Revision::RevC | Revision::RevD => &MODE_ORDER_REV_B,
-            Revision::RevE => &MODE_ORDER_REV_E,
-        }
     }
 }
 
@@ -424,48 +408,32 @@ pub fn build_layout_indexed(leds: &[RawLed], total: usize) -> Layout {
     }
 }
 
-/// Mode values OpenRGB would send for Direct and Static: the enabled modes
-/// numbered from 1 in OpenRGB's order. `enabled` is asked in that order and
-/// not any more once both are known.
-pub fn mode_values(
-    revision: Revision,
-    mut enabled: impl FnMut(u8) -> Result<bool, String>,
-) -> Result<(Option<u8>, Option<u8>), String> {
-    let mut direct = None;
-    let mut solid = None;
-    let mut next = 1u8;
-    let mut seen_direct = false;
-    let mut seen_solid = false;
+/// The firmware modes the keyboard has enabled, as OpenRGB's constructors
+/// ask for them: revision 9 asks for every mode of OpenRGB's list one by
+/// one (`GET_IS_MODE_ENABLED`, a read), later revisions read the list in
+/// one `GET_ENABLED_MODES` reply. The result holds the ids OpenRGB knows,
+/// in OpenRGB's numbering order.
+fn read_enabled_modes<T: RawHid>(io: &mut T, revision: Revision) -> Result<Vec<u8>, String> {
+    if revision == Revision::Rev9 {
+        let mut enabled = Vec::new();
 
-    for &mode in revision.mode_order() {
-        if seen_direct && seen_solid {
-            break;
+        for mode in modes::openrgb_mode_ids(revision) {
+            let reply = transact(io, &request(CMD_GET_ENABLED_MODES, &[mode]))?;
+
+            if reply[1] == STATUS_SUCCESS {
+                enabled.push(mode);
+            }
         }
 
-        let is_enabled = enabled(mode)?;
-
-        if mode == MODE_DIRECT {
-            seen_direct = true;
-        }
-
-        if mode == MODE_SOLID_COLOR {
-            seen_solid = true;
-        }
-
-        if !is_enabled {
-            continue;
-        }
-
-        match mode {
-            MODE_DIRECT => direct = Some(next),
-            MODE_SOLID_COLOR => solid = Some(next),
-            _ => {}
-        }
-
-        next = next.wrapping_add(1);
+        return Ok(enabled);
     }
 
-    Ok((direct, solid))
+    let reply = transact(io, &request(CMD_GET_ENABLED_MODES, &[]))?;
+    let reported = parse_enabled_modes(&reply);
+
+    Ok(modes::openrgb_mode_ids(revision)
+        .filter(|mode| reported.contains(mode))
+        .collect())
 }
 
 /// Sends a request and returns the first reply, re-sending up to
@@ -503,6 +471,9 @@ pub struct Probed {
     pub layout: Layout,
     pub direct_mode: Option<u8>,
     pub static_mode: Option<u8>,
+    /// The enabled firmware mode ids OpenRGB knows, in OpenRGB's numbering
+    /// order; the lighting modes are built from them.
+    pub enabled_modes: Vec<u8>,
 }
 
 /// Detection, read-only: protocol version, device info, enabled modes and
@@ -517,16 +488,9 @@ pub fn probe<T: RawHid>(io: &mut T) -> Result<Probed, String> {
 
     let info = parse_device_info(&transact(io, &request(CMD_GET_DEVICE_INFO, &[]))?);
 
-    let (direct_mode, static_mode) = if revision == Revision::Rev9 {
-        mode_values(revision, |mode| {
-            let reply = transact(io, &request(CMD_GET_ENABLED_MODES, &[mode]))?;
-            Ok(reply[1] == STATUS_SUCCESS)
-        })?
-    } else {
-        let reply = transact(io, &request(CMD_GET_ENABLED_MODES, &[]))?;
-        let enabled = parse_enabled_modes(&reply);
-        mode_values(revision, |mode| Ok(enabled.contains(&mode)))?
-    };
+    let enabled_modes = read_enabled_modes(io, revision)?;
+    let direct_mode = modes::openrgb_value(revision, &enabled_modes, MODE_DIRECT);
+    let static_mode = modes::openrgb_value(revision, &enabled_modes, MODE_SOLID_COLOR);
 
     let count = info.total_leds.max(info.total_leds_with_empty_space);
     let mut leds = Vec::with_capacity(count);
@@ -561,6 +525,7 @@ pub fn probe<T: RawHid>(io: &mut T) -> Result<Probed, String> {
         layout,
         direct_mode,
         static_mode,
+        enabled_modes,
     })
 }
 
@@ -607,6 +572,39 @@ pub fn write_colors<T: RawHid>(
     }
 
     Err("the keyboard has neither the Direct nor the Static mode enabled".to_string())
+}
+
+/// OpenRGB's `DeviceUpdateMode` for a mode that is not Direct: `SET_MODE`
+/// with save = 0. Modes without colours send the plain `{0, 255, 255}`
+/// colour and the chosen speed; modes with a colour of their own send its
+/// HSV value and the speed only when the mode has one (else 127).
+pub fn write_mode<T: RawHid>(
+    io: &mut T,
+    value: u8,
+    has_speed: bool,
+    settings: &ModeSettings,
+) -> Result<(), String> {
+    let plain = Hsv {
+        hue: Some(0),
+        saturation: 255,
+        value: 255,
+    };
+
+    let packet = match settings.color_mode {
+        ColorMode::ModeSpecific => {
+            let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+            let speed = if has_speed {
+                settings.speed as u8
+            } else {
+                SPEED_NORMAL
+            };
+            set_mode_packet(hsv::rgb_to_hsv(color), value, speed)
+        }
+        ColorMode::PerLed => set_mode_packet(plain, value, SPEED_NORMAL),
+        ColorMode::None | ColorMode::Random => set_mode_packet(plain, value, settings.speed as u8),
+    };
+
+    set_mode(io, &packet)
 }
 
 /// `SET_MODE`, then one read like OpenRGB (the reply is not checked).
@@ -664,28 +662,93 @@ mod tests {
 
     #[test]
     fn numbers_modes_like_openrgb() {
+        let value = |revision, enabled: &[u8], id| modes::openrgb_value(revision, enabled, id);
+
         // B: Static=1, Cycle All=2, Direct=3
         let enabled = [MODE_SOLID_COLOR, 13, MODE_DIRECT];
-        let values = mode_values(Revision::RevB, |mode| Ok(enabled.contains(&mode))).unwrap();
-        assert_eq!(values, (Some(3), Some(1)));
+        let enabled = read_enabled_with(Revision::RevB, &enabled);
+        assert_eq!(enabled, vec![2, 13, 1]);
+        assert_eq!(value(Revision::RevB, &enabled, MODE_DIRECT), Some(3));
+        assert_eq!(value(Revision::RevB, &enabled, MODE_SOLID_COLOR), Some(1));
 
         // E with Pixel Rain counts it before Direct
-        let enabled = [MODE_SOLID_COLOR, 43, MODE_DIRECT];
-        let values = mode_values(Revision::RevE, |mode| Ok(enabled.contains(&mode))).unwrap();
-        assert_eq!(values, (Some(3), Some(1)));
+        let enabled = read_enabled_with(Revision::RevE, &[MODE_SOLID_COLOR, 43, MODE_DIRECT]);
+        assert_eq!(value(Revision::RevE, &enabled, MODE_DIRECT), Some(3));
+        assert_eq!(value(Revision::RevE, &enabled, MODE_SOLID_COLOR), Some(1));
+        // ... and Rainbow Moving Chevron (18) before Cycle Out In (16)
+        let enabled = read_enabled_with(Revision::RevE, &[16, 18]);
+        assert_eq!(value(Revision::RevE, &enabled, 18), Some(1));
+        assert_eq!(value(Revision::RevE, &enabled, 16), Some(2));
 
-        // 9: Direct first, Static second, only two modes asked
-        let mut asked = Vec::new();
-        let values = mode_values(Revision::Rev9, |mode| {
-            asked.push(mode);
-            Ok(true)
-        })
-        .unwrap();
-        assert_eq!(values, (Some(1), Some(2)));
-        assert_eq!(asked, vec![1, 2]);
+        // 9: Direct first, Static second
+        let enabled = read_enabled_with(Revision::Rev9, &[MODE_SOLID_COLOR, MODE_DIRECT]);
+        assert_eq!(value(Revision::Rev9, &enabled, MODE_DIRECT), Some(1));
+        assert_eq!(value(Revision::Rev9, &enabled, MODE_SOLID_COLOR), Some(2));
 
-        let values = mode_values(Revision::RevD, |mode| Ok(mode == 30)).unwrap();
-        assert_eq!(values, (None, None));
+        let enabled = read_enabled_with(Revision::RevD, &[30]);
+        assert_eq!(value(Revision::RevD, &enabled, MODE_DIRECT), None);
+        assert_eq!(value(Revision::RevD, &enabled, MODE_SOLID_COLOR), None);
+    }
+
+    /// A keyboard answering the enabled-modes requests for `enabled`.
+    struct EnabledFake {
+        revision: Revision,
+        enabled: Vec<u8>,
+        queue: Vec<[u8; 65]>,
+        asked: Vec<u8>,
+    }
+
+    impl RawHid for EnabledFake {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let mut reply = [0u8; 65];
+            reply[0] = data[1];
+
+            if self.revision == Revision::Rev9 {
+                self.asked.push(data[2]);
+                reply[1] = if self.enabled.contains(&data[2]) {
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_FAILURE
+                };
+            } else {
+                for (index, mode) in self.enabled.iter().enumerate() {
+                    reply[1 + index] = *mode;
+                }
+            }
+
+            self.queue.push(reply);
+            Ok(data.len())
+        }
+
+        fn read_timeout(&mut self, buffer: &mut [u8], _: Duration) -> std::io::Result<usize> {
+            match self.queue.pop() {
+                Some(reply) => {
+                    buffer[..65].copy_from_slice(&reply);
+                    Ok(65)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn read_enabled_with(revision: Revision, enabled: &[u8]) -> Vec<u8> {
+        let mut fake = EnabledFake {
+            revision,
+            enabled: enabled.to_vec(),
+            queue: Vec::new(),
+            asked: Vec::new(),
+        };
+        let result = read_enabled_modes(&mut fake, revision).unwrap();
+
+        if revision == Revision::Rev9 {
+            // revision 9 asks for every mode, one request each
+            assert_eq!(
+                fake.asked,
+                modes::openrgb_mode_ids(revision).collect::<Vec<_>>()
+            );
+        }
+
+        result
     }
 
     #[test]
@@ -766,5 +829,99 @@ mod tests {
     fn set_mode_never_saves() {
         let packet = set_mode_packet(hsv::rgb_to_hsv(Rgb::new(0, 0, 255)), 4, SPEED_NORMAL);
         assert_eq!(&packet[..8], &[0, CMD_SET_MODE, 170, 255, 255, 4, 0x7F, 0]);
+    }
+
+    /// A keyboard that answers a whole probe and counts the requests per
+    /// command.
+    struct ProbeFake {
+        version: u8,
+        requests: [usize; 16],
+        queue: Vec<[u8; 65]>,
+    }
+
+    impl RawHid for ProbeFake {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let command = data[1];
+            let mut reply = [0u8; 65];
+            reply[0] = command;
+            self.requests[usize::from(command)] += 1;
+
+            match command {
+                CMD_GET_PROTOCOL_VERSION => reply[1] = self.version,
+                CMD_GET_DEVICE_INFO => {
+                    reply[1..4].copy_from_slice(&[3, 3, b'K']);
+                    reply[4] = 0;
+                }
+                CMD_GET_ENABLED_MODES if self.version == 0x09 => {
+                    // Direct and Static are enabled
+                    let enabled = matches!(data[2], MODE_DIRECT | MODE_SOLID_COLOR);
+                    reply[1] = if enabled {
+                        STATUS_SUCCESS
+                    } else {
+                        STATUS_FAILURE
+                    };
+                }
+                CMD_GET_ENABLED_MODES => {
+                    reply[1..3].copy_from_slice(&[MODE_SOLID_COLOR, MODE_DIRECT])
+                }
+                _ => {}
+            }
+
+            self.queue.push(reply);
+            Ok(data.len())
+        }
+
+        fn read_timeout(&mut self, buffer: &mut [u8], _: Duration) -> std::io::Result<usize> {
+            match self.queue.pop() {
+                Some(reply) => {
+                    buffer[..65].copy_from_slice(&reply);
+                    Ok(65)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn probe_requests(version: u8) -> [usize; 16] {
+        let mut fake = ProbeFake {
+            version,
+            requests: [0; 16],
+            queue: Vec::new(),
+        };
+        let probed = probe(&mut fake).unwrap();
+
+        assert!(probed.direct_mode.is_some());
+        assert!(probed.static_mode.is_some());
+        fake.requests
+    }
+
+    #[test]
+    fn rev9_probe_asks_for_every_mode_once() {
+        // Detection-time traffic: one read-only GET_ENABLED_MODES request per
+        // mode of OpenRGB's revision 9 list (OpenRGB 1.1 does the same), next
+        // to one version, one device info and one LED info request per LED.
+        let requests = probe_requests(0x09);
+
+        assert_eq!(modes::openrgb_mode_ids(Revision::Rev9).count(), 42);
+        assert_eq!(requests[usize::from(CMD_GET_ENABLED_MODES)], 42);
+        assert_eq!(requests[usize::from(CMD_GET_PROTOCOL_VERSION)], 1);
+        assert_eq!(requests[usize::from(CMD_GET_DEVICE_INFO)], 1);
+        assert_eq!(requests[usize::from(CMD_GET_LED_INFO)], 3);
+        assert_eq!(requests[usize::from(CMD_SET_MODE)], 0);
+        assert_eq!(requests[usize::from(CMD_DIRECT_MODE_SET_LEDS)], 0);
+    }
+
+    #[test]
+    fn later_revisions_read_the_mode_list_with_one_request() {
+        for version in [0x0B, 0x0C, 0x0D, 0x0E] {
+            let requests = probe_requests(version);
+
+            assert_eq!(
+                requests[usize::from(CMD_GET_ENABLED_MODES)],
+                1,
+                "{version:#x}"
+            );
+            assert_eq!(requests[usize::from(CMD_SET_MODE)], 0, "{version:#x}");
+        }
     }
 }

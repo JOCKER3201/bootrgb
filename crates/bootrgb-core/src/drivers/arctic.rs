@@ -31,6 +31,10 @@
 //! four channels, each value capped at 254 (255 is reserved by the
 //! protocol). Nothing is stored in the device; there is no save command.
 //!
+//! Modes: OpenRGB has a single "Direct" mode (per-LED colours) and its
+//! `DeviceUpdateMode` does nothing, so [`Device::modes`] lists "Direct" and
+//! [`Device::set_mode`] sends the colour frame, like `set_colors`.
+//!
 //! Deviations from OpenRGB:
 //!
 //! - OpenRGB 1.1 passes `sizeof(buffer)` of a heap pointer as the length of
@@ -54,6 +58,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use serial::{SerialPort, UsbSerialPort};
@@ -319,6 +324,28 @@ impl Device for ArcticDevice {
             .write_all(&color_frame(colors))
             .map_err(|err| Error::io(format!("{NAME}: cannot write the colour frame"), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        arctic_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's only mode; its DeviceUpdateMode() sends nothing
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
+    }
+}
+
+/// `RGBController_Arctic`: "Direct" (value 0, per-LED colours) only.
+fn arctic_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
@@ -470,6 +497,28 @@ mod tests {
         assert_eq!(written[0].len(), 21);
         assert_eq!(&written[0][9..12], [10, 20, 30]);
         assert_eq!(device.info().led_count(), 4);
+    }
+
+    #[test]
+    fn has_only_the_direct_mode() {
+        let (mut device, written) = device();
+        let modes = device.modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, crate::ColorMode::PerLed);
+
+        device
+            .set_mode(0, &modes[0].defaults, &[Rgb::new(10, 20, 30); 4])
+            .unwrap();
+        assert_eq!(
+            written.lock().unwrap().as_slice(),
+            [color_frame(&[Rgb::new(10, 20, 30); 4])]
+        );
+        assert!(device
+            .set_mode(1, &modes[0].defaults, &[Rgb::BLACK; 4])
+            .is_err());
     }
 
     #[test]

@@ -48,6 +48,14 @@
 //! - The request has the exact `Content-Length` and no trailing NUL or
 //!   blank lines (OpenRGB sends the string including its NUL terminator).
 //!
+//! Modes: OpenRGB offers "Direct" only (per-LED colours, brightness 0-100,
+//! initially 100), and its `DeviceUpdateMode` is `DeviceUpdateLEDs`: the
+//! colour request. `set_mode` sends the same request as `set_colors`, with
+//! the colour's value scaled by the brightness setting (100 = as
+//! `set_colors`; 0 switches the strip off). OpenRGB's request carries the
+//! brightness of the previous update; here it carries the new one, which is
+//! the state OpenRGB reaches with its next colour request.
+//!
 //! Core change wanted: `Config` should keep unknown top-level members when
 //! the GUI saves, and `DetectContext` should hand drivers their settings,
 //! so this module needs no file reading of its own; `wait_for_devices`
@@ -64,7 +72,13 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
+
+/// OpenRGB's value of the only mode, "Direct".
+const MODE_DIRECT: u32 = 0;
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 100;
 
 const DRIVER_NAME: &str = "elgato_lightstrip";
 const SETTINGS_KEYS: [&str; 2] = ["elgato_lightstrip", "ElgatoLightStripDevices"];
@@ -247,15 +261,23 @@ fn to_hsv(color: Rgb) -> (u16, u8, u8) {
 
 /// The JSON body of the colour request.
 fn color_body(color: Rgb) -> String {
+    scaled_color_body(color, BRIGHTNESS_MAX)
+}
+
+/// The colour request with the colour's value scaled by `brightness`
+/// (0-100 per cent); black or brightness 0 switches the strip off.
+fn scaled_color_body(color: Rgb, brightness: u32) -> String {
     let (hue, saturation, value) = to_hsv(color);
 
-    if color == Rgb::BLACK {
+    if color == Rgb::BLACK || brightness == 0 {
         return r#"{"numberOfLights":1,"lights":[{"on":0}]}"#.to_string();
     }
 
+    let scaled = (u32::from(value) * brightness.min(BRIGHTNESS_MAX) + 50) / BRIGHTNESS_MAX;
+
     format!(
         r#"{{"numberOfLights":1,"lights":[{{"on":1,"hue":{hue},"saturation":{saturation},"brightness":{}}}]}}"#,
-        value.max(1)
+        scaled.max(1)
     )
 }
 
@@ -413,11 +435,44 @@ impl<T: Transport> Device for LightStrip<T> {
             .first()
             .ok_or_else(|| Error::protocol(format!("{} takes one colour", self.info.name)))?;
 
+        self.send_body(&color_body(color))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT)
+            .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        }
+
+        let color = *colors
+            .first()
+            .ok_or_else(|| Error::protocol(format!("{} takes one colour", self.info.name)))?;
+
+        self.send_body(&scaled_color_body(color, settings.brightness))
+    }
+}
+
+impl<T: Transport> LightStrip<T> {
+    /// Sends one colour request and checks the HTTP status.
+    fn send_body(&mut self, body: &str) -> Result<(), Error> {
         thread::sleep(self.delay);
 
         let response = self
             .transport
-            .exchange(&color_request(&color_body(color)))
+            .exchange(&color_request(body))
             .map_err(|err| Error::io(format!("sending the colour to {}", self.info.name), err))?;
 
         match split_response(&response) {
@@ -547,6 +602,43 @@ mod tests {
         strip.transport.answer = "HTTP/1.1 400 Bad Request\r\n\r\n".into();
         assert!(strip.set_colors(&[Rgb::WHITE]).is_err());
         assert!(strip.set_colors(&[]).is_err());
+    }
+
+    #[test]
+    fn direct_mode_scales_the_brightness() {
+        let accessory = parse_accessory_info(ACCESSORY).unwrap();
+        let ip: IpAddr = "192.168.1.40".parse().unwrap();
+        let fake = Fake {
+            answer: "HTTP/1.1 200 OK\r\n\r\n".into(),
+            ..Fake::default()
+        };
+        let mut strip = LightStrip::new(ip, &accessory, fake, Duration::ZERO);
+        let modes = strip.modes();
+        let mut settings = modes[0].defaults.clone();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(settings.brightness, 100);
+
+        strip
+            .set_mode(0, &settings, &[Rgb::new(0, 255, 0)])
+            .unwrap();
+        settings.brightness = 40;
+        strip
+            .set_mode(0, &settings, &[Rgb::new(0, 255, 0)])
+            .unwrap();
+        settings.brightness = 0;
+        strip
+            .set_mode(0, &settings, &[Rgb::new(0, 255, 0)])
+            .unwrap();
+        strip.set_colors(&[Rgb::new(0, 255, 0)]).unwrap();
+
+        let requests = &strip.transport.requests;
+        assert_eq!(requests[0], requests[3]);
+        assert!(requests[0].contains(r#""hue":120,"saturation":100,"brightness":100"#));
+        assert!(requests[1].contains(r#""hue":120,"saturation":100,"brightness":40"#));
+        assert!(requests[2].contains(r#"{"on":0}"#));
+        assert!(strip.set_mode(1, &settings, &[Rgb::WHITE]).is_err());
     }
 
     #[test]

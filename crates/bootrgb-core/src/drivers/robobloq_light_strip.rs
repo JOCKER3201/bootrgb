@@ -17,6 +17,25 @@
 //! reports zero LEDs) is skipped; OpenRGB would keep an LED-less device. The
 //! request only reads, so a dry run behaves the same.
 //!
+//! # Lighting modes
+//!
+//! All eleven modes of OpenRGB's `RGBController_RobobloqLightStrip`, in its
+//! order: Static (0xFFFE, one colour, brightness 1..=255), Direct (0xFFFF,
+//! per-LED colours, brightness), the seven dynamic effects Rainbow Wave,
+//! Breathing, Twist, Beat, Twirl, Lemon and Electric (0x00..=0x06, speed
+//! 0..=100 default 50, brightness) and Off (0xFFFD). The rhythm effects
+//! (0x07..) are not in OpenRGB's list either. `set_mode` follows
+//! `DeviceUpdateMode()`:
+//!
+//! - Off: command 0x97 (turn off the device-side animation), then a black
+//!   static colour (0x86).
+//! - Direct: brightness (0x87), then the colours as in "Writing colours".
+//! - Static: colour (0x86, `<1> R G B <leds> <leds + 1> 0 0 0 0xFE`), then
+//!   brightness.
+//! - Dynamic: the effect (0x85, category 0x02) only when the mode changed
+//!   since the last mode command, then brightness, then speed (0x8A with
+//!   `100 - speed`, as the device counts 0 = fast).
+//!
 //! Deviations from OpenRGB, on the safe side:
 //!
 //! - OpenRGB's `Initialize()` sends command 0x93 (`SET_OPEN_URL`, payload 0)
@@ -24,14 +43,17 @@
 //!   not to open a URL". That is a persistent setting and is never sent
 //!   here. OpenRGB also uses it as a no-op to "unstick" a missing reply;
 //!   this driver re-sends the read request instead.
-//! - The dynamic speed (0x8A) written by `Initialize()` is not sent; only
-//!   the static-colour path is exposed.
+//! - The brightness (0xF9) and dynamic speed (0x32) that `Initialize()`
+//!   writes are not sent at detection; they only go out with a mode.
 //!
 //! # Writing colours
 //!
 //! OpenRGB's "Direct" mode. On the first call the brightness command 0x87
 //! is sent with 255, the Direct mode's default (a value of 0 would be read as
-//! maximum by the device). Then the colours go out as OpenRGB's `SetCustom`:
+//! maximum by the device). It is sent again on the first call after any mode
+//! that changed the brightness (Static, the dynamic effects, Off, or Direct
+//! with another brightness), so the colours after an effect always show at
+//! the default brightness, as on a new instance. Then the colours go out as OpenRGB's `SetCustom`:
 //! the per-LED colours are reduced by `MergeRobobloqRanges` to at most 34
 //! `(start, end, R, G, B)` ranges (the official application does the same) and
 //! sent with the multi-packet command 0x80 (`SET_SYNC_SCREEN`).
@@ -55,6 +77,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x1A86;
@@ -67,7 +90,31 @@ const VENDOR: &str = "Robobloq";
 
 const CMD_SET_SYNC_SCREEN: u8 = 0x80;
 const CMD_READ_DEVICE_INFO: u8 = 0x82;
+const CMD_SET_EFFECT: u8 = 0x85;
+const CMD_SET_COLOR: u8 = 0x86;
 const CMD_SET_BRIGHTNESS: u8 = 0x87;
+const CMD_SET_DYNAMIC_SPEED: u8 = 0x8A;
+const CMD_TURN_OFF: u8 = 0x97;
+
+/// `ROBOBLOQ_EFFECT_DYNAMIC`, the category of the dynamic effects.
+const EFFECT_DYNAMIC: u8 = 0x02;
+/// `ROBOBLOQ_DYNAMIC_SPEED_MAX`: the device counts 0 = fast, 0x64 = slow.
+const DYNAMIC_SPEED_MAX: u8 = 0x64;
+
+/// OpenRGB's virtual mode values (the dynamic effects use their protocol
+/// numbers 0x00..=0x06).
+const MODE_OFF: u32 = 0xFFFD;
+const MODE_STATIC: u32 = 0xFFFE;
+const MODE_DIRECT: u32 = 0xFFFF;
+const DYNAMIC_EFFECTS: [(&str, u32); 7] = [
+    ("Rainbow Wave", 0x00),
+    ("Breathing", 0x01),
+    ("Twist", 0x02),
+    ("Beat", 0x03),
+    ("Twirl", 0x04),
+    ("Lemon", 0x05),
+    ("Electric", 0x06),
+];
 
 /// `ROBOBLOQ_TUPLE_COUNT`: ranges per `SET_SYNC_SCREEN` update.
 const TUPLE_COUNT: usize = 34;
@@ -187,6 +234,29 @@ fn multi_packet(index: u8, command: u8, payload: &[u8]) -> Vec<u8> {
     let padded = data.len().div_ceil(REPORT_LEN) * REPORT_LEN;
     data.resize(padded, 0);
     data
+}
+
+/// OpenRGB's mode list, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    let mut modes = vec![
+        ModeInfo::new("Static", MODE_STATIC)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_brightness(1, 255, 255),
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_brightness(1, 255, 255),
+    ];
+
+    for (name, value) in DYNAMIC_EFFECTS {
+        modes.push(
+            ModeInfo::new(name, value)
+                .with_speed(0, 100, 50)
+                .with_brightness(1, 255, 255),
+        );
+    }
+
+    modes.push(ModeInfo::new("Off", MODE_OFF));
+    modes
 }
 
 /// A run of LEDs sent with one colour.
@@ -376,6 +446,46 @@ impl Protocol {
         self.send_packet(&[CMD_SET_BRIGHTNESS, brightness.max(1)], true)
     }
 
+    /// OpenRGB `SetColor`: the whole strip in one colour (the trailing
+    /// range matches the official application).
+    fn set_color(&mut self, color: Rgb, led_count: u8) -> Result<(), Error> {
+        self.send_packet(
+            &[
+                CMD_SET_COLOR,
+                0x01,
+                color.r,
+                color.g,
+                color.b,
+                led_count,
+                led_count.wrapping_add(1),
+                0x00,
+                0x00,
+                0x00,
+                0xFE,
+            ],
+            false,
+        )
+    }
+
+    /// OpenRGB `SetDynamicEffect`.
+    fn set_dynamic_effect(&mut self, effect: u8) -> Result<(), Error> {
+        self.send_packet(&[CMD_SET_EFFECT, EFFECT_DYNAMIC, effect], true)
+    }
+
+    /// OpenRGB `SetDynamicSpeed`: 0 = fast on the wire, so it is inverted.
+    fn set_dynamic_speed(&mut self, speed: u8) -> Result<(), Error> {
+        self.send_packet(
+            &[CMD_SET_DYNAMIC_SPEED, DYNAMIC_SPEED_MAX.wrapping_sub(speed)],
+            true,
+        )
+    }
+
+    /// OpenRGB `TurnOff`: stop the device-side animation, then black.
+    fn turn_off(&mut self, led_count: u8) -> Result<(), Error> {
+        self.send_packet(&[CMD_TURN_OFF], true)?;
+        self.set_color(Rgb::BLACK, led_count)
+    }
+
     /// OpenRGB `SetCustom` + `SendSyncScreen` + `SendMultiPacket`.
     fn set_custom(&mut self, colors: &[Rgb]) -> Result<(), Error> {
         let ranges = merge_ranges(colors, TUPLE_COUNT);
@@ -491,7 +601,11 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 struct Strip {
     info: DeviceInfo,
     protocol: Protocol,
+    led_count: u8,
     brightness_sent: bool,
+    /// The value of the last mode command, so a dynamic effect is only
+    /// selected again after another mode was (OpenRGB's `cur_mode`).
+    current_mode: Option<u32>,
 }
 
 impl Strip {
@@ -518,17 +632,13 @@ impl Strip {
                 zones: zones_for(details.physical_size, led_count),
             },
             protocol,
+            led_count: details.led_count,
             brightness_sent: false,
+            current_mode: None,
         }
     }
-}
 
-impl Device for Strip {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+    fn check_color_count(&self, colors: &[Rgb]) -> Result<(), Error> {
         let expected = self.info.led_count();
 
         if colors.len() != expected {
@@ -538,18 +648,91 @@ impl Device for Strip {
             )));
         }
 
+        Ok(())
+    }
+}
+
+impl Device for Strip {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.check_color_count(colors)?;
+
         if !self.brightness_sent {
             self.protocol.set_brightness(DIRECT_BRIGHTNESS)?;
             self.brightness_sent = true;
         }
 
+        self.current_mode = Some(MODE_DIRECT);
         self.protocol.set_custom(colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    /// OpenRGB `DeviceUpdateMode()` (with `DeviceUpdateLEDs()` for Direct).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+        let changed = self.current_mode != Some(mode.value);
+        let brightness = settings.brightness.min(255) as u8;
+
+        match mode.value {
+            MODE_DIRECT => {
+                self.check_color_count(colors)?;
+                self.current_mode = Some(MODE_DIRECT);
+                // `set_colors` shows the colours at the Direct default; with
+                // another brightness chosen here it has to send its own.
+                // Cleared before the write, so that a failed or partial
+                // write does not leave it set.
+                self.brightness_sent = false;
+                self.protocol.set_brightness(brightness)?;
+                self.brightness_sent = brightness.max(1) == DIRECT_BRIGHTNESS;
+                self.protocol.set_custom(colors)
+            }
+            MODE_OFF => {
+                self.current_mode = Some(MODE_OFF);
+                self.brightness_sent = false;
+                self.protocol.turn_off(self.led_count)
+            }
+            MODE_STATIC => {
+                let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+
+                self.current_mode = Some(MODE_STATIC);
+                self.brightness_sent = false;
+                self.protocol.set_color(color, self.led_count)?;
+                self.protocol.set_brightness(brightness)
+            }
+            effect => {
+                self.current_mode = Some(effect);
+                self.brightness_sent = false;
+
+                if changed {
+                    self.protocol.set_dynamic_effect(effect as u8)?;
+                }
+
+                self.protocol.set_brightness(brightness)?;
+                self.protocol
+                    .set_dynamic_speed(settings.speed.min(100) as u8)
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -736,6 +919,256 @@ mod tests {
         strip.set_colors(&colors).unwrap();
         // no second brightness packet, only 3 more chunks
         assert_eq!(script.lock().unwrap().writes.len(), 7);
+    }
+
+    fn strip(script: &Arc<Mutex<Script>>) -> Strip {
+        Strip::new(
+            "hid:1a86:fe07:test".into(),
+            "HID: /dev/hidraw0".into(),
+            "robobloq_light_strip",
+            &parse_details(&info_reply()).unwrap(),
+            protocol(script),
+        )
+    }
+
+    fn settings(strip: &Strip, name: &str) -> (usize, ModeSettings) {
+        let modes = strip.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (index, modes[index].settings(&Default::default()))
+    }
+
+    /// The 64 bytes after the report id of write `index`.
+    fn written(script: &Arc<Mutex<Script>>, index: usize) -> Vec<u8> {
+        script.lock().unwrap().writes[index][1..].to_vec()
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Direct",
+                "Rainbow Wave",
+                "Breathing",
+                "Twist",
+                "Beat",
+                "Twirl",
+                "Lemon",
+                "Electric",
+                "Off"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0xFFFE, 0xFFFF, 0, 1, 2, 3, 4, 5, 6, 0xFFFD]);
+
+        let direct = &modes[1];
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((direct.brightness_min, direct.brightness_max), (1, 255));
+
+        let fixed = &modes[0];
+        assert_eq!(fixed.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((fixed.colors_min, fixed.colors_max), (1, 1));
+        assert_eq!(fixed.defaults.colors, [Rgb::BLACK]);
+
+        let rainbow = &modes[2];
+        assert_eq!(rainbow.defaults.color_mode, ColorMode::None);
+        assert_eq!(
+            (rainbow.speed_min, rainbow.speed_max, rainbow.defaults.speed),
+            (0, 100, 50)
+        );
+        assert_eq!(rainbow.defaults.brightness, 255);
+
+        let off = &modes[9];
+        assert_eq!(off.flags, ModeFlags::NONE);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        let colors = vec![Rgb::new(9, 8, 7); 71];
+        let fresh_script = Arc::new(Mutex::new(Script::default()));
+        let mut fresh = strip(&fresh_script);
+
+        fresh.set_colors(&colors).unwrap();
+        let fresh_writes = fresh_script.lock().unwrap().writes.clone();
+
+        // Every kind of mode: static colour, dynamic effect, Off, and
+        // Direct with a dimmed brightness
+        let cases: [(&str, Option<u32>); 5] = [
+            ("Static", None),
+            ("Rainbow Wave", None),
+            ("Breathing", None),
+            ("Off", None),
+            ("Direct", Some(100)),
+        ];
+
+        for (name, brightness) in cases {
+            let script = Arc::new(Mutex::new(Script::default()));
+            let mut strip = strip(&script);
+
+            strip.set_colors(&colors).unwrap();
+
+            let (index, mut settings) = settings(&strip, name);
+            if let Some(brightness) = brightness {
+                settings.brightness = brightness;
+            }
+            strip.set_mode(index, &settings, &colors).unwrap();
+
+            let before = script.lock().unwrap().writes.len();
+            // The packet counter is the only difference to a fresh strip
+            strip.protocol.packet_index = 0x02;
+            strip.set_colors(&colors).unwrap();
+
+            let script = script.lock().unwrap();
+            assert_eq!(
+                script.writes[before..],
+                fresh_writes[..],
+                "{name} {brightness:?}"
+            );
+            // The brightness packet (0x87, 255) comes first
+            assert_eq!(
+                script.writes[before][5..7],
+                [CMD_SET_BRIGHTNESS, 255],
+                "{name} {brightness:?}"
+            );
+        }
+
+        // Direct at the default brightness leaves nothing to send but the
+        // colours
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut strip = strip(&script);
+        let (index, settings) = settings(&strip, "Direct");
+
+        strip.set_mode(index, &settings, &colors).unwrap();
+
+        let before = script.lock().unwrap().writes.len();
+        // The index the fresh strip's colours had after its brightness packet
+        strip.protocol.packet_index = 0x03;
+        strip.set_colors(&colors).unwrap();
+        assert_eq!(script.lock().unwrap().writes[before..], fresh_writes[1..]);
+    }
+
+    #[test]
+    fn off_stops_the_animation_then_goes_black() {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut strip = strip(&script);
+        let (index, settings) = settings(&strip, "Off");
+
+        strip.set_mode(index, &settings, &[]).unwrap();
+
+        assert_eq!(script.lock().unwrap().writes.len(), 2);
+        // 52 42 len=6 index=2 97 checksum
+        assert_eq!(
+            &written(&script, 0)[..6],
+            &[0x52, 0x42, 0x06, 0x02, 0x97, 0x33]
+        );
+        // 52 42 len=16 index=3 86 01 R G B 71 72 00 00 00 FE checksum
+        assert_eq!(
+            &written(&script, 1)[..16],
+            &[0x52, 0x42, 0x10, 0x03, 0x86, 0x01, 0, 0, 0, 71, 72, 0, 0, 0, 0xFE, 0xbb]
+        );
+    }
+
+    #[test]
+    fn static_sends_the_colour_then_the_brightness() {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut strip = strip(&script);
+        let (index, mut settings) = settings(&strip, "Static");
+
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        settings.brightness = 100;
+        strip.set_mode(index, &settings, &[]).unwrap();
+
+        let color =
+            single_packet(0x02, &[0x86, 0x01, 1, 2, 3, 71, 72, 0x00, 0x00, 0x00, 0xFE]).unwrap();
+        let brightness = single_packet(0x03, &[0x87, 100]).unwrap();
+
+        assert_eq!(script.lock().unwrap().writes.len(), 2);
+        assert_eq!(written(&script, 0), color);
+        assert_eq!(written(&script, 1), brightness);
+
+        // A following set_colors sends its own brightness again.
+        strip.set_colors(&vec![Rgb::WHITE; 71]).unwrap();
+        assert_eq!(&written(&script, 2)[3..6], &[0x04, 0x87, 255]);
+    }
+
+    #[test]
+    fn dynamic_effect_selects_once_then_sets_brightness_and_speed() {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut strip = strip(&script);
+        let (index, mut settings) = settings(&strip, "Twist");
+
+        settings.speed = 30;
+        settings.brightness = 7;
+        strip.set_mode(index, &settings, &[]).unwrap();
+
+        assert_eq!(script.lock().unwrap().writes.len(), 3);
+        // effect: category 2, Twist = 2
+        assert_eq!(
+            &written(&script, 0)[..8],
+            &[0x52, 0x42, 0x08, 0x02, 0x85, 0x02, 0x02, 0x27]
+        );
+        assert_eq!(
+            written(&script, 1),
+            single_packet(0x03, &[0x87, 7]).unwrap()
+        );
+        // the device counts 0 = fast: 100 - 30 = 70
+        assert_eq!(
+            written(&script, 2),
+            single_packet(0x04, &[0x8A, 70]).unwrap()
+        );
+
+        // The same effect again (a speed change) skips the effect command.
+        settings.speed = 100;
+        strip.set_mode(index, &settings, &[]).unwrap();
+        assert_eq!(script.lock().unwrap().writes.len(), 5);
+        assert_eq!(&written(&script, 3)[3..6], &[0x05, 0x87, 7]);
+        assert_eq!(&written(&script, 4)[3..6], &[0x06, 0x8A, 0]);
+
+        // After colours were sent the effect has to be selected again.
+        strip.set_colors(&vec![Rgb::BLACK; 71]).unwrap();
+        let before = script.lock().unwrap().writes.len();
+        strip.set_mode(index, &settings, &[]).unwrap();
+        assert_eq!(script.lock().unwrap().writes.len(), before + 3);
+    }
+
+    #[test]
+    fn direct_sets_the_brightness_then_the_ranges() {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut strip = strip(&script);
+        let (index, mut settings) = settings(&strip, "Direct");
+
+        settings.brightness = 50;
+        assert!(strip.set_mode(index, &settings, &[Rgb::WHITE]).is_err());
+        assert!(script.lock().unwrap().writes.is_empty());
+
+        let colors = vec![Rgb::new(9, 8, 7); 71];
+        strip.set_mode(index, &settings, &colors).unwrap();
+
+        // brightness packet, then 3 chunks of the 0x80 message
+        assert_eq!(script.lock().unwrap().writes.len(), 4);
+        assert_eq!(
+            written(&script, 0),
+            single_packet(0x02, &[0x87, 50]).unwrap()
+        );
+        assert_eq!(
+            &written(&script, 1)[..6],
+            &[0x53, 0x43, 0x00, 0xb1, 0x03, 0x80]
+        );
+
+        // `set_colors` shows its colours at the Direct default, not at the
+        // brightness chosen with the mode: it sends its own first.
+        strip.set_colors(&colors).unwrap();
+        assert_eq!(script.lock().unwrap().writes.len(), 8);
+        assert_eq!(&written(&script, 4)[4..6], &[CMD_SET_BRIGHTNESS, 255]);
+        assert!(strip.set_mode(99, &settings, &colors).is_err());
+        assert!(strip.zone_modes(0).is_empty());
     }
 
     #[test]

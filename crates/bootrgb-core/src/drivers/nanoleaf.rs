@@ -53,7 +53,8 @@
 //! /api/v1/<token>/effects` with `{"write": {"command": "display",
 //! "animType": "extControl", "extControlVersion": "v1"|"v2"}}`. That turns
 //! on the temporary "*Dynamic*" streaming effect; it does not change the
-//! saved effects. v1 (NL22) answers with the UDP address and port to
+//! saved effects (it is started again by the first `set_colors` after an
+//! effect mode was selected). v1 (NL22) answers with the UDP address and port to
 //! stream to, v2 (the others) streams to the device's port 60222. Each
 //! update is one UDP datagram:
 //!
@@ -62,8 +63,19 @@
 //! - v2: `nPanels` (2, big endian), then per panel `panelId` (2, big
 //!   endian), R, G, B, W (0), `transitionTime` (2, 0).
 //!
-//! OpenRGB's effect list and brightness modes are not ported: bootrgb only
-//! sets static colours.
+//! # Modes
+//!
+//! As in OpenRGB's `RGBController_Nanoleaf`: "Direct" (the colours above)
+//! and one mode per entry of the device's `effects.effectsList`, read by the
+//! detection GET (no further I/O), each with a brightness of 0 to 100
+//! (initial 100) and no colours. `set_mode` for an effect is
+//! `DeviceUpdateMode()`: `PUT /api/v1/<token>/effects` with `{"select":
+//! "<effect>"}`, then `PUT /api/v1/<token>/state` with `{"brightness":
+//! {"value": <n>}}`. Selecting an effect makes it the panels' current
+//! effect, as in OpenRGB's mode switch; it adds, edits or stores nothing.
+//! The device list can hold a name twice or one that equals "Direct"; later
+//! clashes get an ` (effect)` suffix (and a number, if needed) so that mode
+//! names stay unique, while the real name is what is selected.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -74,6 +86,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DEFAULT_PORT: u16 = 16021;
@@ -379,6 +392,8 @@ struct PanelInfo {
     manufacturer: String,
     model: String,
     panel_ids: Vec<u16>,
+    /// `effects.effectsList`, in the device's order.
+    effects: Vec<String>,
 }
 
 fn parse_panel_info(body: &str) -> Result<PanelInfo, Error> {
@@ -403,13 +418,67 @@ fn parse_panel_info(body: &str) -> Result<PanelInfo, Error> {
         })
         .collect();
 
+    let effects = data
+        .get("effects")
+        .and_then(|effects| effects.get("effectsList"))
+        .and_then(Value::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|effect| effect.as_str().map(str::to_string))
+        .collect();
+
     Ok(PanelInfo {
         name: text("name"),
         serial: text("serialNo"),
         manufacturer: text("manufacturer"),
         model: text("model"),
         panel_ids,
+        effects,
     })
+}
+
+/// OpenRGB `RGBController_Nanoleaf` constructor: "Direct", then one mode
+/// per device effect with brightness 0 to 100.
+fn build_modes(effects: &[String]) -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Direct", 0).with_per_led_colors()];
+
+    for effect in effects {
+        let mut name = effect.clone();
+        let mut attempt = 1;
+
+        while modes
+            .iter()
+            .any(|mode| mode.name.eq_ignore_ascii_case(&name))
+        {
+            attempt += 1;
+            name = if attempt == 2 {
+                format!("{effect} (effect)")
+            } else {
+                format!("{effect} (effect {})", attempt - 1)
+            };
+        }
+
+        modes.push(ModeInfo::new(name, 0).with_brightness(0, 100, 100));
+    }
+
+    modes
+}
+
+fn select_effect_request(effect: &str) -> Value {
+    Value::Object(vec![(
+        "select".to_string(),
+        Value::String(effect.to_string()),
+    )])
+}
+
+fn brightness_request(brightness: u32) -> Value {
+    Value::Object(vec![(
+        "brightness".to_string(),
+        Value::Object(vec![(
+            "value".to_string(),
+            Value::Number(f64::from(brightness)),
+        )]),
+    )])
 }
 
 /// OpenRGB `UpdateLEDs()` for protocol v1.
@@ -533,6 +602,8 @@ fn open_device(endpoint: &Endpoint, driver: &str) -> Result<NanoleafDevice, Erro
         protocol: protocol_for(&panels.model),
         model: panels.model,
         panel_ids: panels.panel_ids,
+        modes: build_modes(&panels.effects),
+        effects: panels.effects,
         socket: None,
     })
 }
@@ -560,6 +631,10 @@ struct NanoleafDevice {
     model: String,
     protocol: Option<Protocol>,
     panel_ids: Vec<u16>,
+    /// "Direct" and one mode per effect, from detection.
+    modes: Vec<ModeInfo>,
+    /// The device's effect names; effect `i` is `modes[i + 1]`.
+    effects: Vec<String>,
     /// Connected to the streaming address once external control started.
     socket: Option<UdpSocket>,
 }
@@ -649,11 +724,55 @@ impl Device for NanoleafDevice {
             .map_err(|err| Error::io("Nanoleaf UDP stream", err))?;
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    /// OpenRGB `DeviceUpdateMode()`: Direct starts external control and
+    /// streams the colours; an effect is selected, then the brightness set.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index == 0 && !self.modes.is_empty() {
+            return self.set_colors(colors);
+        }
+
+        let effect = index
+            .checked_sub(1)
+            .and_then(|effect| self.effects.get(effect))
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+        let token = &self.endpoint.auth_token;
+
+        // The effect replaces the streaming one; the next `set_colors` has
+        // to start external control again.
+        self.socket = None;
+
+        let (status, _) = api_request(
+            &self.endpoint,
+            "PUT",
+            &format!("/api/v1/{token}/effects"),
+            Some(&select_effect_request(effect)),
+        )?;
+        let selected = require_success(status, "select effect");
+
+        let (status, _) = api_request(
+            &self.endpoint,
+            "PUT",
+            &format!("/api/v1/{token}/state"),
+            Some(&brightness_request(settings.brightness)),
+        )?;
+        selected.and(require_success(status, "set brightness"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
@@ -677,8 +796,61 @@ mod tests {
         assert_eq!(panels.serial, "S123");
         assert_eq!(panels.model, "NL42");
         assert_eq!(panels.panel_ids, [12, 300, 7]);
+        assert_eq!(panels.effects, ["Sunset", "Forest"]);
         assert!(parse_panel_info("not json").is_err());
         assert!(parse_panel_info("{}").unwrap().panel_ids.is_empty());
+        assert!(parse_panel_info("{}").unwrap().effects.is_empty());
+    }
+
+    #[test]
+    fn modes_are_direct_plus_the_device_effects() {
+        let effects = ["Sunset".to_string(), "Forest".to_string()];
+        let modes = build_modes(&effects);
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names, ["Direct", "Sunset", "Forest"]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].has_brightness());
+        assert!(modes[1].has_brightness());
+        assert_eq!(modes[1].flags, ModeFlags::BRIGHTNESS);
+        assert_eq!((modes[1].brightness_min, modes[1].brightness_max), (0, 100));
+        assert_eq!(modes[1].defaults.brightness, 100);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::None);
+
+        // No effects: Direct only.
+        assert_eq!(build_modes(&[]).len(), 1);
+
+        // Clashes keep the mode names unique.
+        let clashing: Vec<String> = ["direct", "Sunset", "sunset", "Sunset"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let modes = build_modes(&clashing);
+        assert!(check_modes(&modes).is_empty());
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "direct (effect)",
+                "Sunset",
+                "sunset (effect)",
+                "Sunset (effect 2)"
+            ]
+        );
+    }
+
+    #[test]
+    fn mode_requests_match_openrgb() {
+        assert_eq!(
+            select_effect_request("Sunset \"2\"").to_json(),
+            r#"{"select":"Sunset \"2\""}"#
+        );
+        assert_eq!(
+            brightness_request(75).to_json(),
+            r#"{"brightness":{"value":75}}"#
+        );
     }
 
     #[test]
@@ -909,6 +1081,103 @@ mod tests {
     }
 
     #[test]
+    fn effect_modes_select_the_effect_then_set_the_brightness() {
+        let (port, requests) = serve(vec![ok(SAMPLE)]);
+        let endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+        let mut device = open_device(&endpoint, "nanoleaf").unwrap();
+        requests.recv().unwrap();
+
+        let modes = device.modes();
+        assert_eq!(modes.len(), 3);
+        assert_eq!(modes[2].name, "Forest");
+
+        let (port, requests) = serve(vec![
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+        ]);
+        device.endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+
+        let settings = modes[2].settings(&ModeChoice {
+            name: "Forest".into(),
+            brightness: Some(40),
+            ..ModeChoice::default()
+        });
+        device.set_mode(2, &settings, &[Rgb::BLACK; 3]).unwrap();
+
+        let select = requests.recv().unwrap();
+        assert!(
+            select.starts_with("PUT /api/v1/TOKEN123/effects HTTP/1.1\r\n"),
+            "{select}"
+        );
+        assert!(select.ends_with(r#"{"select":"Forest"}"#));
+
+        let brightness = requests.recv().unwrap();
+        assert!(
+            brightness.starts_with("PUT /api/v1/TOKEN123/state HTTP/1.1\r\n"),
+            "{brightness}"
+        );
+        assert!(brightness.ends_with(r#"{"brightness":{"value":40}}"#));
+
+        assert!(matches!(
+            device.set_mode(3, &settings, &[Rgb::BLACK; 3]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn set_colors_after_mode_starts_external_control_again() {
+        let (port, requests) = serve(vec![ok(SAMPLE)]);
+        let endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+        let mut device = open_device(&endpoint, "nanoleaf").unwrap();
+        requests.recv().unwrap();
+
+        // v1 names the streaming address, so the test can listen on it
+        device.protocol = Some(Protocol::V1);
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let stream_port = receiver.local_addr().unwrap().port();
+        let external_control = ok(&format!(
+            r#"{{"streamControlIpAddr":"127.0.0.1","streamControlPort":{stream_port}}}"#
+        ));
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let mut datagram = [0u8; 64];
+
+        // Streaming is running ...
+        let (port, requests) = serve(vec![external_control.clone()]);
+        device.endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+        device.set_colors(&colors).unwrap();
+        assert!(requests.recv().unwrap().contains("extControl"));
+        receiver.recv(&mut datagram).unwrap();
+
+        // ... until an effect is selected
+        let (port, requests) = serve(vec![
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+        ]);
+        device.endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+        let modes = device.modes();
+        let settings = modes[1].settings(&ModeChoice::new("Sunset"));
+        device.set_mode(1, &settings, &colors).unwrap();
+        assert!(requests.recv().unwrap().ends_with(r#"{"select":"Sunset"}"#));
+        requests.recv().unwrap();
+
+        // The colours start external control again, which ends the effect,
+        // and then stream
+        let (port, requests) = serve(vec![external_control]);
+        device.endpoint = Endpoint::new("127.0.0.1", port, "TOKEN123").unwrap();
+        device.set_colors(&colors).unwrap();
+        let put = requests.recv().unwrap();
+        assert!(
+            put.starts_with("PUT /api/v1/TOKEN123/effects HTTP/1.1\r\n"),
+            "{put}"
+        );
+        assert!(put.contains(r#""animType":"extControl""#), "{put}");
+        assert_eq!(receiver.recv(&mut datagram).unwrap(), 22);
+    }
+
+    #[test]
     fn unsupported_models_and_wrong_counts_are_errors() {
         let endpoint = Endpoint::new("127.0.0.1", 1, "T").unwrap();
         let mut device = NanoleafDevice {
@@ -925,6 +1194,8 @@ mod tests {
             model: "NL52".into(),
             protocol: None,
             panel_ids: vec![1, 2],
+            modes: build_modes(&[]),
+            effects: Vec::new(),
             socket: None,
         };
 

@@ -33,6 +33,17 @@
 //! writes nothing. The firmware version query is not ported (information
 //! only, nothing in the device model carries it).
 //!
+//! Lighting modes: the original Riing has OpenRGB's eight (Direct, Static,
+//! Flow, Spectrum, Ripple, Blink, Pulse, Wave); `set_mode` sends, for every
+//! channel, the packet `00 32 52 <port> <mode + speed> <GRB ...>` with the
+//! channel's colours, like `DeviceUpdateMode` does (the speed is a 0-3 value
+//! added to the mode byte; every mode packet repeats the colours). The Quad
+//! and the Trio only have OpenRGB's "Direct" mode. Nothing is saved (the
+//! protocol has no save command, OpenRGB flags the controller `@save :x:`).
+//! One deviation: OpenRGB's "Static" mode (`0x19`) takes no colour from its
+//! mode colour, it just sends whatever the zones hold; here the mode's own
+//! colour goes to every LED so the mode shows what the user chose.
+//!
 //! Differences from OpenRGB, all on the safe side: the Quad's channel
 //! buffer is cleared before new colours are copied in (OpenRGB leaves the
 //! tail of a longer previous colour list in place), and writes are limited
@@ -49,6 +60,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const THERMALTAKE_VID: u16 = 0x264A;
@@ -71,8 +83,22 @@ const TRIO_PIDS: [u16; 16] = [
     0x2142, 0x2143, 0x2144, 0x2145,
 ];
 
+/// Riing mode bytes (`THERMALTAKE_MODE_*`); the speed (0-3) is added.
+const RIING_MODE_FLOW: u8 = 0x00;
+const RIING_MODE_SPECTRUM: u8 = 0x04;
+const RIING_MODE_RIPPLE: u8 = 0x08;
+const RIING_MODE_BLINK: u8 = 0x0C;
+const RIING_MODE_PULSE: u8 = 0x10;
+const RIING_MODE_WAVE: u8 = 0x14;
 /// Riing "per LED" mode byte (`THERMALTAKE_MODE_PER_LED`).
 const RIING_MODE_PER_LED: u8 = 0x18;
+/// Riing "full" mode byte (`THERMALTAKE_MODE_FULL`): one colour.
+const RIING_MODE_FULL: u8 = 0x19;
+/// `THERMALTAKE_SPEED_*`: the slowest and fastest effect speeds and the
+/// default.
+const RIING_SPEED_SLOW: u32 = 0x03;
+const RIING_SPEED_NORMAL: u32 = 0x02;
+const RIING_SPEED_EXTREME: u32 = 0x00;
 /// Quad and Trio direct mode byte.
 const DIRECT_MODE: u8 = 0x24;
 
@@ -295,9 +321,22 @@ impl<T: Transport> Riing<T> {
         }
     }
 
-    /// `00 32 52 <port> <mode + speed> <GRB ...>` and the read that follows.
-    fn send_channel(&mut self, channel: usize, colors: &[Rgb]) -> Result<(), Error> {
-        let mut head = vec![0x00, 0x32, 0x52, channel as u8 + 1, RIING_MODE_PER_LED];
+    /// `00 32 52 <port> <mode + speed> <GRB ...>` and the read that follows
+    /// (`SendRGB`); the speed is limited to its two low bits.
+    fn send_channel(
+        &mut self,
+        channel: usize,
+        mode: u8,
+        speed: u8,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mut head = vec![
+            0x00,
+            0x32,
+            0x52,
+            channel as u8 + 1,
+            mode.wrapping_add(speed & 0x03),
+        ];
         head.extend(grb_bytes(colors));
         write_padded(&mut self.io, RIING_PACKET, &head)?;
 
@@ -322,7 +361,7 @@ impl<T: Transport> Device for Riing<T> {
 
         // OpenRGB updates every channel, including those without LEDs
         for (channel, zone_colors) in slices.into_iter().enumerate() {
-            self.send_channel(channel, zone_colors)?;
+            self.send_channel(channel, RIING_MODE_PER_LED, 0, zone_colors)?;
         }
 
         Ok(())
@@ -331,6 +370,70 @@ impl<T: Transport> Device for Riing<T> {
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         resize(&mut self.info, zone, leds)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        riing_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = riing_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+        let slices = zone_slices(&self.info, colors)?;
+
+        if !self.initialised {
+            send_init(&mut self.io, RIING_PACKET, RIING_READ_TIMEOUT)?;
+            self.initialised = true;
+        }
+
+        // `DeviceUpdateMode`: for every channel the mode, then its colours
+        let speed = settings.speed as u8;
+
+        for (channel, zone_colors) in slices.into_iter().enumerate() {
+            if mode.value == u32::from(RIING_MODE_FULL) {
+                let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+                let all = vec![color; zone_colors.len()];
+                self.send_channel(channel, RIING_MODE_FULL, speed, &all)?;
+            } else {
+                self.send_channel(channel, mode.value as u8, speed, zone_colors)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The Riing's modes, in OpenRGB's order.
+fn riing_modes() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u8| {
+        ModeInfo::new(name, u32::from(value)).with_speed(
+            RIING_SPEED_SLOW,
+            RIING_SPEED_EXTREME,
+            RIING_SPEED_NORMAL,
+        )
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(RIING_MODE_PER_LED)).with_per_led_colors(),
+        ModeInfo::new("Static", u32::from(RIING_MODE_FULL)).with_mode_colors(1, 1, &[Rgb::BLACK]),
+        effect("Flow", RIING_MODE_FLOW),
+        effect("Spectrum", RIING_MODE_SPECTRUM),
+        effect("Ripple", RIING_MODE_RIPPLE).with_per_led_colors(),
+        effect("Blink", RIING_MODE_BLINK).with_per_led_colors(),
+        effect("Pulse", RIING_MODE_PULSE).with_per_led_colors(),
+        effect("Wave", RIING_MODE_WAVE).with_per_led_colors(),
+    ]
+}
+
+/// The Quad's and the Trio's only mode.
+fn direct_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", u32::from(DIRECT_MODE)).with_per_led_colors()]
 }
 
 // Riing Quad ---------------------------------------------------------------
@@ -474,6 +577,23 @@ impl<T: Transport + 'static> Device for Quad<T> {
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         resize(&mut self.info, zone, leds)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        // Direct is the only mode: the same packets as `set_colors`
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("no lighting mode {index}"))),
+        }
+    }
 }
 
 impl<T: Transport + 'static> Drop for Quad<T> {
@@ -565,6 +685,23 @@ impl<T: Transport> Device for Trio<T> {
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         resize(&mut self.info, zone, leds)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        // Direct is the only mode: the same packets as `set_colors`
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("no lighting mode {index}"))),
+        }
     }
 }
 
@@ -658,6 +795,7 @@ fn import_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -784,6 +922,204 @@ mod tests {
         // Channels without LEDs still get a (blank) packet, like OpenRGB
         assert_eq!(&writes[2][..7], &[0x00, 0x32, 0x52, 0x02, 0x18, 0, 0]);
         assert_eq!(&writes[3][..8], &[0x00, 0x32, 0x52, 0x03, 0x18, 8, 7, 9]);
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let riing = riing_modes();
+        assert!(check_modes(&riing).is_empty());
+        let names: Vec<&str> = riing.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Direct", "Static", "Flow", "Spectrum", "Ripple", "Blink", "Pulse", "Wave"]
+        );
+        let values: Vec<u32> = riing.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x18, 0x19, 0x00, 0x04, 0x08, 0x0C, 0x10, 0x14]);
+
+        // Speeds run from slow (3) to extreme (0), normal (2) at start
+        let flow = &riing[2];
+        assert_eq!(
+            (flow.speed_min, flow.speed_max, flow.defaults.speed),
+            (3, 0, 2)
+        );
+        assert_eq!(flow.defaults.color_mode, ColorMode::None);
+        assert_eq!(riing[4].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(riing[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert!(!riing[0].has_speed() && !riing[1].has_speed());
+        assert!(riing.iter().all(|mode| !mode.saves_automatically()));
+
+        let direct = direct_modes();
+        assert!(check_modes(&direct).is_empty());
+        assert_eq!(direct.len(), 1);
+        assert_eq!((direct[0].name.as_str(), direct[0].value), ("Direct", 0x24));
+    }
+
+    #[test]
+    fn riing_modes_send_mode_and_speed_per_channel() {
+        let (io, writes) = fake();
+        let mut device = Riing::new(build_info(Variant::Riing, &node(0x1FA5)), io);
+        device.resize_zone(0, 2).unwrap();
+        device.resize_zone(2, 1).unwrap();
+        let colors = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let modes = device.modes();
+        let wave = find_mode(&modes, "Wave").unwrap();
+
+        // Wave at the slowest speed, per-LED colours (speed 3 -> 0x14 + 3)
+        let settings = modes[wave].settings(&ModeChoice {
+            name: "Wave".to_string(),
+            speed: Some(3),
+            ..ModeChoice::default()
+        });
+        device.set_mode(wave, &settings, &colors).unwrap();
+
+        {
+            let writes = writes.lock().unwrap();
+            // init + five channels, like DeviceUpdateMode
+            assert_eq!(writes.len(), 6);
+            assert_eq!(&writes[0][..3], &[0x00, 0xFE, 0x33]);
+            assert_eq!(
+                &writes[1][..11],
+                &[0x00, 0x32, 0x52, 0x01, 0x17, 2, 1, 3, 5, 4, 6]
+            );
+            assert_eq!(&writes[2][..7], &[0x00, 0x32, 0x52, 0x02, 0x17, 0, 0]);
+            assert_eq!(&writes[3][..8], &[0x00, 0x32, 0x52, 0x03, 0x17, 8, 7, 9]);
+            assert!(writes.iter().all(|packet| packet.len() == 65));
+        }
+
+        // Flow at the default speed (normal = 2) on mode byte 0x00
+        let flow = find_mode(&modes, "Flow").unwrap();
+        let settings = modes[flow].settings(&ModeChoice::new("Flow"));
+        device.set_mode(flow, &settings, &colors).unwrap();
+        {
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes.len(), 6 + 5);
+            assert_eq!(&writes[6][..6], &[0x00, 0x32, 0x52, 0x01, 0x02, 2]);
+        }
+
+        // set_colors goes back to the per-LED mode byte
+        device.set_colors(&colors).unwrap();
+        assert_eq!(writes.lock().unwrap()[11][4], 0x18);
+    }
+
+    #[test]
+    fn riing_direct_mode_is_set_colors_and_static_uses_its_colour() {
+        let (io, writes) = fake();
+        let mut device = Riing::new(build_info(Variant::Riing, &node(0x1FA5)), io);
+        device.resize_zone(1, 2).unwrap();
+        let colors = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let modes = device.modes();
+
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        device.set_mode(0, &settings, &colors).unwrap();
+        {
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes.len(), 6);
+            assert_eq!(&writes[2][..9], &[0x00, 0x32, 0x52, 0x02, 0x18, 2, 1, 3, 5]);
+        }
+
+        let choice = ModeChoice {
+            name: "Static".to_string(),
+            colors: Some(vec![Rgb::new(10, 20, 30)]),
+            ..ModeChoice::default()
+        };
+        device
+            .set_mode(1, &modes[1].settings(&choice), &colors)
+            .unwrap();
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 11);
+        // Channel 1 has no LEDs: a blank packet in the full mode
+        assert_eq!(&writes[6][..8], &[0x00, 0x32, 0x52, 0x01, 0x19, 0, 0, 0]);
+        // The mode's own colour (10, 20, 30 as GRB) on every LED
+        assert_eq!(
+            &writes[7][..12],
+            &[0x00, 0x32, 0x52, 0x02, 0x19, 20, 10, 30, 20, 10, 30, 0]
+        );
+        assert!(device
+            .set_mode(modes.len(), &settings_for(&modes[0]), &colors)
+            .is_err());
+    }
+
+    #[test]
+    fn riing_set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let sized_device = || {
+            let (io, writes) = fake();
+            let mut device = Riing::new(build_info(Variant::Riing, &node(0x1FA5)), io);
+
+            device.resize_zone(0, 2).unwrap();
+            device.resize_zone(2, 1).unwrap();
+            (device, writes)
+        };
+        let (mut fresh, fresh_writes) = sized_device();
+
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_writes.lock().unwrap().clone();
+
+        // init, then every channel in the per-LED mode (also the empty ones)
+        assert_eq!(expected.len(), 1 + CHANNELS);
+        assert!(expected[1..]
+            .iter()
+            .all(|packet| packet[4] == RIING_MODE_PER_LED));
+
+        let modes = riing_modes();
+
+        for (index, mode) in modes.iter().enumerate() {
+            let (mut device, writes) = sized_device();
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+
+            // The device is initialised by the mode, so only the colour
+            // packets of `set_colors` follow
+            device.set_mode(index, &settings, &colors).unwrap();
+            writes.lock().unwrap().clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(
+                *writes.lock().unwrap(),
+                expected[1..],
+                "after {}",
+                mode.name
+            );
+        }
+    }
+
+    fn settings_for(mode: &ModeInfo) -> ModeSettings {
+        mode.settings(&ModeChoice::new(mode.name.clone()))
+    }
+
+    #[test]
+    fn quad_and_trio_only_have_direct() {
+        let (io, writes) = fake();
+        let mut trio = Trio::new(build_info(Variant::Trio, &node(0x2135)), io);
+        trio.resize_zone(0, 1).unwrap();
+        let modes = trio.modes();
+        assert_eq!(modes.len(), 1);
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        trio.set_mode(0, &settings, &[Rgb::new(1, 2, 3)]).unwrap();
+        assert!(trio.set_mode(1, &settings, &[Rgb::new(1, 2, 3)]).is_err());
+        {
+            let writes = writes.lock().unwrap();
+            // init and two chunks, as set_colors sends them
+            assert_eq!(writes.len(), 3);
+            assert_eq!(
+                &writes[1][..11],
+                &[0, 0x32, 0x52, 1, 0x24, 3, 1, 0, 2, 1, 3]
+            );
+        }
+
+        let (io, writes) = fake();
+        let mut quad = Quad::with_timing(
+            build_info(Variant::Quad, &node(0x2261)),
+            io,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        quad.resize_zone(0, 1).unwrap();
+        assert_eq!(quad.modes().len(), 1);
+        quad.set_mode(0, &settings, &red(1)).unwrap();
+        assert!(quad.set_mode(2, &settings, &red(1)).is_err());
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 6);
+        assert_eq!(&writes[1][..8], &[0, 0x32, 0x52, 1, 0x24, 0xBB, 0xAA, 0xCC]);
     }
 
     #[test]

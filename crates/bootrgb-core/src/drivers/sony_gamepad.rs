@@ -48,7 +48,26 @@
 //! - The DualSense "Direct" mode of OpenRGB sends mic LED mode 1, which
 //!   lights the microphone LED. bootrgb sends 0 (off, OpenRGB's "Mic Off
 //!   (Direct)" mode) so only the colours that were asked for light up.
-//! - The DualSense light bar brightness is OpenRGB's default, level 1 of 2.
+//! - `set_colors` uses the DualSense light bar brightness OpenRGB starts
+//!   with, level 1 of 2.
+//!
+//! Lighting modes, as OpenRGB's `RGBController_SonyDS4` and
+//! `RGBController_SonyDualSense` (the DualSense modes are values for the mic
+//! LED byte; each one is a "direct" mode with per-LED colours and the
+//! brightness slider 0-2, initially 1):
+//!
+//! | Controller | Mode | Value |
+//! |---|---|---|
+//! | DualShock 4 | Direct | 0 |
+//! | DualSense | Direct | 0x01 |
+//! | DualSense | Mic Off (Direct) | 0x00 |
+//! | DualSense | Mic Pulse (Direct) | 0x02 |
+//!
+//! "Direct" does what `set_colors` does with the chosen brightness, so it
+//! keeps the mic LED off (see above); "Mic Off (Direct)" sends the same
+//! report, and "Mic Pulse (Direct)" sets the mic LED byte to 2. None of the
+//! modes saves anything: the gamepad shows the report until it is switched
+//! off or reconnected.
 
 use std::time::Duration;
 
@@ -57,6 +76,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo, BUS_BLUETOOTH};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "sony_gamepad";
@@ -403,6 +423,91 @@ struct Gamepad {
     io: HidDevice,
 }
 
+/// OpenRGB's `SONY_DUALSENSE_BRIGHTNESS_MIN`.
+const DUALSENSE_BRIGHTNESS_MIN: u32 = 0;
+/// OpenRGB's `SONY_DUALSENSE_DIRECT_MODE_VALUE`.
+const DUALSENSE_DIRECT_MODE: u32 = 0x01;
+
+/// The mode list of OpenRGB's `RGBController_SonyDS4` and
+/// `RGBController_SonyDualSense` constructors.
+fn gamepad_modes(model: Model) -> Vec<ModeInfo> {
+    match model {
+        Model::DualShock4 => vec![ModeInfo::new("Direct", 0).with_per_led_colors()],
+        Model::DualSense => {
+            let mode = |name: &str, value: u8| {
+                ModeInfo::new(name, u32::from(value))
+                    .with_per_led_colors()
+                    .with_brightness(
+                        DUALSENSE_BRIGHTNESS_MIN,
+                        u32::from(DUALSENSE_BRIGHTNESS_MAX),
+                        u32::from(DUALSENSE_DEFAULT_BRIGHTNESS),
+                    )
+            };
+
+            vec![
+                mode("Direct", DUALSENSE_DIRECT_MODE as u8),
+                mode("Mic Off (Direct)", DUALSENSE_MIC_LED_OFF),
+                mode("Mic Pulse (Direct)", DUALSENSE_MIC_LED_PULSE),
+            ]
+        }
+    }
+}
+
+/// The output report `DeviceUpdateLEDs` sends in mode `mode` of a gamepad.
+fn mode_report(
+    model: Model,
+    bluetooth: bool,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Vec<u8> {
+    match (model, bluetooth) {
+        (Model::DualShock4, false) => {
+            ds4_usb_report(colors.first().copied().unwrap_or(Rgb::BLACK)).to_vec()
+        }
+        (Model::DualShock4, true) => {
+            ds4_bluetooth_report(colors.first().copied().unwrap_or(Rgb::BLACK)).to_vec()
+        }
+        (Model::DualSense, bluetooth) => {
+            // The "Direct" mode keeps the mic LED off, like `set_colors`
+            let mic_led = if mode.value == DUALSENSE_DIRECT_MODE {
+                DUALSENSE_MIC_LED_OFF
+            } else {
+                mode.value as u8
+            };
+            let brightness = settings.brightness as u8;
+
+            if bluetooth {
+                dualsense_bluetooth_report(colors, brightness, mic_led).to_vec()
+            } else {
+                dualsense_usb_report(colors, brightness, mic_led).to_vec()
+            }
+        }
+    }
+}
+
+/// The output report `set_colors` sends: the lights as asked, the
+/// DualSense microphone LED off (which also ends the "Mic Pulse" mode) and
+/// the default light bar brightness.
+fn colors_report(model: Model, bluetooth: bool, colors: &[Rgb]) -> Vec<u8> {
+    match (model, bluetooth) {
+        (Model::DualShock4, false) => {
+            ds4_usb_report(colors.first().copied().unwrap_or(Rgb::BLACK)).to_vec()
+        }
+        (Model::DualShock4, true) => {
+            ds4_bluetooth_report(colors.first().copied().unwrap_or(Rgb::BLACK)).to_vec()
+        }
+        (Model::DualSense, false) => {
+            dualsense_usb_report(colors, DUALSENSE_DEFAULT_BRIGHTNESS, DUALSENSE_MIC_LED_OFF)
+                .to_vec()
+        }
+        (Model::DualSense, true) => {
+            dualsense_bluetooth_report(colors, DUALSENSE_DEFAULT_BRIGHTNESS, DUALSENSE_MIC_LED_OFF)
+                .to_vec()
+        }
+    }
+}
+
 impl Gamepad {
     fn write(&mut self, report: &[u8]) -> Result<(), Error> {
         self.io
@@ -418,32 +523,28 @@ impl Device for Gamepad {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        match (self.model, self.bluetooth) {
-            (Model::DualShock4, false) => {
-                let report = ds4_usb_report(colors.first().copied().unwrap_or(Rgb::BLACK));
-                self.write(&report)
-            }
-            (Model::DualShock4, true) => {
-                let report = ds4_bluetooth_report(colors.first().copied().unwrap_or(Rgb::BLACK));
-                self.write(&report)
-            }
-            (Model::DualSense, false) => {
-                let report = dualsense_usb_report(
-                    colors,
-                    DUALSENSE_DEFAULT_BRIGHTNESS,
-                    DUALSENSE_MIC_LED_OFF,
-                );
-                self.write(&report)
-            }
-            (Model::DualSense, true) => {
-                let report = dualsense_bluetooth_report(
-                    colors,
-                    DUALSENSE_DEFAULT_BRIGHTNESS,
-                    DUALSENSE_MIC_LED_OFF,
-                );
-                self.write(&report)
-            }
-        }
+        let report = colors_report(self.model, self.bluetooth, colors);
+
+        self.write(&report)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        gamepad_modes(self.model)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+        let report = mode_report(self.model, self.bluetooth, mode, settings, colors);
+
+        self.write(&report)
     }
 }
 
@@ -451,6 +552,7 @@ impl Device for Gamepad {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::path::PathBuf;
 
     fn node(product_id: u16, interface: Option<u8>, bus_type: u16) -> HidDeviceInfo {
@@ -600,5 +702,134 @@ mod tests {
         // The node is a DualSense, not a DualShock 4
         assert!(import_with(&ds4, &[node(0x0CE6, Some(3), BUS_USB)]).is_none());
         assert!(import_with(&ds4, &[node(0x09CC, Some(3), BUS_USB)]).is_some());
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for model in [Model::DualShock4, Model::DualSense] {
+            assert!(check_modes(&gamepad_modes(model)).is_empty());
+        }
+    }
+
+    #[test]
+    fn mode_lists_follow_openrgb() {
+        let ds4 = gamepad_modes(Model::DualShock4);
+
+        assert_eq!(ds4.len(), 1);
+        assert_eq!(ds4[0].name, "Direct");
+        assert_eq!(ds4[0].value, 0);
+        assert_eq!(ds4[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(ds4[0].defaults.color_mode, ColorMode::PerLed);
+
+        let dualsense = gamepad_modes(Model::DualSense);
+        let names: Vec<&str> = dualsense.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(names, ["Direct", "Mic Off (Direct)", "Mic Pulse (Direct)"]);
+        assert_eq!(
+            dualsense.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0x01, 0x00, 0x02]
+        );
+        for mode in &dualsense {
+            assert_eq!(mode.flags, ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS);
+            assert_eq!((mode.brightness_min, mode.brightness_max), (0, 2));
+            assert_eq!(mode.defaults.brightness, 1);
+            assert_eq!(mode.defaults.color_mode, ColorMode::PerLed);
+        }
+    }
+
+    #[test]
+    fn dualsense_modes_set_the_mic_led_and_brightness() {
+        let modes = gamepad_modes(Model::DualSense);
+        let colors = [Rgb::new(10, 20, 30), Rgb::new(1, 0, 0), Rgb::BLACK];
+
+        for (index, mic_led, brightness) in [(0, 0, 2), (1, 0, 0), (2, 2, 1)] {
+            let settings = modes[index].settings(&ModeChoice {
+                brightness: Some(brightness),
+                ..ModeChoice::new(&modes[index].name)
+            });
+            let usb = mode_report(Model::DualSense, false, &modes[index], &settings, &colors);
+            let bt = mode_report(Model::DualSense, true, &modes[index], &settings, &colors);
+
+            assert_eq!(
+                usb,
+                dualsense_usb_report(&colors, brightness as u8, mic_led).to_vec()
+            );
+            assert_eq!(
+                bt,
+                dualsense_bluetooth_report(&colors, brightness as u8, mic_led).to_vec()
+            );
+            assert_eq!(usb[9], mic_led);
+            assert_eq!(usb[43], 2 - brightness as u8);
+            assert_eq!(&usb[45..48], &[10, 20, 30]);
+            assert_eq!(bt[10], mic_led);
+        }
+    }
+
+    #[test]
+    fn direct_mode_equals_the_colour_path_at_default_brightness() {
+        let modes = gamepad_modes(Model::DualSense);
+        let colors = [Rgb::new(7, 8, 9), Rgb::WHITE];
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+
+        assert_eq!(
+            mode_report(Model::DualSense, false, &modes[0], &settings, &colors),
+            dualsense_usb_report(&colors, DUALSENSE_DEFAULT_BRIGHTNESS, DUALSENSE_MIC_LED_OFF)
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // Every report is complete, the microphone LED byte included, so
+        // set_colors after "Mic Pulse" switches the pulse off and sends what
+        // a fresh instance sends
+        let modes = gamepad_modes(Model::DualSense);
+        let colors = [Rgb::new(7, 8, 9), Rgb::WHITE, Rgb::BLACK];
+        let pulse = &modes[2];
+        let settings = pulse.settings(&ModeChoice::new("Mic Pulse (Direct)"));
+
+        for bluetooth in [false, true] {
+            let effect = mode_report(Model::DualSense, bluetooth, pulse, &settings, &colors);
+            let plain = colors_report(Model::DualSense, bluetooth, &colors);
+            let mic = if bluetooth { 10 } else { 9 };
+
+            assert_eq!(effect[mic], DUALSENSE_MIC_LED_PULSE);
+            assert_eq!(plain[mic], DUALSENSE_MIC_LED_OFF);
+            assert_ne!(effect, plain);
+
+            // Direct is the colour path at the default brightness
+            let direct = modes[0].settings(&ModeChoice::new("Direct"));
+            assert_eq!(
+                mode_report(Model::DualSense, bluetooth, &modes[0], &direct, &colors),
+                plain
+            );
+        }
+
+        // The DualShock 4 has only Direct, which is the colour path
+        let ds4 = gamepad_modes(Model::DualShock4);
+        let direct = ds4[0].settings(&ModeChoice::new("Direct"));
+
+        for bluetooth in [false, true] {
+            assert_eq!(
+                mode_report(Model::DualShock4, bluetooth, &ds4[0], &direct, &colors),
+                colors_report(Model::DualShock4, bluetooth, &colors)
+            );
+        }
+    }
+
+    #[test]
+    fn dualshock_direct_mode_reports() {
+        let modes = gamepad_modes(Model::DualShock4);
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        let colors = [Rgb::new(1, 2, 3)];
+
+        assert_eq!(
+            mode_report(Model::DualShock4, false, &modes[0], &settings, &colors),
+            ds4_usb_report(colors[0]).to_vec()
+        );
+        assert_eq!(
+            mode_report(Model::DualShock4, true, &modes[0], &settings, &colors),
+            ds4_bluetooth_report(colors[0]).to_vec()
+        );
     }
 }

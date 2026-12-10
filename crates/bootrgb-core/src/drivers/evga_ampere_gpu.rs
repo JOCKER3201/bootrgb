@@ -29,6 +29,24 @@
 //! 0xC0 (all four zones Static, zones synchronised). The card has one colour
 //! per zone, so every zone is one LED.
 //!
+//! Lighting modes (`RGBController_EVGAGPUv3`): the nine modes of OpenRGB
+//! in its order ("Off", "Direct", "Breathing", "Spectrum Cycle", "Color
+//! Cycle", "Rainbow Wave", "Wave", "Star", "Color Stack"), the same for
+//! every card; the card has no zone-specific modes. [`Device::set_mode`]
+//! sends what `DeviceUpdateMode` sends: the per-zone effect packets
+//! (`SetZone`, registers 0xC1 + 4 * (mode - 1) + zone, plus the colour
+//! count and direction packets of Color Cycle and Color Stack), then the
+//! mode packet of `SetAllModes` for all four zones with zone sync. The
+//! enable packet goes first (OpenRGB sends it between the two, inside
+//! `SetAllModes`; sending it before the zone packets is what
+//! [`Device::set_colors`] already does and is harmless to repeat). "Direct"
+//! is the Static path of [`Device::set_colors`], with the brightness the
+//! mode offers (0xFF by default). OpenRGB marks all modes
+//! `MODE_FLAG_MANUAL_SAVE`; that flag and its save packet are not ported.
+//! "Star" has `MODE_FLAG_HAS_RANDOM_COLOR` but an initial colour mode of
+//! "none" in OpenRGB; here its initial colour mode is "random" (the
+//! packet carries no colours either way).
+//!
 //! Never sent: the "save" packet (register 0x90) that makes OpenRGB's "save
 //! to device" persistent. The LED count of the addressable header
 //! (`ResizeARGB`, register 0xC0 byte 8) is not changeable either: OpenRGB
@@ -41,6 +59,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
 
@@ -55,8 +74,37 @@ const REG_STATIC: u8 = 0xC1;
 const FIRMWARE_LEN: usize = 6;
 const MODE_BLOCK_LEN: usize = 10;
 
+const REG_COLOR_CYCLE_COUNT: u8 = 0xE5;
+const REG_COLOR_STACK_COUNT: u8 = 0xE6;
+const REG_COLOR_STACK_DIRECTION: u8 = 0xEB;
+
+const MODE_OFF: u8 = 0x00;
 const MODE_STATIC: u8 = 0x01;
+const MODE_BREATHING: u8 = 0x02;
+const MODE_RAINBOW: u8 = 0x03;
+const MODE_COLOR_CYCLE: u8 = 0x04;
+const MODE_RAINBOW_WAVE: u8 = 0x05;
+const MODE_WAVE: u8 = 0x06;
+const MODE_STAR: u8 = 0x07;
+const MODE_COLOR_STACK: u8 = 0x08;
+
+const BRIGHTNESS_MIN: u32 = 0x00;
+const BRIGHTNESS_MAX: u32 = 0xFF;
 const BRIGHTNESS_FULL: u8 = 0xFF;
+
+/// Speeds are delays: the slowest has the largest value.
+const SPEED_GENERIC_SLOWEST: u32 = 0x4E20;
+const SPEED_GENERIC_NORMAL: u32 = 0x1388;
+const SPEED_GENERIC_FASTEST: u32 = 0x03E8;
+const SPEED_WAVE_SLOWEST: u32 = 0x0148;
+const SPEED_WAVE_NORMAL: u32 = 0x0028;
+const SPEED_WAVE_FASTEST: u32 = 0x000A;
+const SPEED_STAR_SLOWEST: u32 = 0x2710;
+const SPEED_STAR_NORMAL: u32 = 0x07D0;
+const SPEED_STAR_FASTEST: u32 = 0x01F4;
+
+/// Most colours of Color Cycle and Color Stack (a 31-byte packet).
+const MAX_CYCLE_COLORS: usize = 7;
 /// Unused bytes of a packet are 0xFF.
 const INIT: u8 = 0xFF;
 /// "Send before the card responds", from a NvAPI capture of EVGA Precision X1.
@@ -239,10 +287,10 @@ fn parse_zones(block: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// OpenRGB `SetZone` for the Static mode: the zone's colour at full
+/// OpenRGB `SetZone` for the Static mode: the zone's colour at the given
 /// brightness.
-fn static_packet(color: Rgb) -> [u8; 5] {
-    [4, BRIGHTNESS_FULL, color.r, color.g, color.b]
+fn static_packet(color: Rgb, brightness: u8) -> [u8; 5] {
+    [4, brightness, color.r, color.g, color.b]
 }
 
 /// OpenRGB `SetAllModes`: the same mode for the four zones, LED counts left
@@ -264,14 +312,211 @@ fn mode_packet(mode: u8, sync: bool) -> [u8; MODE_BLOCK_LEN] {
 
 /// Enable packet, one Static packet per exposed zone, then the mode switch.
 /// Nothing is saved.
-fn write_colors(port: &mut dyn Port, zones: &[u8], colors: &[Rgb]) -> io::Result<()> {
+fn write_colors(
+    port: &mut dyn Port,
+    zones: &[u8],
+    colors: &[Rgb],
+    brightness: u8,
+) -> io::Result<()> {
     port.write_block(REG_ENABLE, &ENABLE_PACKET)?;
 
     for (&zone, &color) in zones.iter().zip(colors) {
-        port.write_block(REG_STATIC + zone, &static_packet(color))?;
+        port.write_block(REG_STATIC + zone, &static_packet(color, brightness))?;
     }
 
     port.write_block(REG_MODE, &mode_packet(MODE_STATIC, true))
+}
+
+/// The settings of one zone's effect packet (OpenRGB `EVGAv3_config`).
+struct ZoneConfig<'a> {
+    brightness: u8,
+    /// The zone's own colour (`colors[0]` of OpenRGB's config) when the
+    /// mode takes none of its own.
+    zone_color: Rgb,
+    /// The mode's colours (empty unless the colour mode is mode-specific).
+    mode_colors: &'a [Rgb],
+    speed: u16,
+    direction: u8,
+}
+
+impl ZoneConfig<'_> {
+    /// `colors[index]` of OpenRGB's config: the mode's colours replace the
+    /// zone colour when there are any, else only index 0 is the zone colour.
+    fn color(&self, index: usize) -> Rgb {
+        if self.mode_colors.is_empty() {
+            if index == 0 {
+                self.zone_color
+            } else {
+                Rgb::BLACK
+            }
+        } else {
+            self.mode_colors.get(index).copied().unwrap_or(Rgb::BLACK)
+        }
+    }
+}
+
+/// OpenRGB `SetZone` for every mode but Off and Static.
+fn write_zone(port: &mut dyn Port, zone: u8, mode: u8, config: &ZoneConfig<'_>) -> io::Result<()> {
+    let register = REG_STATIC + (mode.saturating_sub(1)) * 4 + zone;
+    let [speed_lsb, speed_msb] = config.speed.to_le_bytes();
+
+    match mode {
+        MODE_OFF => Ok(()),
+        MODE_STATIC => port.write_block(
+            REG_STATIC + zone,
+            &static_packet(config.color(0), config.brightness),
+        ),
+        MODE_BREATHING => {
+            // With one colour the second one is black
+            let first = config.color(0);
+            let second = config.color(1);
+            let mut packet = [INIT; 10];
+            packet[0] = 9;
+            packet[1] = config.brightness;
+            packet[2..5].copy_from_slice(&[first.r, first.g, first.b]);
+            packet[5..8].copy_from_slice(&[second.r, second.g, second.b]);
+            packet[8] = speed_lsb;
+            packet[9] = speed_msb;
+            port.write_block(register, &packet)
+        }
+        MODE_RAINBOW | MODE_RAINBOW_WAVE | MODE_STAR => {
+            port.write_block(register, &[3, config.brightness, speed_lsb, speed_msb])
+        }
+        MODE_WAVE => {
+            let color = config.color(0);
+            port.write_block(
+                register,
+                &[
+                    6,
+                    config.brightness,
+                    color.r,
+                    color.g,
+                    color.b,
+                    speed_lsb,
+                    speed_msb,
+                ],
+            )
+        }
+        MODE_COLOR_CYCLE | MODE_COLOR_STACK => {
+            let mut packet = [INIT; 31];
+            packet[0] = 30;
+            for (index, color) in config.mode_colors.iter().take(MAX_CYCLE_COLORS).enumerate() {
+                packet[1 + index * 4..5 + index * 4].copy_from_slice(&[
+                    config.brightness,
+                    color.r,
+                    color.g,
+                    color.b,
+                ]);
+            }
+            packet[29] = speed_lsb;
+            packet[30] = speed_msb;
+
+            let mut count_packet = [INIT; 5];
+            count_packet[0] = 4;
+            count_packet[usize::from(zone) + 1] =
+                config.mode_colors.len().min(MAX_CYCLE_COLORS) as u8;
+
+            port.write_block(register, &packet)?;
+
+            if mode == MODE_COLOR_STACK {
+                let mut direction_packet = [INIT; 5];
+                direction_packet[0] = 4;
+                direction_packet[usize::from(zone) + 1] = config.direction;
+                port.write_block(REG_COLOR_STACK_COUNT, &count_packet)?;
+                port.write_block(REG_COLOR_STACK_DIRECTION, &direction_packet)
+            } else {
+                port.write_block(REG_COLOR_CYCLE_COUNT, &count_packet)
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// OpenRGB `DeviceUpdateMode`: the effect packet of every exposed zone
+/// (`DeviceUpdateLEDs`), then the mode packet for all four zones with zone
+/// sync. The enable packet goes first. Nothing is saved.
+fn write_mode(
+    port: &mut dyn Port,
+    zones: &[u8],
+    mode: u8,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    port.write_block(REG_ENABLE, &ENABLE_PACKET)?;
+
+    let mode_colors: &[Rgb] = if settings.color_mode == ColorMode::ModeSpecific {
+        &settings.colors
+    } else {
+        &[]
+    };
+
+    for (index, &zone) in zones.iter().enumerate() {
+        let config = ZoneConfig {
+            brightness: settings.brightness.min(BRIGHTNESS_MAX) as u8,
+            zone_color: colors.get(index).copied().unwrap_or(Rgb::BLACK),
+            mode_colors,
+            speed: settings.speed.min(u32::from(u16::MAX)) as u16,
+            direction: settings.direction.openrgb_value() as u8,
+        };
+        write_zone(port, zone, mode, &config)?;
+    }
+
+    port.write_block(REG_MODE, &mode_packet(mode, true))
+}
+
+/// The nine modes of `RGBController_EVGAGPUv3`, the same for every card.
+fn evga_modes() -> Vec<ModeInfo> {
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    let generic = |mode: ModeInfo| {
+        mode.with_speed(
+            SPEED_GENERIC_SLOWEST,
+            SPEED_GENERIC_FASTEST,
+            SPEED_GENERIC_NORMAL,
+        )
+    };
+    let wave_speed =
+        |mode: ModeInfo| mode.with_speed(SPEED_WAVE_SLOWEST, SPEED_WAVE_FASTEST, SPEED_WAVE_NORMAL);
+
+    vec![
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        brightness(ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors()),
+        brightness(generic(
+            ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_mode_colors(
+                1,
+                2,
+                &[Rgb::BLACK],
+            ),
+        )),
+        brightness(generic(ModeInfo::new(
+            "Spectrum Cycle",
+            u32::from(MODE_RAINBOW),
+        ))),
+        brightness(generic(
+            ModeInfo::new("Color Cycle", u32::from(MODE_COLOR_CYCLE)).with_mode_colors(
+                2,
+                MAX_CYCLE_COLORS,
+                &[Rgb::BLACK; 2],
+            ),
+        )),
+        brightness(generic(ModeInfo::new(
+            "Rainbow Wave",
+            u32::from(MODE_RAINBOW_WAVE),
+        ))),
+        brightness(wave_speed(
+            ModeInfo::new("Wave", u32::from(MODE_WAVE)).with_per_led_colors(),
+        )),
+        brightness(
+            ModeInfo::new("Star", u32::from(MODE_STAR))
+                .with_speed(SPEED_STAR_SLOWEST, SPEED_STAR_FASTEST, SPEED_STAR_NORMAL)
+                .with_random_colors(),
+        ),
+        brightness(wave_speed(
+            ModeInfo::new("Color Stack", u32::from(MODE_COLOR_STACK))
+                .with_mode_colors(2, MAX_CYCLE_COLORS, &[Rgb::BLACK; 2])
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        )),
+    ]
 }
 
 struct EvgaAmpereGpu;
@@ -469,14 +714,58 @@ impl Device for EvgaGpu {
             address: self.address,
         };
 
-        write_colors(&mut port, &self.hardware_zones, colors)
+        write_colors(&mut port, &self.hardware_zones, colors, BRIGHTNESS_FULL)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        evga_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = evga_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: self.address,
+        };
+
+        let result = if mode.name == "Direct" {
+            // The colour path of `set_colors`, with the mode's brightness
+            let brightness = settings.brightness.min(u32::from(BRIGHTNESS_FULL)) as u8;
+            write_colors(&mut port, &self.hardware_zones, colors, brightness)
+        } else {
+            write_mode(
+                &mut port,
+                &self.hardware_zones,
+                mode.value as u8,
+                settings,
+                colors,
+            )
+        };
+
+        result.map_err(|err| {
+            Error::io(
+                format!("setting mode {} on {}", mode.name, self.info.name),
+                err,
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::collections::HashSet;
 
@@ -570,9 +859,10 @@ mod tests {
     #[test]
     fn builds_the_packets() {
         assert_eq!(
-            static_packet(Rgb::new(0x11, 0x22, 0x33)),
+            static_packet(Rgb::new(0x11, 0x22, 0x33), 0xFF),
             [4, 0xFF, 0x11, 0x22, 0x33]
         );
+        assert_eq!(static_packet(Rgb::WHITE, 0x40), [4, 0x40, 0xFF, 0xFF, 0xFF]);
         assert_eq!(
             mode_packet(MODE_STATIC, true),
             [9, 1, 1, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 1]
@@ -587,6 +877,7 @@ mod tests {
             &mut fake,
             &[0, 2, 3],
             &[Rgb::new(1, 2, 3), Rgb::WHITE, Rgb::BLACK],
+            0xFF,
         )
         .unwrap();
 
@@ -602,18 +893,252 @@ mod tests {
         assert!(fake.writes.iter().all(|(register, _)| *register != 0x90));
     }
 
+    /// The card is not built in tests (it needs a locked `Bus`), so this
+    /// exercises what `set_mode` and `set_colors` run: `write_mode` and
+    /// `write_colors` on one port. The card keeps no host-side state, so
+    /// the colour path must end every effect on its own: enable packet,
+    /// Static packets, then the all-zones Static mode packet.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let zones = [0u8, 1, 2, 3];
+        let colors = [Rgb::new(1, 2, 3); 4];
+        let mut fresh = Fake::default();
+        write_colors(&mut fresh, &zones, &colors, BRIGHTNESS_FULL).unwrap();
+
+        let modes = evga_modes();
+
+        for (index, mode) in modes.iter().enumerate() {
+            if mode.name == "Direct" {
+                continue;
+            }
+
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            let mut fake = Fake::default();
+            write_mode(&mut fake, &zones, mode.value as u8, &settings, &colors).unwrap();
+            let before = fake.writes.len();
+
+            write_colors(&mut fake, &zones, &colors, BRIGHTNESS_FULL).unwrap();
+            assert_eq!(
+                fake.writes[before..],
+                fresh.writes[..],
+                "after mode {index} ({})",
+                mode.name
+            );
+        }
+
+        assert_eq!(
+            fresh.writes.last().unwrap(),
+            &(REG_MODE, mode_packet(MODE_STATIC, true).to_vec())
+        );
+    }
+
     #[test]
     fn a_failed_write_stops_before_the_mode_switch() {
         let mut fake = Fake {
             fail_write_at: Some(2),
             ..Fake::default()
         };
-        assert!(write_colors(&mut fake, &[0, 1, 2], &[Rgb::WHITE; 3]).is_err());
+        assert!(write_colors(&mut fake, &[0, 1, 2], &[Rgb::WHITE; 3], 0xFF).is_err());
         assert_eq!(fake.writes.len(), 2);
         assert!(fake
             .writes
             .iter()
             .all(|(register, _)| *register != REG_MODE));
+    }
+
+    fn run_mode(
+        name: &str,
+        zones: &[u8],
+        choice: ModeChoice,
+        colors: &[Rgb],
+    ) -> Vec<(u8, Vec<u8>)> {
+        let modes = evga_modes();
+        let index = find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+        let mut fake = Fake::default();
+        write_mode(
+            &mut fake,
+            zones,
+            modes[index].value as u8,
+            &settings,
+            colors,
+        )
+        .unwrap();
+        fake.writes
+    }
+
+    #[test]
+    fn the_mode_list_is_consistent_and_matches_openrgb() {
+        let modes = evga_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Off",
+                "Direct",
+                "Breathing",
+                "Spectrum Cycle",
+                "Color Cycle",
+                "Rainbow Wave",
+                "Wave",
+                "Star",
+                "Color Stack"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // No mode is marked as saving itself
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+
+        let breathing = &modes[2];
+        assert_eq!((breathing.speed_min, breathing.speed_max), (20000, 1000));
+        assert_eq!(breathing.defaults.speed, 5000);
+        assert_eq!((breathing.colors_min, breathing.colors_max), (1, 2));
+        assert_eq!(breathing.defaults.colors.len(), 1);
+        assert!(breathing.has_brightness());
+
+        let wave = &modes[6];
+        assert_eq!((wave.speed_min, wave.speed_max), (0x148, 10));
+        assert_eq!(wave.defaults.color_mode, ColorMode::PerLed);
+
+        let stack = &modes[8];
+        assert_eq!(stack.directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(stack.defaults.colors.len(), 2);
+        assert_eq!(modes[7].speed_min, 10000);
+        assert!(modes[0].flags == ModeFlags::NONE);
+    }
+
+    #[test]
+    fn off_sends_only_the_enable_and_mode_packets() {
+        let writes = run_mode("Off", &[0, 1], ModeChoice::new("Off"), &[Rgb::WHITE; 2]);
+        assert_eq!(
+            writes,
+            vec![
+                (0xB2, vec![0x04, 0xC6, 0xEB, 0xEA, 0x15]),
+                (0xC0, vec![9, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 1]),
+            ]
+        );
+    }
+
+    #[test]
+    fn breathing_sends_colors_brightness_and_speed() {
+        let choice = ModeChoice {
+            name: "Breathing".into(),
+            speed: Some(0x1234),
+            brightness: Some(0x80),
+            colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+            ..ModeChoice::default()
+        };
+        let writes = run_mode("Breathing", &[0, 3], choice, &[Rgb::BLACK; 2]);
+        assert_eq!(writes.len(), 4);
+        assert_eq!(
+            writes[1],
+            (0xC5, vec![9, 0x80, 1, 2, 3, 4, 5, 6, 0x34, 0x12])
+        );
+        assert_eq!(
+            writes[2],
+            (0xC8, vec![9, 0x80, 1, 2, 3, 4, 5, 6, 0x34, 0x12])
+        );
+        assert_eq!(writes[3].0, 0xC0);
+        assert_eq!(writes[3].1[1..5], [2, 2, 2, 2]);
+
+        // One colour: the second is black
+        let choice = ModeChoice {
+            name: "Breathing".into(),
+            colors: Some(vec![Rgb::new(9, 8, 7)]),
+            ..ModeChoice::default()
+        };
+        let writes = run_mode("Breathing", &[1], choice, &[Rgb::WHITE]);
+        assert_eq!(
+            writes[1],
+            (0xC6, vec![9, 0xFF, 9, 8, 7, 0, 0, 0, 0x88, 0x13])
+        );
+    }
+
+    #[test]
+    fn rainbow_modes_send_brightness_and_speed() {
+        let writes = run_mode(
+            "Spectrum Cycle",
+            &[2],
+            ModeChoice::new("Spectrum Cycle"),
+            &[Rgb::WHITE],
+        );
+        assert_eq!(writes[1], (0xCB, vec![3, 0xFF, 0x88, 0x13]));
+
+        let writes = run_mode("Star", &[0], ModeChoice::new("Star"), &[Rgb::WHITE]);
+        assert_eq!(writes[1], (0xD9, vec![3, 0xFF, 0xD0, 0x07]));
+        assert_eq!(writes[2].1[1], 7);
+    }
+
+    #[test]
+    fn wave_uses_the_per_led_colors() {
+        let writes = run_mode(
+            "Wave",
+            &[0, 1],
+            ModeChoice::new("Wave"),
+            &[Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)],
+        );
+        assert_eq!(writes[1], (0xD5, vec![6, 0xFF, 1, 2, 3, 0x28, 0x00]));
+        assert_eq!(writes[2], (0xD6, vec![6, 0xFF, 4, 5, 6, 0x28, 0x00]));
+    }
+
+    #[test]
+    fn color_cycle_and_stack_send_counts_and_direction() {
+        let colors = vec![Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), Rgb::new(3, 3, 3)];
+        let choice = ModeChoice {
+            name: "Color Cycle".into(),
+            colors: Some(colors.clone()),
+            ..ModeChoice::default()
+        };
+        let writes = run_mode("Color Cycle", &[2], choice, &[Rgb::WHITE]);
+        let mut packet = vec![0xFF; 31];
+        packet[0] = 30;
+        packet[1..13].copy_from_slice(&[0xFF, 1, 1, 1, 0xFF, 2, 2, 2, 0xFF, 3, 3, 3]);
+        packet[29] = 0x88;
+        packet[30] = 0x13;
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[1], (0xCF, packet.clone()));
+        assert_eq!(writes[2], (0xE5, vec![4, 0xFF, 0xFF, 3, 0xFF]));
+        assert_eq!(writes[3].0, 0xC0);
+
+        let choice = ModeChoice {
+            name: "Color Stack".into(),
+            direction: Some(Direction::Right),
+            colors: Some(colors[..2].to_vec()),
+            ..ModeChoice::default()
+        };
+        let writes = run_mode("Color Stack", &[1], choice, &[Rgb::WHITE]);
+        let mut packet = vec![0xFF; 31];
+        packet[0] = 30;
+        packet[1..9].copy_from_slice(&[0xFF, 1, 1, 1, 0xFF, 2, 2, 2]);
+        packet[29] = 0x28;
+        packet[30] = 0x00;
+        assert_eq!(writes.len(), 5);
+        assert_eq!(writes[1], (0xDE, packet));
+        assert_eq!(writes[2], (0xE6, vec![4, 0xFF, 2, 0xFF, 0xFF]));
+        assert_eq!(writes[3], (0xEB, vec![4, 0xFF, 1, 0xFF, 0xFF]));
+        assert_eq!(writes[4].1[1..5], [8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn mode_writes_never_save() {
+        let modes = evga_modes();
+        for (index, mode) in modes.iter().enumerate() {
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            let mut fake = Fake::default();
+            write_mode(
+                &mut fake,
+                &[0, 1, 2, 3],
+                index as u8,
+                &settings,
+                &[Rgb::WHITE; 4],
+            )
+            .unwrap();
+            assert!(fake.writes.iter().all(|(register, _)| *register != 0x90));
+        }
     }
 
     fn adapter(name: &str, device: u16, subsystem_device: u16) -> AdapterInfo {

@@ -21,6 +21,17 @@
 //! followed by RGB triplets. Every colour sits at the index of its key
 //! value, positions without an LED are black.
 //!
+//! Lighting modes, as OpenRGB lists them: the "hardware" controllers offer
+//! "Direct" (per-LED colours, the `set_colors` path) and "Static" (one mode
+//! colour and a brightness of 0 to 255, initially 255); the "software"
+//! controllers offer "Direct" only. Neither controller has a zone mode.
+//! OpenRGB's `DeviceUpdateMode()` is empty for both, so `set_mode` of
+//! "Static" sends nothing, exactly like OpenRGB: the keyboard keeps showing
+//! its last colours. The hardware effects of the protocol (flashing,
+//! breathing, spectrum, rainbow, rain, spiral, watercolor, reactive, ripple,
+//! visor) have mode values in the OpenRGB header but no code behind them,
+//! so they are not offered.
+//!
 //! Detection only sends GET queries: the product id (0x12, retried while
 //! the device wakes up, as OpenRGB does), the vendor query 0x11 and, for a
 //! keyboard, the regional layout 0x41. It is the same in a dry run. A node
@@ -46,8 +57,8 @@
 //!   thread; a K55 that is only set at boot may revert after about a
 //!   minute.
 //! - OpenRGB's "Static" mode of the hardware controllers does nothing
-//!   there (`DeviceUpdateMode` is empty), so only the direct path exists
-//!   here as well.
+//!   there (`DeviceUpdateMode` is empty), so only the direct path sends
+//!   colours here as well.
 //! - A product that is not in the device list is never written to (OpenRGB
 //!   puts the device in software mode before it drops it).
 
@@ -63,6 +74,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use devices::{DeviceSpec, Flavor, Leds};
@@ -108,6 +120,12 @@ const QUERY_LIGHTING_CONTROL: u8 = 0x5F;
 
 const LIGHT_CTRL1: u8 = 1;
 const LIGHT_CTRL2: u8 = 0x22;
+
+/// OpenRGB `CORSAIR_V2_MODE_DIRECT` and `CORSAIR_V2_MODE_STATIC`.
+const MODE_DIRECT: u32 = 0x0012;
+const MODE_STATIC: u32 = 0x207E;
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 0xFF;
 
 /// Header of the direct colour block on endpoint 0x22 (mode 0x0012).
 const DIRECT_MODE_HEADER: [u8; 2] = [0x12, 0x00];
@@ -708,12 +726,52 @@ impl<T: Transport + Send> Device for CorsairV2Device<T> {
         let payload = self.payload(&data)?;
         self.link.set_leds(&payload)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.flavor)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let _ = settings;
+        let mode = mode_list(self.flavor)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        match mode.value {
+            MODE_DIRECT => self.set_colors(colors),
+            // OpenRGB's DeviceUpdateMode() is empty: nothing is sent
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The modes OpenRGB's `RGBController_CorsairV2HW` and
+/// `RGBController_CorsairV2SW` push in their constructors.
+fn mode_list(flavor: Flavor) -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()];
+
+    if flavor == Flavor::Hardware {
+        modes.push(
+            ModeInfo::new("Static", MODE_STATIC)
+                .with_mode_colors(1, 1, &[Rgb::BLACK])
+                .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX),
+        );
+    }
+
+    modes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use crate::openrgb;
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -1164,6 +1222,136 @@ mod tests {
 
         assert!(device.set_colors(&[Rgb::WHITE]).is_err());
         assert_eq!(written.lock().unwrap().len(), detection);
+    }
+
+    #[test]
+    fn hardware_devices_offer_direct_and_static() {
+        let (device, _) = make_device(0x1BFD, 1, 0);
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Direct", 0x0012));
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Static", 0x207E));
+        assert_eq!(
+            modes[1].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!((modes[1].colors_min, modes[1].colors_max), (1, 1));
+        assert_eq!(modes[1].defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!(
+            (
+                modes[1].brightness_min,
+                modes[1].brightness_max,
+                modes[1].defaults.brightness
+            ),
+            (0, 255, 255)
+        );
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert!(!modes[1].saves_automatically());
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn software_devices_offer_direct_only() {
+        // M55: a software controller
+        let (device, _) = make_device(0x1B70, 0, 0);
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+    }
+
+    #[test]
+    fn both_mode_lists_are_consistent() {
+        for flavor in [Flavor::Software, Flavor::Hardware] {
+            assert!(check_modes(&mode_list(flavor)).is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_the_set_colors_bytes() {
+        let colors = [Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)];
+        let (mut reference, reference_written) = make_device(0x1B70, 0, 0);
+        let (mut device, written) = make_device(0x1B70, 0, 0);
+        let detection = written.lock().unwrap().len();
+
+        reference.set_colors(&colors).unwrap();
+
+        let modes = device.modes();
+        let settings = modes[0].settings(&ModeChoice::default());
+        device.set_mode(0, &settings, &colors).unwrap();
+
+        assert_eq!(
+            written.lock().unwrap()[detection..],
+            reference_written.lock().unwrap()[detection..]
+        );
+        assert!(written.lock().unwrap().len() > detection);
+    }
+
+    #[test]
+    fn static_mode_sends_nothing_like_openrgb() {
+        let (mut device, written) = make_device(0x1BFD, 1, 0);
+        let detection = written.lock().unwrap().len();
+        let modes = device.modes();
+        let choice = ModeChoice {
+            name: "Static".to_string(),
+            brightness: Some(100),
+            colors: Some(vec![Rgb::new(1, 2, 3)]),
+            ..ModeChoice::default()
+        };
+        let settings = modes[1].settings(&choice);
+
+        assert_eq!(settings.brightness, 100);
+        assert_eq!(settings.colors, vec![Rgb::new(1, 2, 3)]);
+
+        device
+            .set_mode(1, &settings, &vec![Rgb::WHITE; 104])
+            .unwrap();
+        assert_eq!(written.lock().unwrap().len(), detection);
+
+        assert!(device.set_mode(2, &settings, &[]).is_err());
+        assert_eq!(written.lock().unwrap().len(), detection);
+    }
+
+    #[test]
+    fn set_colors_after_mode_sends_what_a_fresh_instance_sends() {
+        // "Static" is the only non-direct mode and sends nothing (like
+        // OpenRGB), so it cannot start an effect; it must not disturb the
+        // constructor sequence either, which the next set_colors still has
+        // to send exactly as a fresh instance does
+        let colors = vec![Rgb::new(1, 2, 3); 104];
+
+        let (mut fresh, fresh_written) = make_device(0x1BFD, 1, 0);
+        let detection = fresh_written.lock().unwrap().len();
+
+        fresh.set_colors(&colors).unwrap();
+
+        let expected: Vec<Vec<u8>> = fresh_written.lock().unwrap()[detection..].to_vec();
+
+        assert!(!expected.is_empty());
+
+        let (mut device, written) = make_device(0x1BFD, 1, 0);
+        let settings = device.modes()[1].settings(&ModeChoice::new("Static"));
+
+        device.set_mode(1, &settings, &colors).unwrap();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(written.lock().unwrap()[detection..], expected[..]);
+
+        // Once the device is set up, a mode in between changes nothing for
+        // the following update
+        let before = written.lock().unwrap().len();
+
+        device.set_colors(&colors).unwrap();
+
+        let plain: Vec<Vec<u8>> = written.lock().unwrap()[before..].to_vec();
+
+        device.set_mode(1, &settings, &colors).unwrap();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(written.lock().unwrap()[before + plain.len()..], plain[..]);
     }
 
     #[test]

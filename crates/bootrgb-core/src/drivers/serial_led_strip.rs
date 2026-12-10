@@ -81,6 +81,12 @@
 //!
 //! Detection writes nothing; there is no way to ask a strip whether it is
 //! there.
+//!
+//! # Modes
+//!
+//! OpenRGB's controller has exactly one mode, `Direct` (value 0, per-LED
+//! colours); its `DeviceUpdateMode` sends nothing by itself. The driver lists
+//! it and runs it like `set_colors`.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -97,6 +103,7 @@ use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, SharedBus};
 
@@ -529,6 +536,9 @@ fn open_serial(port: &str, baud: u32) -> Result<File, String> {
 // Device
 // ---------------------------------------------------------------------------
 
+/// OpenRGB's value of the only mode.
+const MODE_DIRECT: u32 = 0;
+
 struct StripDevice<S: Sink> {
     info: DeviceInfo,
     sink: S,
@@ -562,6 +572,25 @@ impl<S: Sink> Device for StripDevice<S> {
         };
 
         result.map_err(|err| Error::io(format!("{}: write failed", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no such mode",
+                self.info.name
+            ))),
+        }
     }
 }
 
@@ -739,6 +768,7 @@ impl Driver for SerialLedStrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
 
     #[derive(Default)]
     struct Mock {
@@ -791,6 +821,30 @@ mod tests {
         let mut problems = Vec::new();
         let specs = specs_from_config(&root, &mut problems).unwrap();
         (specs, problems)
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let dev = strip(Protocol::Adalight, 3);
+        let modes = dev.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_same_as_set_colors() {
+        let colors = [Rgb::new(1, 2, 3); 3];
+        let mut direct = strip(Protocol::Tpm2, 3);
+        let mut plain = strip(Protocol::Tpm2, 3);
+        let settings = direct.modes()[0].settings(&ModeChoice::new("Direct"));
+        direct.set_mode(0, &settings, &colors).unwrap();
+        plain.set_colors(&colors).unwrap();
+        assert_eq!(direct.sink.frames, plain.sink.frames);
+        assert_eq!(direct.sink.frames.len(), 1);
+        assert!(direct.set_mode(1, &settings, &colors).is_err());
     }
 
     #[test]

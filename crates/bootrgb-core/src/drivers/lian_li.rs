@@ -77,8 +77,20 @@
 //!   `set_colors` instead of during detection, and the kernel driver is
 //!   bound again when the device is dropped.
 //!
-//! Not ported: hardware effect modes and fan speed control (commented out
-//! in OpenRGB). Nothing in the family is Windows- or macOS-only.
+//! # Lighting modes
+//!
+//! Every controller has OpenRGB's modes with the same names, order, values,
+//! flags, ranges and initial settings (Universal Screen 1, GA II Trinity
+//! 15, Strimer L Connect 26, Uni Hub 15, Uni Hub AL v1.0 15, Uni Hub SL 16,
+//! Uni Hub AL v1.7 19, SL V2 and SL Infinity 18 each); the submodules list
+//! the details and the few deliberate differences. No mode saves anything:
+//! OpenRGB has no save command and no `MODE_FLAG_AUTOMATIC_SAVE` in this
+//! family, and there are no zone-specific modes.
+//!
+//! Not ported: the modes OpenRGB comments out (AL v1.0 "Rainbow Morph",
+//! "Runway", "Meteor", "Stack", "RGB Header") and fan speed control
+//! (commented out in OpenRGB). Nothing in the family is Windows- or
+//! macOS-only.
 
 mod ga2_trinity;
 mod strimer;

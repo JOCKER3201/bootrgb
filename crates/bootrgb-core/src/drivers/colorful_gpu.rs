@@ -25,6 +25,9 @@
 //! card the 11-byte packet `AA EF 12 03 01 FF <r> <g> <b> <crc>`. The CRC is
 //! the 16-bit little-endian sum of all preceding bytes. There is no save
 //! command in this protocol.
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); `DeviceUpdateMode()` sends the colour, so
+//! [`Device::set_mode`] does what [`Device::set_colors`] does.
 
 use std::io;
 
@@ -33,6 +36,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -326,6 +330,12 @@ fn import_with(controller: &OpenRgbController, adapters: &[AdapterInfo]) -> Opti
     Some(DeviceConfig::new(device_id, candidates[0].name, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct ColorfulCard {
     info: DeviceInfo,
     bus: SharedBus,
@@ -352,11 +362,32 @@ impl Device for ColorfulCard {
         bus.i2c_write(ADDRESS, &packet)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -536,5 +567,41 @@ mod tests {
         controller.location =
             "I2C: NVIDIA i2c adapter 1 at 1:00.0 (/dev/i2c-3), address 0x4b".into();
         assert!(import_with(&controller, &adapters).is_none());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+    }
+
+    #[test]
+    fn modes_other_than_direct_are_refused_before_any_write() {
+        // /dev/null accepts no ioctl, so any write would fail
+        let bus = Bus::open(std::path::Path::new("/dev/null"), false).unwrap();
+        let mut card = ColorfulCard {
+            info: DeviceInfo {
+                id: "i2c-pci:test".into(),
+                name: "Colorful test card".into(),
+                vendor: "Colorful".into(),
+                kind: DeviceKind::Gpu,
+                location: String::new(),
+                driver: "colorful_gpu".into(),
+                zones: vec![ZoneInfo::fixed("GPU", 1)],
+            },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(bus)),
+            long_packet: false,
+        };
+        let modes = card.modes();
+
+        assert_eq!(modes.len(), 1);
+        assert!(card.set_mode(1, &modes[0].defaults, &[Rgb::BLACK]).is_err());
+        // the direct mode goes the set_colors way, which checks the count first
+        assert!(card.set_mode(0, &modes[0].defaults, &[]).is_err());
     }
 }

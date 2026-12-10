@@ -37,9 +37,23 @@
 //! - v1: `00 <packet> <last packet> <reset=0> AA R G B ...`; before the
 //!   first colours a configuration packet `00 00 00 00 BB 00 ...` (all
 //!   zeros: hardware lighting and colour compression off) selects Direct
-//!   mode, followed by OpenRGB's 200 ms pause. OpenRGB's hardware effect
-//!   modes are never sent: their "automatic save" flag means the device
-//!   keeps them.
+//!   mode, followed by OpenRGB's 200 ms pause.
+//!
+//! # Lighting modes
+//!
+//! The Pico has only "Direct" (value 0xFFFF), exactly like OpenRGB. The v1
+//! has OpenRGB's four modes, in its order: Direct (0xFF, per-LED colours),
+//! Rainbow Wave (1, random colours, speed 0x0A..=0xFF default 0x7F,
+//! brightness 0..=0xFF default 0xFF), Breathing (4, one colour or random,
+//! same speed and brightness) and Static (3, one colour, brightness). The
+//! three effects carry OpenRGB's `MODE_FLAG_AUTOMATIC_SAVE`: the firmware
+//! keeps them across power cycles on its own. OpenRGB's `DeviceUpdateMode()`
+//! sends, for an effect, one configuration packet (`00 00 00 00 BB
+//! <enable = 1> 00 00 <mode> <speed> <brightness> R G B 00 00`, then the
+//! 200 ms pause); the colour is the mode colour for Breathing and Static
+//! and 0 otherwise, and Breathing with random colours uses mode 2
+//! (`BREATHING_RANDOM`) instead of 4. Direct sends the all-zero
+//! configuration packet again and then the colours.
 //!
 //! # Pico keepalive
 //!
@@ -63,6 +77,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x16D0;
@@ -70,6 +85,16 @@ const PRODUCT_ID_PICO: u16 = 0x1123;
 const PRODUCT_ID_LED_CONTROLLER_V1: u16 = 0x1205;
 
 const VENDOR: &str = "SRGBmods.net";
+
+/// The Pico's one mode (OpenRGB gives it the value 0xFFFF).
+const PICO_MODE_DIRECT: u32 = 0xFFFF;
+
+/// `SRGBMODS_LED_CONTROLLER_V1_MODE_*`.
+const V1_MODE_RAINBOW: u32 = 0x01;
+const V1_MODE_BREATHING_RANDOM: u32 = 0x02;
+const V1_MODE_STATIC: u32 = 0x03;
+const V1_MODE_BREATHING_MODE_SPECIFIC: u32 = 0x04;
+const V1_MODE_DIRECT: u32 = 0xFF;
 
 /// LEDs per report.
 const LEDS_PER_PACKET: usize = 20;
@@ -133,6 +158,34 @@ impl Variant {
         match self {
             Variant::Pico => 512,
             Variant::LedControllerV1 => 800,
+        }
+    }
+
+    /// OpenRGB's mode list of the controller, in its order.
+    fn mode_list(self) -> Vec<ModeInfo> {
+        match self {
+            Variant::Pico => vec![ModeInfo::new("Direct", PICO_MODE_DIRECT).with_per_led_colors()],
+            Variant::LedControllerV1 => {
+                let effect = |mode: ModeInfo| {
+                    mode.with_speed(0x0A, 0xFF, 0x7F)
+                        .with_brightness(0x00, 0xFF, 0xFF)
+                        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+                };
+
+                vec![
+                    ModeInfo::new("Direct", V1_MODE_DIRECT).with_per_led_colors(),
+                    effect(ModeInfo::new("Rainbow Wave", V1_MODE_RAINBOW).with_random_colors()),
+                    effect(
+                        ModeInfo::new("Breathing", V1_MODE_BREATHING_MODE_SPECIFIC)
+                            .with_mode_colors(1, 1, &[Rgb::BLACK])
+                            .with_random_colors(),
+                    ),
+                    ModeInfo::new("Static", V1_MODE_STATIC)
+                        .with_mode_colors(1, 1, &[Rgb::BLACK])
+                        .with_brightness(0x00, 0xFF, 0xFF)
+                        .with_flags(ModeFlags::AUTOMATIC_SAVE),
+                ]
+            }
         }
     }
 
@@ -226,6 +279,12 @@ fn v1_config_report(
 /// `SetDirect()`: hardware lighting and colour compression off.
 fn v1_direct_report() -> [u8; REPORT_LEN] {
     v1_config_report(false, 0, 0, 0, 0, Rgb::BLACK, 0, 0)
+}
+
+/// `SetConfiguration()`: a hardware effect of the v1 controller, with
+/// hardware lighting enabled and colour compression and the status LED off.
+fn v1_effect_report(mode: u8, speed: u8, brightness: u8, color: Rgb) -> [u8; REPORT_LEN] {
+    v1_config_report(false, 1, mode, speed, brightness, color, 0, 0)
 }
 
 /// The reports that carry `colors` of one channel, in order.
@@ -497,6 +556,79 @@ impl Device for SrgbDevice {
         Ok(())
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.variant.mode_list()
+    }
+
+    /// OpenRGB's `DeviceUpdateMode()` (with `DeviceUpdateLEDs()` for Direct).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .variant
+            .mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+
+        if mode.value == V1_MODE_DIRECT {
+            let expected = self.info.led_count();
+
+            if colors.len() != expected {
+                return Err(Error::protocol(format!(
+                    "expected {expected} colours, got {}",
+                    colors.len()
+                )));
+            }
+
+            // `SetDirect()` first, even when Direct ran before: an effect
+            // may have been selected since.
+            {
+                let mut link = lock(&self.link);
+
+                link.write(&v1_direct_report())?;
+                link.sink.pause(Duration::from_millis(200));
+            }
+
+            self.direct_selected = true;
+            return self.set_colors(colors);
+        }
+
+        if mode.value == PICO_MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        let mut value = mode.value;
+        let mut color = Rgb::BLACK;
+
+        if value == V1_MODE_BREATHING_MODE_SPECIFIC && settings.color_mode == ColorMode::Random {
+            value = V1_MODE_BREATHING_RANDOM;
+        }
+
+        if settings.color_mode == ColorMode::ModeSpecific {
+            color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+        }
+
+        let report = v1_effect_report(
+            value as u8,
+            settings.speed as u8,
+            settings.brightness as u8,
+            color,
+        );
+        let mut link = lock(&self.link);
+
+        link.write(&report)?;
+        link.sink.pause(Duration::from_millis(200));
+        drop(link);
+
+        // The next colours have to select Direct again.
+        self.direct_selected = false;
+        Ok(())
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         let max = self.variant.max_leds();
         let entry =
@@ -519,6 +651,7 @@ impl Device for SrgbDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -745,6 +878,196 @@ mod tests {
         v1.resize_zone(0, 1).unwrap();
         v1.set_colors(&[Rgb::WHITE]).unwrap();
         assert!(v1.keepalive.is_none());
+    }
+
+    fn named(device: &SrgbDevice, name: &str) -> (usize, ModeSettings) {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (index, modes[index].settings(&Default::default()))
+    }
+
+    #[test]
+    fn mode_lists_match_openrgb() {
+        let pico = Variant::Pico.mode_list();
+        assert!(check_modes(&pico).is_empty());
+        assert_eq!(pico.len(), 1);
+        assert_eq!((pico[0].name.as_str(), pico[0].value), ("Direct", 0xFFFF));
+        assert_eq!(pico[0].defaults.color_mode, ColorMode::PerLed);
+
+        let v1 = Variant::LedControllerV1.mode_list();
+        assert!(check_modes(&v1).is_empty());
+
+        let names: Vec<&str> = v1.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names, ["Direct", "Rainbow Wave", "Breathing", "Static"]);
+        let values: Vec<u32> = v1.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0xFF, 0x01, 0x04, 0x03]);
+
+        assert!(!v1[0].saves_automatically());
+        assert!(v1[1..].iter().all(|mode| mode.saves_automatically()));
+        assert!(v1[1].has_speed() && v1[2].has_speed() && !v1[3].has_speed());
+        assert_eq!(
+            (v1[1].speed_min, v1[1].speed_max, v1[1].defaults.speed),
+            (0x0A, 0xFF, 0x7F)
+        );
+        assert!(v1[1..].iter().all(|mode| mode.has_brightness()));
+        assert_eq!(v1[1].defaults.brightness, 0xFF);
+
+        assert_eq!(v1[1].defaults.color_mode, ColorMode::Random);
+        assert_eq!(
+            v1[2].color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(v1[2].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((v1[2].colors_min, v1[2].colors_max), (1, 1));
+        assert_eq!(v1[3].defaults.colors, [Rgb::BLACK]);
+    }
+
+    #[test]
+    fn pico_direct_mode_sends_the_colours() {
+        let (mut pico, recorded) = device(Variant::Pico);
+        pico.resize_zone(0, 1).unwrap();
+
+        let (index, settings) = named(&pico, "Direct");
+        pico.set_mode(index, &settings, &[Rgb::new(1, 2, 3)])
+            .unwrap();
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.reports.len(), 1);
+        assert_eq!(&recorded.reports[0][1..9], &[1, 0, 1, 1, 1, 2, 3, 0]);
+        assert!(pico.zone_modes(0).is_empty());
+        assert!(pico.set_mode(1, &settings, &[Rgb::WHITE]).is_err());
+    }
+
+    #[test]
+    fn v1_effects_send_one_configuration_packet() {
+        let (mut v1, recorded) = device(Variant::LedControllerV1);
+        v1.resize_zone(0, 2).unwrap();
+        let colors = [Rgb::new(9, 9, 9); 2];
+
+        // Rainbow Wave: random colours, so the colour field stays 0.
+        let (index, mut settings) = named(&v1, "Rainbow Wave");
+        settings.speed = 0x20;
+        settings.brightness = 0x80;
+        v1.set_mode(index, &settings, &colors).unwrap();
+
+        // Breathing with its own colour: mode 4.
+        let (index, mut settings) = named(&v1, "Breathing");
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        v1.set_mode(index, &settings, &colors).unwrap();
+
+        // Breathing with random colours: mode 2, colour 0.
+        settings.color_mode = ColorMode::Random;
+        v1.set_mode(index, &settings, &colors).unwrap();
+
+        // Static: mode 3 with its colour; it has no speed, so the field is 0.
+        let (index, mut settings) = named(&v1, "Static");
+        settings.colors = vec![Rgb::new(4, 5, 6)];
+        settings.brightness = 0x10;
+        v1.set_mode(index, &settings, &colors).unwrap();
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.reports.len(), 4);
+        assert_eq!(recorded.pauses, [Duration::from_millis(200); 4]);
+
+        // 00 00 00 reset BB enable 00 00 mode speed brightness R G B 00 00
+        let layout = |report: &Vec<u8>| report[1..17].to_vec();
+        assert_eq!(
+            layout(&recorded.reports[0]),
+            [0, 0, 0, 0xBB, 1, 0, 0, 0x01, 0x20, 0x80, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            layout(&recorded.reports[1]),
+            [0, 0, 0, 0xBB, 1, 0, 0, 0x04, 0x7F, 0xFF, 1, 2, 3, 0, 0, 0]
+        );
+        assert_eq!(
+            layout(&recorded.reports[2]),
+            [0, 0, 0, 0xBB, 1, 0, 0, 0x02, 0x7F, 0xFF, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            layout(&recorded.reports[3]),
+            [0, 0, 0, 0xBB, 1, 0, 0, 0x03, 0, 0x10, 4, 5, 6, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn v1_direct_mode_selects_direct_again_after_an_effect() {
+        let (mut v1, recorded) = device(Variant::LedControllerV1);
+        v1.resize_zone(0, 1).unwrap();
+        let colors = [Rgb::new(7, 8, 9)];
+
+        let (direct, direct_settings) = named(&v1, "Direct");
+        v1.set_mode(direct, &direct_settings, &colors).unwrap();
+        {
+            let recorded = recorded.lock().unwrap();
+            // all-zero configuration, then the colours; one 200 ms pause
+            assert_eq!(recorded.reports.len(), 2);
+            assert_eq!(recorded.reports[0][4], 0xBB);
+            assert!(recorded.reports[0][5..].iter().all(|&byte| byte == 0));
+            assert_eq!(&recorded.reports[1][1..9], &[1, 1, 0, 0xAA, 7, 8, 9, 0]);
+            assert_eq!(recorded.pauses, [Duration::from_millis(200)]);
+        }
+
+        let (rainbow, settings) = named(&v1, "Rainbow Wave");
+        v1.set_mode(rainbow, &settings, &colors).unwrap();
+        // Plain colours after an effect select Direct once more.
+        v1.set_colors(&colors).unwrap();
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.reports.len(), 5);
+        assert_eq!(recorded.reports[2][5], 1);
+        assert_eq!(recorded.reports[3][4], 0xBB);
+        assert_eq!(recorded.reports[3][5], 0);
+        assert_eq!(recorded.reports[4][4], 0xAA);
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        let colors = [Rgb::new(7, 8, 9); 25];
+        let (mut fresh, fresh_recorded) = device(Variant::LedControllerV1);
+
+        fresh.resize_zone(0, 25).unwrap();
+        fresh.set_colors(&colors).unwrap();
+
+        for name in ["Rainbow Wave", "Breathing", "Static"] {
+            let (mut v1, recorded) = device(Variant::LedControllerV1);
+
+            v1.resize_zone(0, 25).unwrap();
+            v1.set_colors(&colors).unwrap();
+
+            let (index, settings) = named(&v1, name);
+            v1.set_mode(index, &settings, &colors).unwrap();
+
+            let (reports, pauses) = {
+                let recorded = recorded.lock().unwrap();
+                (recorded.reports.len(), recorded.pauses.len())
+            };
+            v1.set_colors(&colors).unwrap();
+
+            // The all-zero configuration packet (Direct, hardware lighting
+            // off) comes back before the colours
+            let recorded = recorded.lock().unwrap();
+            let fresh_recorded = fresh_recorded.lock().unwrap();
+            assert_eq!(
+                recorded.reports[reports..],
+                fresh_recorded.reports[..],
+                "{name}"
+            );
+            assert_eq!(
+                recorded.pauses[pauses..],
+                fresh_recorded.pauses[..],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_direct_mode_rejects_a_wrong_colour_count() {
+        let (mut v1, recorded) = device(Variant::LedControllerV1);
+        v1.resize_zone(0, 2).unwrap();
+
+        let (index, settings) = named(&v1, "Direct");
+        assert!(v1.set_mode(index, &settings, &[Rgb::WHITE]).is_err());
+        assert!(recorded.lock().unwrap().reports.is_empty());
     }
 
     #[test]

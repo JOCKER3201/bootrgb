@@ -63,6 +63,13 @@
 //! have no place in bootrgb's plain zones (a matrix zone is a plain zone);
 //! the device-specific test configuration values and the "Off" behaviour of
 //! the C++ class (it has no hardware).
+//!
+//! # Modes
+//!
+//! Every debug device has OpenRGB's single mode, "Direct" (value 0, per-LED
+//! colours); `DeviceUpdateMode()` does nothing there, the colours are only
+//! remembered, exactly as `set_colors` does. No hardware is involved. There
+//! are no zone modes.
 
 mod keyboard;
 
@@ -73,6 +80,10 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
+
+/// Value of OpenRGB's "Direct" mode.
+const MODE_DIRECT: u32 = 0;
 
 const DRIVER_NAME: &str = "debug_devices";
 const VENDOR: &str = "Debug";
@@ -355,6 +366,22 @@ impl Device for VirtualDevice {
         self.colors.resize(self.info.led_count(), Rgb::BLACK);
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match self.modes().get(index).map(|mode| mode.value) {
+            Some(MODE_DIRECT) => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("no mode {index}"))),
+        }
+    }
 }
 
 /// The `debug_devices` object of the first configuration file that has one,
@@ -442,6 +469,30 @@ mod tests {
         let full = keyboard_keys(15);
         assert_eq!(full[0], "Key: Escape");
         assert!(full.contains(&"Key: Number Pad 0"));
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        use crate::mode::{check_modes, ColorMode};
+
+        let mut devices = devices_from_settings(&parse(r#"{"devices":[{}]}"#));
+        let device = &mut devices[0];
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(device.zone_modes(0).is_empty());
+
+        let colors = vec![Rgb::new(1, 2, 3); device.info().led_count()];
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        assert_eq!(device.colors, colors);
+        assert!(device
+            .set_mode(0, &modes[0].defaults, &colors[..2])
+            .is_err());
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
     }
 
     #[test]

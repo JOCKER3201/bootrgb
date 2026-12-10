@@ -53,6 +53,13 @@
 //!   longer refreshed (OpenRGB refreshes every 30 seconds; a one-shot boot
 //!   tool cannot).
 //!
+//! Lighting modes (OpenRGB `RGBController_Govee`): "Static" (one colour,
+//! brightness 0 to 100) sends `turn` 1, `colorwc` and `brightness`; "Direct"
+//! (per-LED colours, brightness 0 to 100) does what `set_colors` does, with
+//! the chosen brightness, so a uniform colour is shown as Static (see
+//! above) where OpenRGB would use the Razer packet. OpenRGB's 30-second
+//! keep-alive thread has no counterpart in a one-shot tool.
+//!
 //! Nothing is saved on the device by any of these commands.
 
 use std::collections::HashMap;
@@ -66,6 +73,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "govee";
@@ -80,6 +88,23 @@ const CONTROL_PORT: u16 = 4003;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIGHTNESS_FULL: u8 = 100;
+
+const MODE_STATIC: u32 = 0;
+const MODE_DIRECT: u32 = 1;
+
+/// The modes of `RGBController_Govee`, the same for every SKU.
+fn govee_modes() -> Vec<ModeInfo> {
+    let full = u32::from(BRIGHTNESS_FULL);
+
+    vec![
+        ModeInfo::new("Static", MODE_STATIC)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_brightness(0, full, full),
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_brightness(0, full, full),
+    ]
+}
 
 /// Largest LED count of one Razer packet (the count is one byte).
 const RAZER_MAX_LEDS: usize = 255;
@@ -329,8 +354,8 @@ fn power_command(on: bool) -> String {
 
 const SCAN_COMMAND: &str = r#"{"msg":{"cmd":"scan","data":{"account_topic":"reserve"}}}"#;
 
-/// The commands that show `colors`, in order.
-fn commands_for(sku: &Sku, colors: &[Rgb]) -> Vec<String> {
+/// The commands that show `colors` at `brightness`, in order.
+fn commands_for(sku: &Sku, colors: &[Rgb], brightness: u8) -> Vec<String> {
     let Some(&first) = colors.first() else {
         return Vec::new();
     };
@@ -340,15 +365,20 @@ fn commands_for(sku: &Sku, colors: &[Rgb]) -> Vec<String> {
         vec![
             razer_command(&RAZER_ENABLE),
             razer_command(&razer_packet(colors)),
-            brightness_command(BRIGHTNESS_FULL),
+            brightness_command(brightness),
         ]
     } else {
-        vec![
-            power_command(true),
-            color_command(first),
-            brightness_command(BRIGHTNESS_FULL),
-        ]
+        static_commands(first, brightness)
     }
+}
+
+/// OpenRGB's Static mode: power on, the colour, the brightness.
+fn static_commands(color: Rgb, brightness: u8) -> Vec<String> {
+    vec![
+        power_command(true),
+        color_command(color),
+        brightness_command(brightness),
+    ]
 }
 
 /// What a scan reply tells about a device.
@@ -536,9 +566,54 @@ impl Device for GoveeDevice {
             )));
         }
 
-        for command in commands_for(&self.sku, colors) {
+        self.send_all(&commands_for(&self.sku, colors, BRIGHTNESS_FULL))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        govee_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let brightness = settings.brightness.min(u32::from(BRIGHTNESS_FULL)) as u8;
+        let commands = match govee_modes().get(index).map(|mode| mode.value) {
+            Some(MODE_STATIC) => {
+                let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+                static_commands(color, brightness)
+            }
+            Some(MODE_DIRECT) => {
+                if colors.len() != self.info.led_count() {
+                    return Err(Error::protocol(format!(
+                        "{} takes {} colours, got {}",
+                        self.info.name,
+                        self.info.led_count(),
+                        colors.len()
+                    )));
+                }
+
+                commands_for(&self.sku, colors, brightness)
+            }
+            _ => {
+                return Err(Error::unsupported(format!(
+                    "{} has no mode {index}",
+                    self.info.name
+                )))
+            }
+        };
+
+        self.send_all(&commands)
+    }
+}
+
+impl GoveeDevice {
+    fn send_all(&mut self, commands: &[String]) -> Result<(), Error> {
+        for command in commands {
             self.transport
-                .send(&payload(&command))
+                .send(&payload(command))
                 .map_err(|err| Error::io(format!("sending to {}", self.info.name), err))?;
         }
 
@@ -672,6 +747,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::{OpenRgbMode, OpenRgbZone};
     use std::sync::{Arc, Mutex};
 
@@ -966,5 +1042,137 @@ mod tests {
         let mut no_ip = controller;
         no_ip.location = "HID: /dev/hidraw1".into();
         assert!(GoveeDriver.import_openrgb(&no_ip).is_none());
+    }
+
+    /// Sets the mode of `choice` and returns the datagrams it sent.
+    fn send_mode(
+        device: &mut GoveeDevice,
+        recorder: &Recorder,
+        choice: &ModeChoice,
+        colors: &[Rgb],
+    ) -> Vec<String> {
+        let modes = device.modes();
+        let index = find_mode(&modes, &choice.name).unwrap();
+
+        recorder.0.lock().unwrap().clear();
+        device
+            .set_mode(index, &modes[index].settings(choice), colors)
+            .unwrap();
+        texts(recorder)
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = govee_modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Static", 0));
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Direct", 1));
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 100));
+        assert_eq!(modes[0].defaults.brightness, 100);
+        assert_eq!((modes[0].colors_min, modes[0].colors_max), (1, 1));
+        assert_eq!(modes[0].defaults.colors, [Rgb::BLACK]);
+        assert_eq!(modes[1].defaults.color_mode, crate::mode::ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
+    }
+
+    #[test]
+    fn static_mode_sends_power_colour_and_brightness() {
+        let recorder = Recorder::default();
+        let mut device = device("H6046", &recorder);
+        let choice = ModeChoice {
+            brightness: Some(40),
+            colors: Some(vec![Rgb::new(10, 20, 30)]),
+            ..ModeChoice::new("Static")
+        };
+
+        assert_eq!(
+            send_mode(&mut device, &recorder, &choice, &[Rgb::WHITE; 20]),
+            [
+                power_command(true),
+                color_command(Rgb::new(10, 20, 30)),
+                brightness_command(40)
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_mode_sends_razer_frames_with_the_chosen_brightness() {
+        let recorder = Recorder::default();
+        let mut device = device("H6046", &recorder);
+        let mut colors = vec![Rgb::new(255, 0, 0); 10];
+        colors.extend(vec![Rgb::new(0, 0, 255); 10]);
+        let choice = ModeChoice {
+            brightness: Some(25),
+            ..ModeChoice::new("Direct")
+        };
+
+        assert_eq!(
+            send_mode(&mut device, &recorder, &choice, &colors),
+            [
+                razer_command(&RAZER_ENABLE),
+                razer_command(&razer_packet(&colors)),
+                brightness_command(25)
+            ]
+        );
+
+        // Like set_colors, a uniform colour is shown in Static mode
+        assert_eq!(
+            send_mode(&mut device, &recorder, &choice, &[Rgb::WHITE; 20]),
+            [
+                power_command(true),
+                color_command(Rgb::WHITE),
+                brightness_command(25)
+            ]
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // The driver keeps no state: every colour write sends the whole
+        // sequence (power, colour, brightness or the Razer frames), so it
+        // replaces whatever mode set_mode left behind, dimmed Static and
+        // Razer Direct included
+        let mut mixed = vec![Rgb::new(255, 0, 0); 10];
+        mixed.extend(vec![Rgb::new(0, 0, 255); 10]);
+
+        for colors in [vec![Rgb::new(7, 8, 9); 20], mixed] {
+            let fresh_recorder = Recorder::default();
+            let mut fresh = device("H6046", &fresh_recorder);
+            fresh.set_colors(&colors).unwrap();
+            let expected = texts(&fresh_recorder);
+
+            for choice in [
+                ModeChoice {
+                    brightness: Some(10),
+                    colors: Some(vec![Rgb::new(1, 2, 3)]),
+                    ..ModeChoice::new("Static")
+                },
+                ModeChoice {
+                    brightness: Some(10),
+                    ..ModeChoice::new("Direct")
+                },
+            ] {
+                let recorder = Recorder::default();
+                let mut device = device("H6046", &recorder);
+                send_mode(&mut device, &recorder, &choice, &[Rgb::WHITE; 20]);
+
+                recorder.0.lock().unwrap().clear();
+                device.set_colors(&colors).unwrap();
+                assert_eq!(texts(&recorder), expected, "after {}", choice.name);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_mode_needs_every_led() {
+        let recorder = Recorder::default();
+        let mut device = device("H619A", &recorder);
+        let settings = device.modes()[1].settings(&ModeChoice::new("Direct"));
+
+        assert!(device.set_mode(1, &settings, &[Rgb::WHITE; 3]).is_err());
+        assert!(device.set_mode(2, &settings, &[Rgb::WHITE; 20]).is_err());
+        assert!(texts(&recorder).is_empty());
     }
 }

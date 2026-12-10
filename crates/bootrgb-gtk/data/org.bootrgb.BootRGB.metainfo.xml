@@ -36,6 +36,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2026-12-10">
+      <description>
+        <p>Hardware lighting modes from OpenRGB for all devices: effects such as Breathing, Spectrum Cycle or Wave with their speed, brightness, direction and colours, per device and per zone, in the new Effect group of the device page, in the boot configuration and with the new bootrgb modes and bootrgb set-mode commands.</p>
+      </description>
+    </release>
     <release version="0.3.6" date="2026-12-10">
       <description>
         <p>Own udev rules and module list; the boot service does nothing until colours are saved.</p>

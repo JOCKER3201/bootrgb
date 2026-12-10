@@ -13,6 +13,10 @@
 //! product 0x2061, USB interface 2, usage page 0xFFC2, usage 4. Detection
 //! only opens the node; it writes nothing.
 //!
+//! The keyboard has one lighting mode, OpenRGB's "Direct" (per-LED colours,
+//! no parameters; `DeviceUpdateMode` does nothing there, so `set_mode` sends
+//! the colours like `set_colors`).
+//!
 //! `set_colors` sends OpenRGB's only mode, "Direct": two 256 byte output
 //! reports (report id 0x08, header `08 07 00 <part> 00`). The first (part 0)
 //! holds red at `5 + offset` and green at `107 + offset`, the second (part 1)
@@ -28,6 +32,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "dark_project";
@@ -40,6 +45,9 @@ const PRODUCT_ID: u16 = 0x2061;
 const INTERFACE: u8 = 2;
 const USAGE_PAGE: u16 = 0xFFC2;
 const USAGE: u16 = 4;
+
+/// `DARKPROJECTKEYBOARD_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0x01;
 
 const PACKET_LEN: usize = 256;
 const RED_BLUE_BYTE: usize = 5;
@@ -160,6 +168,11 @@ const PACKET_MAP: [u8; LED_COUNT] = [
     52, 58, 64, 76, 88, 94, 100,
 ];
 
+/// The `RGBController_DarkProjectKeyboard` constructor: "Direct" only.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+}
+
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(DarkProjectDriver)]
 }
@@ -216,6 +229,26 @@ impl Device for DarkProjectKeyboard {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= mode_list().len() {
+            return Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        }
+
+        self.set_colors(colors)
     }
 }
 
@@ -312,6 +345,7 @@ mod tests {
 
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode};
 
     fn node(interface: Option<u8>, page: u16, usage: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -388,6 +422,18 @@ mod tests {
         assert_eq!(red_green[105], 0x77);
         assert_eq!(red_green[207], 0x88);
         assert_eq!(blue[105], 0x99);
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 1);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].has_speed() && !modes[0].has_brightness());
     }
 
     #[test]

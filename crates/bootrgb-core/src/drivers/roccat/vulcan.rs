@@ -13,15 +13,29 @@
 //! `InitDeviceInfo`. The first `set_colors` sends the direct-mode switch
 //! and waits for the ready report; OpenRGB also writes the stored mode
 //! report (Direct) first, which bootrgb never does (see `roccat.rs`).
+//!
+//! Modes (OpenRGB order): Direct (with brightness except on the Vulcan
+//! 100/120 Aimo; bootrgb's Direct is `set_colors`, which does not send the
+//! stored mode report, so that brightness is not applied), Static,
+//! Rainbow Wave and Default, the last three `AUTOMATIC_SAVE`. An effect is
+//! OpenRGB's `DeviceUpdateMode`: the stored mode report (0x0D on protocol
+//! 1, 0x11 on protocol 2, with the per-LED colours for Static), on the
+//! Vulcan II Mini's Static the 0x13 keepalive three times, then the ready
+//! poll, the direct-mode switch turned off and the ready poll again.
 
 use std::time::Duration;
 
 use super::vulcan_layouts::{self, LayoutTable};
-use super::{io_error, wait_until_ready, Io, Registration, DRIVER_NAME, VENDOR};
+use std::thread;
+
+use super::{
+    additive_checksum, byte, io_error, wait_until_ready, Io, Registration, DRIVER_NAME, VENDOR,
+};
 use crate::detect::DetectContext;
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 
 /// Product ids (OpenRGB `RoccatVulcanKeyboardController.h`).
 pub mod pids {
@@ -327,6 +341,183 @@ pub fn build_frames(pid: u16, big_endian: bool, leds: &[(u8, Rgb)]) -> Vec<[u8; 
 }
 
 // ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+/// OpenRGB `ROCCAT_VULCAN_MODE_*`.
+pub const MODE_DIRECT: u32 = 0x0B;
+pub const MODE_STATIC: u32 = 0x01;
+pub const MODE_WAVE: u32 = 0x0A;
+/// Not a firmware mode: what the keyboard shows while no software drives
+/// it (OpenRGB picked 2 because 0 is refused by some keyboards).
+pub const MODE_DEFAULT: u32 = 0x02;
+
+const SPEED_MIN: u32 = 0x01;
+const SPEED_MAX: u32 = 0x0B;
+const SPEED_DEFAULT: u32 = 0x06;
+const BRIGHTNESS_MIN: u32 = 0x01;
+const BRIGHTNESS_MAX: u32 = 0x45;
+const BRIGHTNESS_DEFAULT: u32 = 0x45;
+
+/// The modes of a keyboard (OpenRGB `RGBController_RoccatVulcanKeyboard`).
+pub fn modes(pid: u16) -> Vec<ModeInfo> {
+    let bright = |name: &str, value: u32| {
+        ModeInfo::new(name, value).with_brightness(
+            BRIGHTNESS_MIN,
+            BRIGHTNESS_MAX,
+            BRIGHTNESS_DEFAULT,
+        )
+    };
+
+    let direct = if matches!(pid, VULCAN_120_AIMO | VULCAN_100_AIMO) {
+        ModeInfo::new("Direct", MODE_DIRECT)
+    } else {
+        bright("Direct", MODE_DIRECT)
+    };
+
+    vec![
+        direct.with_per_led_colors(),
+        bright("Static", MODE_STATIC)
+            .with_per_led_colors()
+            .with_flags(ModeFlags::AUTOMATIC_SAVE),
+        bright("Rainbow Wave", MODE_WAVE)
+            .with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT)
+            .with_flags(ModeFlags::AUTOMATIC_SAVE),
+        bright("Default", MODE_DEFAULT).with_flags(ModeFlags::AUTOMATIC_SAVE),
+    ]
+}
+
+/// The stored mode report: length, column length, protocol version
+/// (OpenRGB `SendMode`).
+fn mode_report_params(pid: u16) -> (usize, usize, u8) {
+    match pid {
+        PYRO => (365, 1, 2),
+        MAGMA | MAGMA_MINI => (26, 5, 2),
+        VULCAN_PRO | VULCAN_TKL_PRO => (371, 12, 2),
+        VULCAN_II | TB_VULCAN_II => (377, 1, 2),
+        VULCAN_II_MAX => (542, 1, 2),
+        VULCAN_II_MINI => (332, 1, 2),
+        TB_VULCAN_II_TKL_PRO => (284, 1, 2),
+        _ => (443, 12, 1),
+    }
+}
+
+/// OpenRGB `SendMode`: the stored mode feature report with its checksum.
+/// A speed or brightness of 0 becomes the default, like in OpenRGB; `leds`
+/// are `(hardware LED id, colour)` pairs (Static only).
+pub fn build_mode_report(
+    pid: u16,
+    mode: u8,
+    speed: u8,
+    brightness: u8,
+    leds: &[(u8, Rgb)],
+) -> Vec<u8> {
+    let speed = if speed == 0 {
+        SPEED_DEFAULT as u8
+    } else {
+        speed
+    };
+    let brightness = if brightness == 0 {
+        BRIGHTNESS_DEFAULT as u8
+    } else {
+        brightness
+    };
+    let (length, column_length, protocol) = mode_report_params(pid);
+    let mut report = vec![0u8; length];
+
+    report[0] = if protocol == 1 { 0x0D } else { 0x11 };
+    let offset = if length > 255 {
+        report[1..3].copy_from_slice(&(length as u16).to_le_bytes());
+        3
+    } else {
+        report[1] = length as u8;
+        2
+    };
+
+    report[offset + 1] = mode;
+    report[offset + 2] = speed;
+
+    if protocol == 1 {
+        report[offset + 4] = brightness;
+    } else {
+        report[offset + 3] = brightness;
+    }
+
+    if pid == VULCAN_II_MINI {
+        report[offset] = 0x02;
+        report[offset + 4] = 0xFB;
+    }
+
+    if pid == TB_VULCAN_II_TKL_PRO {
+        report[offset] = 0x03;
+        report[offset + 4] = 0x0B;
+        report[offset + 5] = 0x01;
+    }
+
+    // Colours start at byte 9 whatever the header length
+    const COLOR_START: usize = 9;
+
+    if pid == TB_VULCAN_II_TKL_PRO {
+        let hw_leds = leds
+            .iter()
+            .map(|&(id, _)| usize::from(id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        for &(id, color) in leds {
+            let red = COLOR_START + usize::from(id);
+            let blue = red + 2 * hw_leds;
+
+            if blue < length - 2 {
+                report[red] = color.r;
+                report[red + hw_leds] = color.g;
+                report[blue] = color.b;
+            }
+        }
+    } else {
+        for &(id, color) in leds {
+            let mut index = usize::from(id);
+
+            if pid == VULCAN_II_MINI {
+                let Some(&slot) = VULCAN_II_MINI_SLOT_MAP.get(index) else {
+                    continue;
+                };
+                index = usize::from(slot);
+            }
+
+            let column = index / column_length;
+            let row = index % column_length;
+            let red = column * 3 * column_length + row + COLOR_START;
+
+            if red + 2 * column_length < length - 2 {
+                report[red] = color.r;
+                report[red + column_length] = color.g;
+                report[red + 2 * column_length] = color.b;
+            }
+        }
+    }
+
+    let sum = additive_checksum(&report[..length - 2]);
+    report[length - 2..].copy_from_slice(&sum.to_le_bytes());
+    report
+}
+
+/// The Vulcan II Mini keepalive that makes it commit a Static mode report
+/// (OpenRGB `SendMode`).
+pub fn vulcan_ii_mini_keepalive() -> [u8; 123] {
+    let mut report = [0u8; 123];
+    report[0] = 0x13;
+    report[1] = 0x7B;
+    report[2] = 0x1E;
+    report[3 + 4 * 4] = 0xA4;
+    report[3 + 4 * 5] = 0xA5;
+    report[3 + 4 * 16] = 0xB0;
+    report[3 + 4 * 22] = 0xB6;
+    report
+}
+
+// ---------------------------------------------------------------------------
 // Detection and device
 // ---------------------------------------------------------------------------
 
@@ -458,11 +649,7 @@ impl Device for VulcanDevice {
             self.ctrl
                 .send_feature(self.params.direct_switch)
                 .map_err(|err| io_error(&self.info.name, "switching to direct mode", err))?;
-            wait_until_ready(
-                self.ctrl.as_mut(),
-                self.params.ready_len,
-                Duration::from_millis(25),
-            );
+            self.wait_until_ready();
             self.prepared = true;
         }
 
@@ -491,6 +678,90 @@ impl Device for VulcanDevice {
         let _ = self.led.read(&mut buffer, Duration::from_millis(20));
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        modes(self.pid)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = modes(self.pid)
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        let leds: Vec<(u8, Rgb)> = if mode.value == MODE_STATIC {
+            if colors.len() != self.led_ids.len() {
+                return Err(Error::config(format!(
+                    "{} takes {} colours, got {}",
+                    self.info.name,
+                    self.led_ids.len(),
+                    colors.len()
+                )));
+            }
+
+            self.led_ids
+                .iter()
+                .copied()
+                .zip(colors.iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let report = build_mode_report(
+            self.pid,
+            byte(mode.value),
+            byte(settings.speed),
+            byte(settings.brightness),
+            &leds,
+        );
+        self.ctrl
+            .send_feature(&report)
+            .map_err(|err| io_error(&self.info.name, "writing the stored mode", err))?;
+        self.prepared = false;
+
+        if self.pid == VULCAN_II_MINI && mode.value == MODE_STATIC {
+            self.wait_until_ready();
+            let keepalive = vulcan_ii_mini_keepalive();
+
+            for _ in 0..3 {
+                self.ctrl
+                    .send_feature(&keepalive)
+                    .map_err(|err| io_error(&self.info.name, "sending the keepalive", err))?;
+                thread::sleep(KEEPALIVE_INTERVAL);
+            }
+        }
+
+        self.wait_until_ready();
+        let mut release = self.params.direct_switch.to_vec();
+        release[SWITCH_STATE_BYTE] = 0x00;
+        self.ctrl
+            .send_feature(&release)
+            .map_err(|err| io_error(&self.info.name, "handing control to the firmware", err))?;
+        self.wait_until_ready();
+        Ok(())
+    }
+}
+
+/// The on/off byte of both direct-mode switches.
+const SWITCH_STATE_BYTE: usize = 2;
+const READY_INTERVAL: Duration = Duration::from_millis(25);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(25);
+
+impl VulcanDevice {
+    /// OpenRGB `WaitUntilReady` on the control interface.
+    fn wait_until_ready(&mut self) {
+        wait_until_ready(self.ctrl.as_mut(), self.params.ready_len, READY_INTERVAL);
+    }
 }
 
 #[cfg(test)]
@@ -498,6 +769,7 @@ mod tests {
     use super::super::tests::{node, FakeIo, Log};
     use super::super::{registration_for, ROCCAT_VID, TURTLE_BEACH_VID};
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use std::sync::Arc;
 
     fn red(id: u8) -> (u8, Rgb) {
@@ -745,12 +1017,8 @@ mod tests {
             params,
             big_endian: false,
             led_ids: leds.iter().map(|&(_, id)| id).collect(),
-            ctrl: Box::new(FakeIo {
-                log: ctrl_log.clone(),
-            }),
-            led: Box::new(FakeIo {
-                log: led_log.clone(),
-            }),
+            ctrl: Box::new(FakeIo::new(ctrl_log.clone())),
+            led: Box::new(FakeIo::new(led_log.clone())),
             prepared: false,
         };
 
@@ -769,5 +1037,258 @@ mod tests {
         assert!(led_log
             .iter()
             .all(|(kind, frame)| *kind == 'w' && frame.len() == FRAME_LEN));
+    }
+
+    const ALL_PIDS: [u16; 14] = [
+        VULCAN_100_AIMO,
+        VULCAN_120_AIMO,
+        VULCAN_TKL,
+        VULCAN_PRO,
+        VULCAN_TKL_PRO,
+        VULCAN_II,
+        VULCAN_II_MINI,
+        VULCAN_II_MAX,
+        PYRO,
+        MAGMA,
+        MAGMA_MINI,
+        TB_VULCAN_II,
+        TB_VULCAN_II_TKL,
+        TB_VULCAN_II_TKL_PRO,
+    ];
+
+    /// A keyboard with fake control and LED interfaces.
+    fn keyboard(pid: u16) -> (VulcanDevice, Log, Log) {
+        let ctrl_log: Log = Arc::default();
+        let led_log: Log = Arc::default();
+        let params = Params::for_product(pid);
+        let leds = layout_leds(&params, LAYOUT_US);
+        let device = VulcanDevice {
+            info: DeviceInfo {
+                id: format!("hid:1e7d:{pid:04x}:x"),
+                name: "Roccat Vulcan".to_string(),
+                vendor: VENDOR.to_string(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: DRIVER_NAME.to_string(),
+                zones: zones(pid, leds.len()),
+            },
+            pid,
+            params,
+            big_endian: false,
+            led_ids: leds.iter().map(|&(_, id)| id).collect(),
+            ctrl: Box::new(FakeIo::new(ctrl_log.clone())),
+            led: Box::new(FakeIo::new(led_log.clone())),
+            prepared: false,
+        };
+        (device, ctrl_log, led_log)
+    }
+
+    fn sum_ok(report: &[u8]) -> bool {
+        let end = report.len() - 2;
+        let sum = additive_checksum(&report[..end]);
+        report[end..] == sum.to_le_bytes()
+    }
+
+    #[test]
+    fn mode_lists_match_openrgb() {
+        for pid in ALL_PIDS {
+            let modes = modes(pid);
+            assert!(check_modes(&modes).is_empty(), "pid {pid:04x}");
+            let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+            assert_eq!(names, ["Direct", "Static", "Rainbow Wave", "Default"]);
+            let aimo = matches!(pid, VULCAN_100_AIMO | VULCAN_120_AIMO);
+            assert_eq!(modes[0].has_brightness(), !aimo, "pid {pid:04x}");
+            assert!(!modes[0].saves_automatically());
+            assert!(modes[1..].iter().all(|mode| mode.saves_automatically()));
+        }
+
+        let wave = &modes(VULCAN_II)[2];
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (1, 11, 6)
+        );
+        assert_eq!(
+            (
+                wave.brightness_min,
+                wave.brightness_max,
+                wave.defaults.brightness
+            ),
+            (1, 0x45, 0x45)
+        );
+        assert_eq!(modes(VULCAN_II)[1].defaults.color_mode, ColorMode::PerLed);
+    }
+
+    #[test]
+    fn protocol_1_mode_report() {
+        // Vulcan 120 Aimo: 443 bytes, report 0x0D, 12-row columns
+        let report = build_mode_report(VULCAN_120_AIMO, 0x01, 0, 0x20, &[red(0), red(13)]);
+        assert_eq!(report.len(), 443);
+        assert_eq!(
+            report[..9],
+            [0x0D, 0xBB, 0x01, 0x00, 0x01, 0x06, 0x00, 0x20, 0x00]
+        );
+        assert_eq!((report[9], report[21], report[33]), (0x11, 0x22, 0x33));
+        // LED 13: column 1, row 1: 36 + 1 + 9
+        assert_eq!((report[46], report[58], report[70]), (0x11, 0x22, 0x33));
+        assert!(sum_ok(&report));
+
+        // Brightness 0 becomes the default
+        let wave = build_mode_report(VULCAN_TKL, 0x0A, 0x03, 0, &[]);
+        assert_eq!(wave[3..9], [0x00, 0x0A, 0x03, 0x00, 0x45, 0x00]);
+    }
+
+    #[test]
+    fn protocol_2_mode_reports() {
+        // Magma: 26 bytes, one length byte, 5-row columns
+        let report = build_mode_report(MAGMA, 0x01, 0x06, 0x45, &[red(4)]);
+        assert_eq!(report.len(), 26);
+        assert_eq!(report[..7], [0x11, 26, 0x00, 0x01, 0x06, 0x45, 0x00]);
+        assert_eq!((report[13], report[18], report[23]), (0x11, 0x22, 0x33));
+        assert!(sum_ok(&report));
+
+        // Vulcan II: 377 bytes, two length bytes
+        let report = build_mode_report(VULCAN_II, 0x02, 0x06, 0x10, &[]);
+        assert_eq!(
+            report[..8],
+            [0x11, 0x79, 0x01, 0x00, 0x02, 0x06, 0x10, 0x00]
+        );
+        assert!(sum_ok(&report));
+
+        // Vulcan II Mini: marker bytes and the slot map
+        let mini = build_mode_report(VULCAN_II_MINI, 0x01, 0x06, 0x45, &[red(17)]);
+        assert_eq!(mini[3..9], [0x02, 0x01, 0x06, 0x45, 0xFB, 0x00]);
+        // Logical 17 is slot 18: 18 * 3 + 9
+        assert_eq!((mini[63], mini[64], mini[65]), (0x11, 0x22, 0x33));
+
+        // Turtle Beach Vulcan II TKL Pro: markers, planar colours
+        let tb = build_mode_report(TB_VULCAN_II_TKL_PRO, 0x01, 0x06, 0x45, &[red(0), red(84)]);
+        assert_eq!(tb.len(), 284);
+        assert_eq!(tb[3..9], [0x03, 0x01, 0x06, 0x45, 0x0B, 0x01]);
+        assert_eq!((tb[9], tb[9 + 85], tb[9 + 170]), (0x11, 0x22, 0x33));
+        assert_eq!((tb[93], tb[93 + 85], tb[93 + 170]), (0x11, 0x22, 0x33));
+        assert!(sum_ok(&tb));
+    }
+
+    #[test]
+    fn effect_traffic() {
+        let (mut device, ctrl_log, led_log) = keyboard(VULCAN_120_AIMO);
+        let colors = vec![Rgb::new(1, 2, 3); device.info.led_count()];
+        let modes = device.modes();
+        let wave = modes[2].settings(&ModeChoice {
+            speed: Some(9),
+            brightness: Some(0x30),
+            ..ModeChoice::new("Rainbow Wave")
+        });
+        device.set_mode(2, &wave, &colors).unwrap();
+        device.set_colors(&colors).unwrap();
+
+        let ctrl_log = ctrl_log.lock().unwrap();
+        let ready = ('g', vec![0x04, 0, 0]);
+        assert_eq!(
+            ctrl_log[0],
+            ('s', build_mode_report(VULCAN_120_AIMO, 0x0A, 9, 0x30, &[]))
+        );
+        assert_eq!(ctrl_log[1], ready);
+        assert_eq!(ctrl_log[2], ('s', vec![0x15, 0x00, 0x00]));
+        assert_eq!(ctrl_log[3], ready);
+        // The colours switch back to direct control
+        assert_eq!(ctrl_log[4], ('s', SWITCH_OLD.to_vec()));
+        assert_eq!(ctrl_log.len(), 6);
+        assert_eq!(led_log.lock().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn vulcan_ii_mini_static_sends_the_keepalive() {
+        let (mut device, ctrl_log, led_log) = keyboard(VULCAN_II_MINI);
+        let colors = vec![Rgb::new(0x11, 0x22, 0x33); device.info.led_count()];
+        let modes = device.modes();
+        let stat = modes[1].settings(&ModeChoice::new("Static"));
+        device.set_mode(1, &stat, &colors).unwrap();
+
+        let leds: Vec<(u8, Rgb)> = device
+            .led_ids
+            .iter()
+            .map(|&id| (id, Rgb::new(0x11, 0x22, 0x33)))
+            .collect();
+        let ctrl_log = ctrl_log.lock().unwrap();
+        let ready = ('g', vec![0x04, 0, 0]);
+        let keepalive = ('s', vulcan_ii_mini_keepalive().to_vec());
+        assert_eq!(
+            ctrl_log[0],
+            ('s', build_mode_report(VULCAN_II_MINI, 0x01, 0, 0x45, &leds))
+        );
+        assert_eq!(ctrl_log[0].1[4..8], [0x01, 0x06, 0x45, 0xFB]);
+        assert_eq!(ctrl_log[1], ready);
+        assert_eq!(
+            ctrl_log[2..5],
+            [keepalive.clone(), keepalive.clone(), keepalive]
+        );
+        assert_eq!(ctrl_log[5], ready);
+        assert_eq!(ctrl_log[6], ('s', vec![0x0E, 0x05, 0x00, 0x00, 0x00]));
+        assert_eq!(ctrl_log[7], ready);
+        assert_eq!(ctrl_log.len(), 8);
+        assert!(led_log.lock().unwrap().is_empty());
+
+        let keepalive = vulcan_ii_mini_keepalive();
+        assert_eq!(keepalive[..3], [0x13, 0x7B, 0x1E]);
+        assert_eq!(
+            (keepalive[19], keepalive[23], keepalive[67], keepalive[91]),
+            (0xA4, 0xA5, 0xB0, 0xB6)
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        for pid in ALL_PIDS {
+            let (mut fresh, fresh_ctrl, fresh_led) = keyboard(pid);
+            let colors = vec![Rgb::new(1, 2, 3); fresh.info.led_count()];
+            fresh.set_colors(&colors).unwrap();
+
+            // Every stored mode, with and without colours of its own
+            for index in 1..modes(pid).len() {
+                let (mut device, ctrl, led) = keyboard(pid);
+                let mode = device.modes()[index].clone();
+                let settings = mode.settings(&ModeChoice::new(&mode.name));
+
+                device.set_colors(&colors).unwrap();
+                device.set_mode(index, &settings, &colors).unwrap();
+
+                let ctrl_before = ctrl.lock().unwrap().len();
+                let led_before = led.lock().unwrap().len();
+                device.set_colors(&colors).unwrap();
+
+                // The direct-mode switch (and its ready poll) comes back
+                // before the colour frames
+                let ctrl = ctrl.lock().unwrap();
+                assert_eq!(
+                    ctrl[ctrl_before..],
+                    fresh_ctrl.lock().unwrap()[..],
+                    "pid {pid:04x} after {}",
+                    mode.name
+                );
+                assert_eq!(
+                    led.lock().unwrap()[led_before..],
+                    fresh_led.lock().unwrap()[..],
+                    "pid {pid:04x} after {}",
+                    mode.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors() {
+        let (mut device, ctrl_log, led_log) = keyboard(VULCAN_II);
+        let colors = vec![Rgb::new(1, 2, 3); device.info.led_count()];
+        let modes = device.modes();
+        let direct = modes[0].settings(&ModeChoice::new("Direct"));
+        device.set_mode(0, &direct, &colors).unwrap();
+        assert!(device.set_mode(4, &direct, &colors).is_err());
+        assert!(device.set_mode(1, &direct, &colors[1..]).is_err());
+
+        let ctrl_log = ctrl_log.lock().unwrap();
+        assert_eq!(ctrl_log[0], ('s', SWITCH_NEW.to_vec()));
+        assert_eq!(ctrl_log.len(), 2);
+        assert_eq!(led_log.lock().unwrap().len(), 7);
     }
 }

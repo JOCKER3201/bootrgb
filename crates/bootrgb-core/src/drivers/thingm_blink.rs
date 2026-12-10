@@ -18,6 +18,17 @@
 //! "Direct" mode has speed 0, so the fade time is 0 (immediate) and both
 //! bytes stay zero.
 //!
+//! Modes (OpenRGB `RGBController_BlinkController`, in its order): "Off",
+//! "Direct" and "Fade". `set_mode` sends what `DeviceUpdateMode` sends: one
+//! report per LED (`DeviceUpdateLEDs`) with the mode's fade time. "Direct"
+//! has fade time 0; "Fade" takes the fade time from the speed (0xFFFF =
+//! slowest, 0 = immediately, in units of 10 ms). OpenRGB sends the current
+//! colours for "Off" as well, which leaves the LEDs lit; bootrgb sends black
+//! so that "Off" switches the LEDs off. `colors_min`/`colors_max` of 1 and
+//! one initial colour are kept from OpenRGB's "Direct" and "Fade", although
+//! neither mode has the mode-specific-colour flag. The blink(1) has no save
+//! command in this protocol path.
+//!
 //! Detection only opens the node.
 
 use crate::config::DeviceConfig;
@@ -25,6 +36,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "thingm_blink";
@@ -39,6 +51,31 @@ const REPORT_ID: u8 = 0x01;
 const COMMAND_FADE_TO_RGB: u8 = 0x63;
 /// Device LED numbers of "LED A" and "LED B" (0 would address both).
 const LEDS: [u8; 2] = [1, 2];
+
+const MODE_OFF: u32 = 0;
+const MODE_DIRECT: u32 = 1;
+const MODE_FADE: u32 = 2;
+
+/// OpenRGB's mode list, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    let own_color = |mut mode: ModeInfo| {
+        // OpenRGB: `colors_min = colors_max = 1; colors.resize(1)`
+        mode.colors_min = 1;
+        mode.colors_max = 1;
+        mode.defaults.colors = vec![Rgb::BLACK];
+        mode
+    };
+
+    vec![
+        ModeInfo::new("Off", MODE_OFF),
+        own_color(ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()),
+        own_color(
+            ModeInfo::new("Fade", MODE_FADE)
+                .with_speed(0xFFFF, 0x0000, 0x0000)
+                .with_per_led_colors(),
+        ),
+    ]
+}
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(ThingmBlink)]
@@ -181,6 +218,49 @@ impl<L: Link> Device for Blink<L> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if colors.len() != LEDS.len() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                LEDS.len(),
+                colors.len()
+            )));
+        }
+
+        let fade = match mode.value {
+            MODE_FADE => settings.speed as u16,
+            _ => 0,
+        };
+        let shown = settings.color_mode == ColorMode::PerLed && mode.value != MODE_OFF;
+
+        for (&led, &color) in LEDS.iter().zip(colors) {
+            let color = if shown { color } else { Rgb::BLACK };
+
+            self.link
+                .send_feature_report(&packet(led, color, fade))
+                .map_err(|err| {
+                    Error::io(format!("writing the colours to {}", self.info.name), err)
+                })?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +335,79 @@ mod tests {
             ]
         );
         assert!(device.set_colors(&[Rgb::WHITE]).is_err());
+    }
+
+    fn blink() -> Blink<Recorder> {
+        Blink {
+            info: build_info(&node(0xFF00)),
+            link: Recorder::default(),
+        }
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = blink().modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(names, ["Off", "Direct", "Fade"]);
+        assert_eq!((modes[2].speed_min, modes[2].speed_max), (0xFFFF, 0));
+        assert_eq!((modes[1].colors_min, modes[1].colors_max), (1, 1));
+    }
+
+    #[test]
+    fn fade_sends_the_fade_time_and_direct_matches_set_colors() {
+        let mut device = blink();
+        let modes = device.modes();
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let mut fade = modes[2].defaults.clone();
+        fade.speed = 0x0123;
+
+        device.set_mode(2, &fade, &colors).unwrap();
+        device.set_mode(1, &modes[1].defaults, &colors).unwrap();
+        device.set_colors(&colors).unwrap();
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        let reports = &device.link.reports;
+        assert_eq!(reports[0], [0x01, 0x63, 1, 2, 3, 0x01, 0x23, 1, 0]);
+        assert_eq!(reports[1], [0x01, 0x63, 4, 5, 6, 0x01, 0x23, 2, 0]);
+        assert_eq!(reports[2..4], reports[4..6]);
+        assert_eq!(reports[6], [0x01, 0x63, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(reports[7], [0x01, 0x63, 0, 0, 0, 0, 0, 2, 0]);
+        assert!(device.set_mode(3, &fade, &colors).is_err());
+        assert!(device.set_mode(1, &fade, &colors[..1]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let mut fresh = blink();
+
+        fresh.set_colors(&colors).unwrap();
+        // The colour path fades in zero time, which cuts a running fade short
+        assert!(fresh
+            .link
+            .reports
+            .iter()
+            .all(|report| report[5..7] == [0, 0]));
+
+        for (index, mode) in mode_list().iter().enumerate() {
+            let mut device = blink();
+            let mut settings = mode.defaults.clone();
+
+            // A long fade (1.9 s), still running when the colours arrive
+            settings.speed = settings.speed.max(0x0123);
+
+            device.set_mode(index, &settings, &colors).unwrap();
+            device.link.reports.clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(
+                device.link.reports, fresh.link.reports,
+                "after {}",
+                mode.name
+            );
+        }
     }
 
     #[test]

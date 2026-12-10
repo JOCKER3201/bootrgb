@@ -13,6 +13,14 @@
 //! controller; bootrgb defers both to the first [`Device::set_colors`] of
 //! a device, so detection writes nothing. The colour is the feature report
 //! `A2 00 <r> <g> <b> 00 00 00 00`. The protocol has no save command.
+//!
+//! Modes: OpenRGB offers one, "Direct" (value 0, per-LED colour, brightness
+//! 0-100, initially 100). [`Device::set_mode`] sends what
+//! `DeviceUpdateMode()` and `DeviceUpdateLEDs()` send: the intensity report
+//! `A6 00 <brightness>`, then the colour report (after the one-time enable
+//! report, as for [`Device::set_colors`]). The colour path always shows the
+//! default intensity: when a mode left another one on the device, the next
+//! [`Device::set_colors`] sends `A6 00 64` again.
 
 use std::io;
 
@@ -21,6 +29,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x06A3;
@@ -32,7 +41,7 @@ const CMD_ENABLE: u8 = 0xA1;
 const CMD_COLOR: u8 = 0xA2;
 const CMD_INTENSITY: u8 = 0xA6;
 
-/// The only brightness OpenRGB's "Direct" mode starts with.
+/// The brightness OpenRGB's "Direct" mode starts with (its maximum).
 const INTENSITY: u8 = 100;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
@@ -161,10 +170,20 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), NAME, colors))
 }
 
+/// OpenRGB's only mode for this controller: "Direct" (value 0) with per-LED
+/// colours and a brightness of 0-100, initially 100.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0)
+        .with_per_led_colors()
+        .with_brightness(0, 100, u32::from(INTENSITY))]
+}
+
 struct Light<T: Transport> {
     info: DeviceInfo,
     io: T,
     enabled: bool,
+    /// The intensity last sent, `None` before the first write.
+    intensity: Option<u8>,
 }
 
 impl<T: Transport> Light<T> {
@@ -173,16 +192,17 @@ impl<T: Transport> Light<T> {
             info,
             io,
             enabled: false,
+            intensity: None,
         }
     }
 }
 
-impl<T: Transport> Device for Light<T> {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+impl<T: Transport> Light<T> {
+    /// Sends the colour. The enable report goes first on the device's first
+    /// write; the intensity goes with it, whenever a mode brings its own
+    /// brightness, and again when a colour write (`brightness` is `None`)
+    /// finds an intensity other than the default on the device.
+    fn write_color(&mut self, colors: &[Rgb], brightness: Option<u32>) -> Result<(), Error> {
         let [color] = colors else {
             return Err(Error::protocol(format!(
                 "{} takes 1 colour, got {}",
@@ -198,10 +218,16 @@ impl<T: Transport> Device for Light<T> {
             self.io
                 .send_feature_report(&enable_report())
                 .map_err(fail)?;
-            self.io
-                .send_feature_report(&intensity_report(INTENSITY))
-                .map_err(fail)?;
             self.enabled = true;
+        }
+
+        let intensity = brightness.map_or(INTENSITY, |brightness| brightness.min(100) as u8);
+
+        if brightness.is_some() || self.intensity != Some(intensity) {
+            self.io
+                .send_feature_report(&intensity_report(intensity))
+                .map_err(fail)?;
+            self.intensity = Some(intensity);
         }
 
         self.io
@@ -210,9 +236,40 @@ impl<T: Transport> Device for Light<T> {
     }
 }
 
+impl<T: Transport> Device for Light<T> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.write_color(colors, None)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // DeviceUpdateMode() sends the brightness, then the LED colours
+            0 => self.write_color(colors, Some(settings.brightness)),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -307,5 +364,73 @@ mod tests {
 
         controller.location = "/dev/hidraw7".into();
         assert!(import_with(&controller, &nodes).is_none());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct_with_brightness() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(modes[0].defaults.brightness, 100);
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 100));
+    }
+
+    #[test]
+    fn direct_mode_sends_intensity_then_colour() {
+        let mut light = light();
+        let modes = light.modes();
+        let mut settings = modes[0].defaults.clone();
+        settings.brightness = 40;
+
+        light.set_mode(0, &settings, &[Rgb::new(9, 8, 7)]).unwrap();
+        settings.brightness = 0;
+        light.set_mode(0, &settings, &[Rgb::BLACK]).unwrap();
+
+        assert_eq!(
+            light.io.reports,
+            vec![
+                vec![0xA1, 0x00],
+                vec![0xA6, 0x00, 40],
+                vec![0xA2, 0x00, 9, 8, 7, 0, 0, 0, 0],
+                vec![0xA6, 0x00, 0],
+                vec![0xA2, 0x00, 0, 0, 0, 0, 0, 0, 0],
+            ]
+        );
+        assert!(light.set_mode(1, &settings, &[Rgb::BLACK]).is_err());
+        assert!(light.set_mode(0, &settings, &[]).is_err());
+        assert_eq!(light.io.reports.len(), 5);
+    }
+
+    #[test]
+    fn set_colors_after_mode_restores_the_default_intensity() {
+        let mut fresh = light();
+        fresh.set_colors(&[Rgb::new(9, 8, 7)]).unwrap();
+
+        let mut light = light();
+        let modes = light.modes();
+        let mut settings = modes[0].defaults.clone();
+        settings.brightness = 40;
+        light.set_mode(0, &settings, &[Rgb::new(1, 2, 3)]).unwrap();
+        light.io.reports.clear();
+
+        // The mode dimmed the light: the colour path sets the default again,
+        // as a new process does
+        light.set_colors(&[Rgb::new(9, 8, 7)]).unwrap();
+        assert_eq!(
+            light.io.reports,
+            vec![fresh.io.reports[1].clone(), fresh.io.reports[2].clone()]
+        );
+
+        // At the default intensity only the colour goes out
+        light.io.reports.clear();
+        light.set_colors(&[Rgb::new(9, 8, 7)]).unwrap();
+        assert_eq!(light.io.reports, vec![fresh.io.reports[2].clone()]);
     }
 }

@@ -28,7 +28,17 @@
 //! no way to show a colour without it. This is the one place where the
 //! "never persist" rule of the driver contract cannot be kept; bootrgb sends
 //! no explicit save command (the protocol has none), only the three reports
-//! above, and never the effect modes (breathing, spectrum cycle, flashing).
+//! above when colours are set.
+//!
+//! # Lighting modes
+//!
+//! `modes()` lists OpenRGB's six modes (Custom, Off, Breathing, Spectrum
+//! Cycle, Flashing, Double Flashing), all with `AUTOMATIC_SAVE`: the
+//! firmware stores whatever `set_mode` sends. `set_mode` sends what
+//! `SetMode()` of the controller sends (colour report, mode report, "ok").
+//! The controller has no direct mode, so there is no "Direct" entry; Custom
+//! is the static colour. Flashing and Double Flashing send OpenRGB's
+//! `brightness * 10` as the brightness byte, as OpenRGB does.
 
 use std::path::PathBuf;
 
@@ -37,6 +47,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "gigabyte_aorus_pc_case";
@@ -49,9 +60,16 @@ const INTERFACE: u8 = 0;
 const USAGE_PAGE: u16 = 0xFF01;
 const USAGE: u16 = 0x01;
 
+const MODE_OFF: u8 = 0x00;
 const MODE_CUSTOM: u8 = 0x01;
+const MODE_BREATHING: u8 = 0x02;
+const MODE_SPECTRUM_CYCLE: u8 = 0x03;
+const MODE_FLASHING: u8 = 0x04;
+const MODE_DOUBLE_FLASHING: u8 = 0x05;
 const SPEED_SLOWEST: u8 = 0x0A;
 const SPEED_NORMAL: u8 = 0x09;
+const SPEED_FASTEST: u8 = 0x06;
+const BRIGHTNESS_MIN: u8 = 0x00;
 const BRIGHTNESS_MAX: u8 = 0x09;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
@@ -91,6 +109,79 @@ fn reports(color: Rgb) -> [[u8; 9]; 3] {
             ok_report(),
         ]
     }
+}
+
+/// The modes of the case controller, in OpenRGB's order.
+fn case_modes() -> Vec<ModeInfo> {
+    let colored = |name: &str, value: u8| {
+        ModeInfo::new(name, u32::from(value))
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+    let speed = |mode: ModeInfo| {
+        mode.with_speed(
+            u32::from(SPEED_SLOWEST),
+            u32::from(SPEED_FASTEST),
+            u32::from(SPEED_NORMAL),
+        )
+    };
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            u32::from(BRIGHTNESS_MIN),
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+    };
+
+    vec![
+        brightness(colored("Custom", MODE_CUSTOM)),
+        ModeInfo::new("Off", u32::from(MODE_OFF)).with_flags(ModeFlags::AUTOMATIC_SAVE),
+        speed(colored("Breathing", MODE_BREATHING)),
+        speed(ModeInfo::new(
+            "Spectrum Cycle",
+            u32::from(MODE_SPECTRUM_CYCLE),
+        ))
+        .with_flags(ModeFlags::AUTOMATIC_SAVE),
+        brightness(speed(colored("Flashing", MODE_FLASHING))),
+        brightness(speed(colored("Double Flashing", MODE_DOUBLE_FLASHING))),
+    ]
+}
+
+/// The feature reports of OpenRGB `SetMode` for `mode` with `settings`,
+/// each followed by the "ok" report.
+fn mode_reports(mode: &ModeInfo, settings: &ModeSettings) -> Vec<[u8; 9]> {
+    let color = if mode.has_mode_colors() {
+        settings.colors.first().copied().unwrap_or(Rgb::BLACK)
+    } else {
+        Rgb::BLACK
+    };
+    let speed = settings.speed as u8;
+    let brightness = settings.brightness as u8;
+
+    let (color_report, mode_report) = match mode.value as u8 {
+        MODE_CUSTOM => (
+            color_report(color),
+            mode_report(MODE_CUSTOM, SPEED_NORMAL, brightness),
+        ),
+        MODE_OFF => (
+            color_report(Rgb::BLACK),
+            mode_report(MODE_CUSTOM, SPEED_SLOWEST, BRIGHTNESS_MAX + 1),
+        ),
+        MODE_BREATHING => (
+            color_report(color),
+            mode_report(MODE_BREATHING, speed, BRIGHTNESS_MAX),
+        ),
+        MODE_SPECTRUM_CYCLE => (
+            color_report(Rgb::new(0xFF, 0x00, 0x00)),
+            mode_report(MODE_SPECTRUM_CYCLE, speed, BRIGHTNESS_MAX),
+        ),
+        value => (
+            color_report(color),
+            mode_report(value, speed, brightness.wrapping_mul(0x0A)),
+        ),
+    };
+
+    vec![color_report, mode_report, ok_report()]
 }
 
 fn is_candidate(info: &HidDeviceInfo) -> bool {
@@ -222,12 +313,37 @@ impl Device for CaseDevice {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        case_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = case_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        for report in mode_reports(&mode, settings) {
+            self.io
+                .send_feature_report(&report)
+                .map_err(|err| Error::io(format!("writing to {}", self.info.location), err))?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::check_modes;
     use crate::openrgb::OpenRgbMode;
 
     fn node(interface: Option<u8>, usages: &[(u16, u16)]) -> HidDeviceInfo {
@@ -307,5 +423,147 @@ mod tests {
 
         assert!(import_with(&profile_controller("Breathing", Some(green)), &nodes).is_none());
         assert!(import_with(&profile_controller("Custom", Some(green)), &[]).is_none());
+    }
+
+    fn mode_named(name: &str) -> ModeInfo {
+        let modes = case_modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        modes[index].clone()
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = case_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Off",
+                "Breathing",
+                "Spectrum Cycle",
+                "Flashing",
+                "Double Flashing"
+            ]
+        );
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+    }
+
+    #[test]
+    fn custom_mode_reports() {
+        let mode = mode_named("Custom");
+        let mut settings = mode.defaults.clone();
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        settings.brightness = 5;
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports[0], [0x00, 0x01, 0xC8, 1, 2, 3, 0x08, 0x01, 0x00]);
+        // mode 1, brightness 5, normal speed 9
+        assert_eq!(
+            reports[1],
+            [0x00, 0x01, 0xC9, 0x01, 0x05, 0x09, 0x01, 0x08, 0x00]
+        );
+        assert_eq!(reports[2], ok_report());
+    }
+
+    #[test]
+    fn default_custom_matches_set_colors_path() {
+        let mode = mode_named("Custom");
+        let mut settings = mode.defaults.clone();
+        settings.colors = vec![Rgb::new(7, 8, 9)];
+
+        assert_eq!(
+            mode_reports(&mode, &settings),
+            reports(Rgb::new(7, 8, 9)).to_vec()
+        );
+    }
+
+    /// `set_colors` keeps no mode state: it always sends the colour, the
+    /// Custom mode and the "ok" report, so it replaces any effect.
+    /// `CaseDevice` wraps a hidraw node, so the report builders it uses are
+    /// tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(7, 8, 9);
+        let colour_path = reports(color);
+        assert_eq!(colour_path[0], color_report(color));
+        assert_eq!(colour_path[1][3], MODE_CUSTOM);
+        assert_eq!(colour_path[2], ok_report());
+
+        for mode in case_modes()
+            .iter()
+            .filter(|mode| mode.value != u32::from(MODE_CUSTOM))
+        {
+            let effect = mode_reports(mode, &mode.defaults);
+            assert_eq!(effect.len(), 3, "{}", mode.name);
+
+            // Off sends a Custom mode report of its own (black, slowest);
+            // every other effect selects another mode byte
+            if mode.value != u32::from(MODE_OFF) {
+                assert_ne!(effect[1][3], MODE_CUSTOM, "{}", mode.name);
+            }
+
+            assert_ne!(effect[1], colour_path[1], "{}", mode.name);
+        }
+    }
+
+    #[test]
+    fn off_mode_reports() {
+        let mode = mode_named("Off");
+        let reports = mode_reports(&mode, &mode.defaults);
+
+        assert_eq!(reports, super::reports(Rgb::BLACK).to_vec());
+        assert_eq!(reports[1][4], 0x0A);
+        assert_eq!(reports[1][5], 0x0A);
+    }
+
+    #[test]
+    fn breathing_uses_speed_and_full_brightness() {
+        let mode = mode_named("Breathing");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 7;
+        settings.colors = vec![Rgb::new(10, 20, 30)];
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports[0], [0x00, 0x01, 0xC8, 10, 20, 30, 0x08, 0x01, 0x00]);
+        assert_eq!(
+            reports[1],
+            [0x00, 0x01, 0xC9, 0x02, 0x09, 0x07, 0x01, 0x08, 0x00]
+        );
+        assert_eq!(reports.len(), 3);
+    }
+
+    #[test]
+    fn spectrum_cycle_sends_red_and_speed() {
+        let mode = mode_named("Spectrum Cycle");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 6;
+        let reports = mode_reports(&mode, &settings);
+
+        assert_eq!(reports[0], [0x00, 0x01, 0xC8, 0xFF, 0, 0, 0x08, 0x01, 0x00]);
+        assert_eq!(
+            reports[1],
+            [0x00, 0x01, 0xC9, 0x03, 0x09, 0x06, 0x01, 0x08, 0x00]
+        );
+    }
+
+    #[test]
+    fn flashing_scales_brightness_by_ten() {
+        for (name, value) in [("Flashing", 0x04), ("Double Flashing", 0x05)] {
+            let mode = mode_named(name);
+            let mut settings = mode.defaults.clone();
+            settings.speed = 8;
+            settings.brightness = 3;
+            settings.colors = vec![Rgb::new(4, 5, 6)];
+            let reports = mode_reports(&mode, &settings);
+
+            assert_eq!(reports[0], [0x00, 0x01, 0xC8, 4, 5, 6, 0x08, 0x01, 0x00]);
+            assert_eq!(
+                reports[1],
+                [0x00, 0x01, 0xC9, value, 30, 8, 0x01, 0x08, 0x00]
+            );
+        }
     }
 }

@@ -28,9 +28,25 @@
 //! Per zone with LEDs one 125-byte packet `4B <channel+1> 0E 00 00 G R B
 //! ...` (mode 0x0E "direct", colours in green, red, blue order), followed by
 //! 5 ms. OpenRGB also sends it for zones without LEDs; bootrgb does not.
-//! Nothing else is ever written: no effect modes, no speed settings.
 //! Resizing a zone only changes the count used for later writes (OpenRGB
 //! sends nothing for it either).
+//!
+//! # Lighting modes
+//!
+//! `modes()` lists OpenRGB's 12 modes (Direct, Fading, Rainbow Wave,
+//! Marquee, Cover Marquee, Alternating, Pulsing, Breathing, Alert,
+//! Candlelight, Wings, Wave). Direct is the colour path above and requires
+//! the entire device. OpenRGB also gives every zone the same list without
+//! Direct (`zone_modes()`). `set_mode` sends OpenRGB's `SetChannelEffect`
+//! to both channels (also to channels without LEDs, as OpenRGB does):
+//! without mode colours one packet, with up to eight mode colours one
+//! packet per colour with the colour index in the top three bits of byte
+//! 4, the colour repeated for 40 LEDs; each packet is followed by 5 ms.
+//! The direction bit (byte 3, bit 4) is set when the mode's direction is
+//! "left", which is also OpenRGB's value for modes without a direction.
+//! OpenRGB's per-LED colour choice of Breathing and Wave sends no per-LED
+//! colours either; the hardware effects are the only thing it writes. The
+//! Hue+ has no save command and no automatic-save modes.
 //!
 //! # Deviations
 //!
@@ -52,6 +68,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::serial::SerialPort;
 use crate::sysfs;
@@ -69,6 +86,22 @@ const CHANNELS: usize = 2;
 const MAX_LEDS: usize = 40;
 const PACKET_LEN: usize = 125;
 const MODE_DIRECT: u8 = 0x0E;
+const MODE_FADING: u8 = 0x01;
+const MODE_SPECTRUM: u8 = 0x02;
+const MODE_MARQUEE: u8 = 0x03;
+const MODE_COVER_MARQUEE: u8 = 0x04;
+const MODE_ALTERNATING: u8 = 0x05;
+const MODE_PULSING: u8 = 0x06;
+const MODE_BREATHING: u8 = 0x07;
+const MODE_ALERT: u8 = 0x08;
+const MODE_CANDLELIGHT: u8 = 0x09;
+const MODE_WINGS: u8 = 0x0C;
+const MODE_WAVE: u8 = 0x0D;
+const SPEED_SLOWEST: u32 = 0x00;
+const SPEED_NORMAL: u32 = 0x02;
+const SPEED_FASTEST: u32 = 0x04;
+/// LEDs per colour in an effect packet.
+const EFFECT_LEDS: usize = 40;
 const CMD_SET: u8 = 0x4B;
 const CMD_GET_CHANNEL: u8 = 0x8D;
 const REPLY_LEN: usize = 5;
@@ -188,6 +221,119 @@ fn direct_packet(zone: usize, colors: &[Rgb]) -> [u8; PACKET_LEN] {
     }
 
     packet
+}
+
+/// The direct-mode packets of `set_colors`: one per zone with LEDs, each
+/// switching its channel to the direct mode (0x0E), so every call ends an
+/// effect on the channels that carry LEDs.
+fn direct_packets(zones: &[ZoneInfo], colors: &[Rgb]) -> Vec<[u8; PACKET_LEN]> {
+    let mut offset = 0;
+    let mut packets = Vec::new();
+
+    for (zone, info) in zones.iter().enumerate() {
+        let leds = info.led_count;
+        let slice: Vec<Rgb> = (offset..offset + leds)
+            .map(|index| colors.get(index).copied().unwrap_or(Rgb::BLACK))
+            .collect();
+        offset += leds;
+
+        if leds > 0 {
+            packets.push(direct_packet(zone, &slice));
+        }
+    }
+
+    packets
+}
+
+/// The modes of the Hue+, in OpenRGB's order (Direct first).
+fn hue_modes() -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let two = [Rgb::BLACK; 2];
+    let one = [Rgb::BLACK; 1];
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT))
+            .with_per_led_colors()
+            .with_flags(ModeFlags::REQUIRES_ENTIRE_DEVICE),
+        speed(ModeInfo::new("Fading", u32::from(MODE_FADING))).with_mode_colors(1, 8, &two),
+        speed(ModeInfo::new("Rainbow Wave", u32::from(MODE_SPECTRUM)))
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right),
+        speed(ModeInfo::new("Marquee", u32::from(MODE_MARQUEE)))
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right)
+            .with_mode_colors(1, 1, &one),
+        speed(ModeInfo::new(
+            "Cover Marquee",
+            u32::from(MODE_COVER_MARQUEE),
+        ))
+        .with_directions(ModeFlags::DIRECTION_LR, Direction::Right)
+        .with_mode_colors(1, 8, &two),
+        speed(ModeInfo::new("Alternating", u32::from(MODE_ALTERNATING)))
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right)
+            .with_mode_colors(1, 2, &two),
+        speed(ModeInfo::new("Pulsing", u32::from(MODE_PULSING))).with_mode_colors(1, 8, &two),
+        speed(ModeInfo::new("Breathing", u32::from(MODE_BREATHING)))
+            .with_mode_colors(1, 8, &two)
+            .with_per_led_colors(),
+        ModeInfo::new("Alert", u32::from(MODE_ALERT)),
+        ModeInfo::new("Candlelight", u32::from(MODE_CANDLELIGHT)).with_mode_colors(1, 1, &one),
+        speed(ModeInfo::new("Wings", u32::from(MODE_WINGS))).with_mode_colors(1, 1, &one),
+        speed(ModeInfo::new("Wave", u32::from(MODE_WAVE))).with_per_led_colors(),
+    ]
+}
+
+/// The modes of one zone: OpenRGB adds every mode but Direct.
+fn zone_mode_list() -> Vec<ModeInfo> {
+    hue_modes().into_iter().skip(1).collect()
+}
+
+/// OpenRGB `SendPacket` for an effect: `4B <channel+1> <mode> <direction
+/// bit> <colour index << 5 | speed> <colour data>`.
+fn effect_packet(
+    channel: usize,
+    mode: u8,
+    left: bool,
+    color_index: u8,
+    speed: u8,
+    color_data: &[u8],
+) -> [u8; PACKET_LEN] {
+    let mut packet = [0u8; PACKET_LEN];
+    packet[0] = CMD_SET;
+    packet[1] = channel as u8 + 1;
+    packet[2] = mode;
+    packet[3] = if left { 1 << 4 } else { 0 };
+    packet[4] = (color_index << 5) | speed;
+    let length = color_data.len().min(PACKET_LEN - 5);
+    packet[5..5 + length].copy_from_slice(&color_data[..length]);
+    packet
+}
+
+/// The packets of OpenRGB `SetChannelEffect` for `mode` on `channel`.
+fn effect_packets(
+    channel: usize,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+) -> Vec<[u8; PACKET_LEN]> {
+    let value = mode.value as u8;
+    let speed = settings.speed as u8;
+    let left = settings.direction == Direction::Left;
+    let colors = &settings.colors;
+    let grb = |color: &Rgb| [color.g, color.r, color.b];
+
+    if colors.is_empty() {
+        vec![effect_packet(channel, value, left, 0, speed, &[])]
+    } else if colors.len() <= 8 {
+        colors
+            .iter()
+            .enumerate()
+            .map(|(index, color)| {
+                let data: Vec<u8> = (0..EFFECT_LEDS).flat_map(|_| grb(color)).collect();
+                effect_packet(channel, value, left, index as u8, speed, &data)
+            })
+            .collect()
+    } else {
+        let data: Vec<u8> = colors.iter().flat_map(grb).collect();
+        vec![effect_packet(channel, value, left, 0, speed, &data)]
+    }
 }
 
 /// The open port: raw writes through the core's serial type, reads through
@@ -362,20 +508,8 @@ impl Device for HuePlusDevice {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        let mut offset = 0;
-
-        for (zone, info) in self.info.zones.iter().enumerate() {
-            let leds = info.led_count;
-            let slice: Vec<Rgb> = (offset..offset + leds)
-                .map(|index| colors.get(index).copied().unwrap_or(Rgb::BLACK))
-                .collect();
-            offset += leds;
-
-            if leds == 0 {
-                continue;
-            }
-
-            self.link.write(&direct_packet(zone, &slice))?;
+        for packet in direct_packets(&self.info.zones, colors) {
+            self.link.write(&packet)?;
             thread::sleep(PACKET_PAUSE);
         }
 
@@ -392,11 +526,78 @@ impl Device for HuePlusDevice {
         self.info.zones[zone].led_count = leds;
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        hue_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = hue_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such mode"))?;
+
+        if mode.value == u32::from(MODE_DIRECT) {
+            return self.set_colors(colors);
+        }
+
+        for channel in 0..CHANNELS {
+            self.send_effect(channel, &mode, settings)?;
+        }
+
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone < CHANNELS {
+            zone_mode_list()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .zone_modes(zone)
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported("no such zone mode"))?;
+
+        self.send_effect(zone, &mode, settings)
+    }
+}
+
+impl HuePlusDevice {
+    fn send_effect(
+        &mut self,
+        channel: usize,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+    ) -> Result<(), Error> {
+        for packet in effect_packets(channel, mode, settings) {
+            self.link.write(&packet)?;
+            thread::sleep(PACKET_PAUSE);
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use crate::openrgb::OpenRgbZone;
 
     #[test]
@@ -461,6 +662,86 @@ mod tests {
 
         // Extra colours are ignored instead of overflowing the packet
         assert_eq!(direct_packet(0, &[Rgb::WHITE; 50]), full);
+    }
+
+    /// `set_colors` keeps no mode state: it sends the direct mode (0x0E) to
+    /// every channel with LEDs, so it ends a device-wide effect. `HuePlusDevice`
+    /// owns a serial port, so the packet builders it uses are tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let zones = build_info(
+            &Port {
+                node: "/dev/ttyACM0".into(),
+                usb: "1-2".into(),
+            },
+            &[3, 2],
+        )
+        .zones;
+        let colors = [Rgb::new(1, 2, 3); 5];
+        let packets = direct_packets(&zones, &colors);
+
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0][..3], [CMD_SET, 1, MODE_DIRECT]);
+        assert_eq!(packets[1][..3], [CMD_SET, 2, MODE_DIRECT]);
+        assert_eq!(packets[0], direct_packet(0, &colors[..3]));
+        assert_eq!(packets[1], direct_packet(1, &colors[3..]));
+
+        // Every effect the device mode starts runs on both channels in a mode
+        // other than the direct one
+        for mode in hue_modes().iter().skip(1) {
+            for channel in 0..CHANNELS {
+                let effect = effect_packets(channel, mode, &mode.defaults);
+
+                assert!(!effect.is_empty(), "{}", mode.name);
+                assert!(
+                    effect
+                        .iter()
+                        .all(|packet| packet[2] == mode.value as u8 && packet[2] != MODE_DIRECT),
+                    "{}",
+                    mode.name
+                );
+            }
+        }
+
+        // A channel without LEDs has nothing to show
+        let zones = build_info(
+            &Port {
+                node: "/dev/ttyACM0".into(),
+                usb: "1-2".into(),
+            },
+            &[0, 2],
+        )
+        .zones;
+        let packets = direct_packets(&zones, &colors[..2]);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], direct_packet(1, &colors[..2]));
+    }
+
+    /// A zone mode runs on one channel; `set_colors` sends that channel the
+    /// direct mode again.
+    #[test]
+    fn set_colors_after_zone_mode_ends_the_effect() {
+        let info = build_info(
+            &Port {
+                node: "/dev/ttyACM0".into(),
+                usb: "1-2".into(),
+            },
+            &[4, 4],
+        );
+        let colors = [Rgb::new(9, 8, 7); 8];
+        let packets = direct_packets(&info.zones, &colors);
+
+        for (zone, direct) in packets.iter().enumerate() {
+            for mode in zone_mode_list() {
+                // `set_zone_mode` goes through `effect_packets` for its channel
+                let effect = effect_packets(zone, &mode, &mode.defaults);
+                assert!(effect.iter().all(|packet| packet[1] == zone as u8 + 1));
+                assert_ne!(effect[0][2], MODE_DIRECT, "{}", mode.name);
+            }
+
+            assert_eq!(direct[1], zone as u8 + 1);
+            assert_eq!(direct[2], MODE_DIRECT);
+        }
     }
 
     #[test]
@@ -530,5 +811,129 @@ mod tests {
         let mut hid = profile_controller();
         hid.location = "HID: /dev/hidraw1".into();
         assert!(import_with(&hid, resolve).is_none());
+    }
+
+    fn mode_named(name: &str) -> ModeInfo {
+        let modes = hue_modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        modes[index].clone()
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let modes = hue_modes();
+        let zone = zone_mode_list();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert!(check_modes(&zone).is_empty(), "{:?}", check_modes(&zone));
+        assert_eq!(modes.len(), 12);
+        assert_eq!(zone.len(), 11);
+        assert_eq!(modes[0].name, "Direct");
+        assert!(modes[0].requires_entire_device());
+        assert_eq!(zone[0].name, "Fading");
+        assert!(zone.iter().all(|mode| mode.name != "Direct"));
+        assert_eq!(&modes[1..], &zone[..]);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn mode_values_and_defaults() {
+        let values: Vec<u32> = hue_modes().iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [0x0E, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0C, 0x0D]
+        );
+
+        let fading = mode_named("Fading");
+        assert_eq!(fading.defaults.colors.len(), 2);
+        assert_eq!((fading.colors_min, fading.colors_max), (1, 8));
+        assert_eq!(fading.defaults.speed, 2);
+
+        let breathing = mode_named("Breathing");
+        assert!(breathing.flags.contains(ModeFlags::PER_LED_COLOR));
+        assert_eq!(
+            breathing.defaults.color_mode,
+            crate::mode::ColorMode::ModeSpecific
+        );
+
+        let wave = mode_named("Wave");
+        assert_eq!(wave.defaults.color_mode, crate::mode::ColorMode::PerLed);
+        assert!(wave.defaults.colors.is_empty());
+
+        let wings = mode_named("Wings");
+        assert_eq!((wings.colors_min, wings.colors_max), (1, 1));
+    }
+
+    #[test]
+    fn rainbow_wave_sends_one_packet_without_colours() {
+        let mode = mode_named("Rainbow Wave");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 3;
+        settings.direction = Direction::Right;
+        let packets = effect_packets(1, &mode, &settings);
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0][..6], &[0x4B, 2, 0x02, 0x00, 0x03, 0x00]);
+        assert!(packets[0][5..].iter().all(|&byte| byte == 0));
+
+        settings.direction = Direction::Left;
+        let packets = effect_packets(0, &mode, &settings);
+        assert_eq!(&packets[0][..5], &[0x4B, 1, 0x02, 0x10, 0x03]);
+    }
+
+    #[test]
+    fn marquee_sends_colour_in_grb_order_for_40_leds() {
+        let mode = mode_named("Marquee");
+        let mut settings = mode.defaults.clone();
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        let packets = effect_packets(0, &mode, &settings);
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0][..8], &[0x4B, 1, 0x03, 0x00, 0x02, 2, 1, 3]);
+        assert_eq!(&packets[0][122..125], &[2, 1, 3]);
+    }
+
+    #[test]
+    fn multi_colour_modes_send_one_packet_per_colour() {
+        let mode = mode_named("Cover Marquee");
+        let mut settings = mode.defaults.clone();
+        settings.speed = 4;
+        settings.direction = Direction::Left;
+        settings.colors = vec![
+            Rgb::new(10, 20, 30),
+            Rgb::new(40, 50, 60),
+            Rgb::new(7, 8, 9),
+        ];
+        let packets = effect_packets(1, &mode, &settings);
+
+        assert_eq!(packets.len(), 3);
+        // Byte 4: colour index << 5 | speed; byte 3: direction bit
+        assert_eq!(&packets[0][..8], &[0x4B, 2, 0x04, 0x10, 0x04, 20, 10, 30]);
+        assert_eq!(&packets[1][..8], &[0x4B, 2, 0x04, 0x10, 0x24, 50, 40, 60]);
+        assert_eq!(&packets[2][..8], &[0x4B, 2, 0x04, 0x10, 0x44, 8, 7, 9]);
+    }
+
+    #[test]
+    fn modes_without_direction_use_openrgbs_left_default() {
+        let mode = mode_named("Fading");
+        let settings = mode.defaults.clone();
+        let packets = effect_packets(0, &mode, &settings);
+
+        assert_eq!(settings.direction, Direction::Left);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(&packets[0][..5], &[0x4B, 1, 0x01, 0x10, 0x02]);
+        assert_eq!(packets[1][4], 0x22);
+    }
+
+    #[test]
+    fn alert_and_wave_have_no_colours() {
+        for (name, value) in [("Alert", 0x08), ("Wave", 0x0D)] {
+            let mode = mode_named(name);
+            let packets = effect_packets(0, &mode, &mode.defaults);
+
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0][2], value);
+            assert!(packets[0][5..].iter().all(|&byte| byte == 0));
+        }
     }
 }

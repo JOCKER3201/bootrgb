@@ -13,7 +13,7 @@ use bootrgb_core::profiles;
 use bootrgb_core::{detect, drivers, openrgb, Config, DetectContext, Device, DeviceInfo};
 
 use crate::gui_state::{self, GuiState};
-use crate::model::{ApplyRequest, LiveOptions};
+use crate::model::{ApplyRequest, DeviceModes, LiveOptions};
 use crate::processes;
 
 /// Colour changes are collected this long and then sent together, so a
@@ -21,8 +21,9 @@ use crate::processes;
 pub const COALESCE: Duration = Duration::from_millis(100);
 
 /// The same for devices that store every write in flash or EEPROM
-/// ([`drivers::PERSISTENT_WRITE_DRIVERS`]): a dragged colour picker reaches
-/// them at most this often, and the last colour always arrives.
+/// ([`drivers::PERSISTENT_WRITE_DRIVERS`], and modes with
+/// [`bootrgb_core::ModeFlags::AUTOMATIC_SAVE`]): a dragged colour picker
+/// reaches them at most this often, and the last colour always arrives.
 pub const PERSISTENT_COALESCE: Duration = Duration::from_secs(2);
 
 pub enum Request {
@@ -75,6 +76,8 @@ pub struct Detection {
     pub led_names: Vec<Vec<Vec<String>>>,
     /// Per device, its options and whether another controller drives it.
     pub live: Vec<LiveOptions>,
+    /// Per device, its lighting modes and those of its zones.
+    pub modes: Vec<DeviceModes>,
     /// Devices or buses that could not be opened for lack of permission.
     pub permission_problems: Vec<String>,
     pub messages: Vec<String>,
@@ -91,8 +94,12 @@ pub enum Event {
     },
     Detecting,
     Detected(Detection),
+    /// A request reached the device; `warnings` are the mode parameters
+    /// that were clamped or ignored ([`config::mode_warnings`]).
     Applied {
         id: String,
+        name: String,
+        warnings: Vec<String>,
     },
     ApplyFailed {
         id: String,
@@ -255,7 +262,8 @@ impl Worker {
                     let persistent = self.devices.iter().any(|device| {
                         let info = device.info();
                         info.id == request.id
-                            && drivers::PERSISTENT_WRITE_DRIVERS.contains(&info.driver.as_str())
+                            && (drivers::PERSISTENT_WRITE_DRIVERS.contains(&info.driver.as_str())
+                                || saves_automatically(&**device, &request))
                     });
                     self.pending.push(request, Instant::now(), persistent);
 
@@ -383,6 +391,11 @@ impl Worker {
                 .map(|device| led_names(&**device))
                 .collect(),
             live: self.devices.iter().map(|device| live(&**device)).collect(),
+            modes: self
+                .devices
+                .iter()
+                .map(|device| device_modes(&**device))
+                .collect(),
             permission_problems,
             messages: ctx.messages().to_vec(),
         };
@@ -448,24 +461,65 @@ impl Worker {
 
     fn flush(&mut self) {
         for request in self.pending.take() {
-            let report = config::apply(&request.to_config(), &mut self.devices);
-
-            if let Some((_, error)) = report.failed.first() {
-                self.emit(Event::ApplyFailed {
+            match self.show(&request) {
+                Ok(warnings) => self.emit(Event::Applied {
                     id: request.id,
                     name: request.name,
-                    message: error.to_string(),
-                });
-            } else if !report.missing.is_empty() {
-                self.emit(Event::ApplyFailed {
+                    warnings,
+                }),
+                Err(message) => self.emit(Event::ApplyFailed {
                     id: request.id,
                     name: request.name,
-                    message: "the device is gone; detect again".into(),
-                });
-            } else {
-                self.emit(Event::Applied { id: request.id });
+                    message,
+                }),
             }
         }
+    }
+
+    /// Shows one request the way `bootrgb apply` shows an entry: the zone
+    /// sizes ([`config::resize_zones`]), then the modes and colours
+    /// ([`config::apply_modes`]), nothing while another controller drives
+    /// the LEDs. Returns the warnings, or the errors as one message.
+    fn show(&mut self, request: &ApplyRequest) -> Result<Vec<String>, String> {
+        let gone = || "the device is gone; detect again".to_string();
+        let entry = request.to_entry();
+        let device = self
+            .devices
+            .iter_mut()
+            .find(|device| device.info().id == request.id)
+            .ok_or_else(gone)?;
+
+        config::resize_zones(&mut **device, &entry.zone_sizes).map_err(|err| err.to_string())?;
+
+        if device.external_control().is_some() {
+            return Ok(Vec::new());
+        }
+
+        let report = config::apply_modes(&mut **device, &entry);
+
+        if report.errors.is_empty() {
+            Ok(report.warnings)
+        } else {
+            let errors: Vec<String> = report.errors.iter().map(ToString::to_string).collect();
+            Err(errors.join("; "))
+        }
+    }
+}
+
+/// Whether a mode of `request` makes `device` store every change itself
+/// ([`bootrgb_core::ModeFlags::AUTOMATIC_SAVE`], see [`config::saved_modes`]).
+fn saves_automatically(device: &dyn Device, request: &ApplyRequest) -> bool {
+    !config::saved_modes(device, &request.to_entry()).is_empty()
+}
+
+/// The modes of a device and of its zones (no I/O: drivers build them from
+/// tables and from what detection read).
+fn device_modes(device: &dyn Device) -> DeviceModes {
+    DeviceModes {
+        modes: device.modes(),
+        zones: (0..device.info().zones.len())
+            .map(|zone| device.zone_modes(zone))
+            .collect(),
     }
 }
 
@@ -576,7 +630,7 @@ fn import(path: &PathBuf) -> Result<(Config, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bootrgb_core::Rgb;
+    use bootrgb_core::{ModeChoice, ModeInfo, Rgb};
 
     fn request(id: &str, color: Rgb) -> ApplyRequest {
         ApplyRequest {
@@ -584,6 +638,8 @@ mod tests {
             name: id.into(),
             zone_sizes: Vec::new(),
             colors: vec![color],
+            mode: None,
+            zone_modes: Vec::new(),
         }
     }
 
@@ -708,5 +764,184 @@ mod tests {
         let events: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(matches!(events[0], Event::OpenRgbRunning(_)));
         assert!(matches!(&events[1], Event::ApplyFailed { id, .. } if id == "missing"));
+    }
+
+    /// A device that records what it is sent.
+    struct Recorder {
+        info: DeviceInfo,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Device for Recorder {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), bootrgb_core::Error> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("colors {}", colors.len()));
+            Ok(())
+        }
+
+        fn modes(&self) -> Vec<ModeInfo> {
+            vec![
+                ModeInfo::new("Direct", 0).with_per_led_colors(),
+                ModeInfo::new("Breathing", 2).with_speed(4, 0, 2),
+                ModeInfo::new("Cycle", 3)
+                    .with_flags(bootrgb_core::ModeFlags::REQUIRES_ENTIRE_DEVICE),
+                ModeInfo::new("Flash", 4).with_flags(bootrgb_core::ModeFlags::AUTOMATIC_SAVE),
+            ]
+        }
+
+        fn set_mode(
+            &mut self,
+            index: usize,
+            settings: &bootrgb_core::ModeSettings,
+            colors: &[Rgb],
+        ) -> Result<(), bootrgb_core::Error> {
+            self.log.lock().unwrap().push(format!(
+                "mode {index} speed {} leds {}",
+                settings.speed,
+                colors.len()
+            ));
+            Ok(())
+        }
+
+        fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+            if zone == 1 {
+                vec![ModeInfo::new("Static", 1).with_per_led_colors()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn set_zone_mode(
+            &mut self,
+            zone: usize,
+            index: usize,
+            _: &bootrgb_core::ModeSettings,
+            colors: &[Rgb],
+        ) -> Result<(), bootrgb_core::Error> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("zone {zone} mode {index} leds {}", colors.len()));
+            Ok(())
+        }
+    }
+
+    fn recorder() -> (
+        Box<dyn Device>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let device = Recorder {
+            info: DeviceInfo {
+                id: "hid:board".into(),
+                name: "Board".into(),
+                vendor: "Test".into(),
+                kind: bootrgb_core::DeviceKind::Motherboard,
+                location: "/dev/hidraw0".into(),
+                driver: "test".into(),
+                zones: vec![
+                    bootrgb_core::ZoneInfo::fixed("Logo", 1),
+                    bootrgb_core::ZoneInfo::fixed("Header", 3),
+                ],
+            },
+            log: log.clone(),
+        };
+        (Box::new(device), log)
+    }
+
+    fn mode_request(mode: Option<&str>, zone: Option<&str>) -> ApplyRequest {
+        ApplyRequest {
+            id: "hid:board".into(),
+            name: "Board".into(),
+            zone_sizes: Vec::new(),
+            colors: vec![Rgb::WHITE; 4],
+            mode: mode.map(|name| ModeChoice {
+                speed: Some(1),
+                ..ModeChoice::new(name)
+            }),
+            zone_modes: vec![None, zone.map(ModeChoice::new)],
+        }
+    }
+
+    #[test]
+    fn modes_go_through_set_mode() {
+        let (events, received) = async_channel::unbounded();
+        let mut worker = Worker::new(events);
+        let (device, log) = recorder();
+        worker.devices.push(device);
+        let take = || std::mem::take(&mut *log.lock().unwrap());
+
+        // Device mode with its settings, then the zone mode with its LEDs.
+        assert_eq!(
+            worker.show(&mode_request(Some("breathing"), Some("Static"))),
+            Ok(Vec::new())
+        );
+        assert_eq!(take(), ["mode 1 speed 1 leds 4", "zone 1 mode 0 leds 3"]);
+
+        // A mode that covers the whole device skips the zone modes; a
+        // parameter the mode does not have is a warning.
+        assert_eq!(
+            worker.show(&mode_request(Some("Cycle"), Some("Static"))),
+            Ok(vec!["mode: `Cycle` has no speed".to_string()])
+        );
+        assert_eq!(take(), ["mode 2 speed 0 leds 4"]);
+
+        // Without a device mode the colours go out as before.
+        assert_eq!(
+            worker.show(&mode_request(None, Some("Static"))),
+            Ok(Vec::new())
+        );
+        assert_eq!(take(), ["colors 4", "zone 1 mode 0 leds 3"]);
+        assert_eq!(worker.show(&mode_request(None, None)), Ok(Vec::new()));
+        assert_eq!(take(), ["colors 4"]);
+
+        // Unknown names are reported and the colours shown, like `bootrgb
+        // apply` does; the zone modes still run.
+        let error = worker
+            .show(&mode_request(Some("Rainbow"), Some("Static")))
+            .unwrap_err();
+        assert!(error.contains("Rainbow"), "{error}");
+        assert_eq!(take(), ["colors 4", "zone 1 mode 0 leds 3"]);
+
+        // An entry with a mode and no colours: the mode with white LEDs,
+        // no plain colours.
+        let mut bare = mode_request(Some("Breathing"), None);
+        bare.colors.clear();
+        assert_eq!(worker.show(&bare), Ok(Vec::new()));
+        assert_eq!(take(), ["mode 1 speed 1 leds 4"]);
+
+        // Zone sizes go through the core as well.
+        let gone = ApplyRequest {
+            id: "hid:other".into(),
+            ..mode_request(None, None)
+        };
+        assert!(worker.show(&gone).unwrap_err().contains("gone"));
+
+        // Self-saving modes slow the writes down like persistent drivers.
+        let device = &*worker.devices[0];
+        assert!(saves_automatically(
+            device,
+            &mode_request(Some("Flash"), None)
+        ));
+        assert!(!saves_automatically(
+            device,
+            &mode_request(Some("Breathing"), None)
+        ));
+        assert!(!saves_automatically(
+            device,
+            &mode_request(None, Some("Static"))
+        ));
+
+        let modes = device_modes(device);
+        assert_eq!(modes.modes.len(), 4);
+        assert_eq!(modes.zones.len(), 2);
+        assert!(modes.zones[0].is_empty());
+        drop(received);
     }
 }

@@ -25,7 +25,8 @@
 //! Pocket Reform's trackball buttons) are LEDs too, because every position
 //! has a colour in the report; their names are empty or the button names
 //! OpenRGB uses. The keyboard has no hardware effects and no direct-mode
-//! switch, so the one OpenRGB mode (`Direct`) is the only one.
+//! switch, so the one OpenRGB mode (`Direct`, per-LED colours, no
+//! parameters) is the only one; `DeviceUpdateMode` is empty there.
 //!
 //! Never sent: anything else; the keyboard firmware needs no commit.
 
@@ -37,6 +38,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "mnt_reform";
@@ -309,6 +311,30 @@ impl Device for MntKeyboard {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![direct_mode()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no lighting mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// OpenRGB's only mode, `Direct` (its value is never set in OpenRGB, so 0; `DeviceUpdateMode` is empty).
+fn direct_mode() -> ModeInfo {
+    ModeInfo::new("Direct", 0).with_per_led_colors()
 }
 
 /// The model a hidraw node belongs to, using the exact OpenRGB match:
@@ -415,6 +441,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
@@ -511,5 +538,38 @@ mod tests {
         }
 
         assert!(keyboard.set_colors(&colors[..10]).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_for_both_models() {
+        for model in &MODELS {
+            let reference = Recorder::default();
+            let recorder = Recorder::default();
+            let make = |recorder: &Recorder| MntKeyboard {
+                info: device_info(model, "hid:test".into(), String::new()),
+                columns: model.columns,
+                sink: Box::new(recorder.clone()),
+            };
+            let colors: Vec<Rgb> = (0..model.led_count())
+                .map(|index| Rgb::new(index as u8, 7, 9))
+                .collect();
+            make(&reference).set_colors(&colors).unwrap();
+
+            let mut keyboard = make(&recorder);
+            let modes = keyboard.modes();
+
+            assert!(check_modes(&modes).is_empty(), "{}", model.name);
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0);
+            assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+            let settings = modes[0].settings(&ModeChoice::new("Direct"));
+            keyboard.set_mode(0, &settings, &colors).unwrap();
+
+            assert_eq!(*recorder.0.lock().unwrap(), *reference.0.lock().unwrap());
+            assert!(keyboard.set_mode(1, &settings, &colors).is_err());
+        }
     }
 }

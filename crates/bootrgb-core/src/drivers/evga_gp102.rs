@@ -35,6 +35,12 @@
 //! on this controller (OpenRGB's `SaveSettings` is an empty stub) and none
 //! is sent.
 //!
+//! Modes (OpenRGB's two, in its order): "Off" (value 0) and "Direct"
+//! (value 1, per-LED colour). `set_mode` ports `DeviceUpdateMode`: it
+//! writes the mode value to register 0x0C of every zone controller, Off
+//! 0x00; Direct does what `set_colors` does (mode 0x01 and the colours).
+//! Neither mode has a speed, brightness or direction.
+//!
 //! Differences from OpenRGB: the device id uses address 0x00 (the address
 //! OpenRGB registers) so it does not change when a zone controller fails to
 //! answer once; the mode register read at start-up (only used to preselect
@@ -47,6 +53,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
@@ -62,6 +69,8 @@ const REG_VALID: u8 = 0x04;
 const REG_MODE: u8 = 0x0C;
 const REG_CMD: u8 = 0x0E;
 
+/// OpenRGB `EVGA_GP102_MODE_OFF`.
+const MODE_OFF: u8 = 0x00;
 /// OpenRGB `EVGA_GP102_MODE_CUSTOM`.
 const MODE_CUSTOM: u8 = 0x01;
 
@@ -223,7 +232,7 @@ enum Handshake {
 }
 
 /// OpenRGB `SetMode` for one zone controller.
-fn set_mode(port: &mut dyn Port, zone: &ZoneDef, mode: u8) -> io::Result<()> {
+fn write_mode(port: &mut dyn Port, zone: &ZoneDef, mode: u8) -> io::Result<()> {
     port.write(zone.address, REG_MODE, mode)
 }
 
@@ -256,7 +265,7 @@ fn set_color(port: &mut dyn Port, zone: &ZoneDef, color: Rgb) -> io::Result<Hand
 /// Direct mode on every zone controller, then one colour per zone.
 fn apply_colors(port: &mut dyn Port, zones: &[ZoneDef], colors: &[Rgb]) -> Result<(), Error> {
     for zone in zones {
-        set_mode(port, zone, MODE_CUSTOM)
+        write_mode(port, zone, MODE_CUSTOM)
             .map_err(|err| Error::io(format!("setting the mode of the {} zone", zone.name), err))?;
     }
 
@@ -271,6 +280,43 @@ fn apply_colors(port: &mut dyn Port, zones: &[ZoneDef], colors: &[Rgb]) -> Resul
                 zone.name, zone.address
             )));
         }
+    }
+
+    Ok(())
+}
+
+/// OpenRGB's mode list (`RGBController_EVGAGP102`).
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        ModeInfo::new("Direct", u32::from(MODE_CUSTOM)).with_per_led_colors(),
+    ]
+}
+
+/// OpenRGB `DeviceUpdateMode` for the mode `index` of [`mode_list`]: the
+/// mode register of every zone controller. Direct is the colour path.
+fn apply_mode(
+    port: &mut dyn Port,
+    zones: &[ZoneDef],
+    index: usize,
+    colors: &[Rgb],
+) -> Result<(), Error> {
+    let modes = mode_list();
+    let mode = modes
+        .get(index)
+        .ok_or_else(|| Error::unsupported(format!("no mode number {index}")))?;
+
+    if mode.value == u32::from(MODE_CUSTOM) {
+        return apply_colors(port, zones, colors);
+    }
+
+    for zone in zones {
+        write_mode(port, zone, mode.value as u8).map_err(|err| {
+            Error::io(
+                format!("setting the {} mode of the {} zone", mode.name, zone.name),
+                err,
+            )
+        })?;
     }
 
     Ok(())
@@ -420,11 +466,35 @@ impl Device for EvgaGpu {
         let mut bus = smbus::lock(&self.bus);
         apply_colors(&mut *bus, &self.zones, colors)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if colors.len() != self.zones.len() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.zones.len(),
+                colors.len()
+            )));
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        apply_mode(&mut *bus, &self.zones, index, colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb;
     use std::collections::HashMap;
 
@@ -634,5 +704,85 @@ mod tests {
             vec![Rgb::new(0, 255, 0), Rgb::new(255, 0, 0)]
         );
         assert_eq!(result.skipped.len(), 1);
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].name.as_str(), modes[0].value), ("Off", 0));
+        assert_eq!((modes[1].name.as_str(), modes[1].value), ("Direct", 1));
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::PerLed);
+        assert!(modes.iter().all(|mode| !mode.has_speed()
+            && !mode.has_brightness()
+            && !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn off_writes_only_the_mode_register_of_every_zone() {
+        let zones = [ZONES[0], ZONES[1]];
+        let mut fake = Fake::default();
+
+        apply_mode(&mut fake, &zones, 0, &[Rgb::WHITE, Rgb::WHITE]).unwrap();
+
+        assert_eq!(fake.writes, [(0x4A, REG_MODE, 0), (0x2A, REG_MODE, 0)]);
+    }
+
+    #[test]
+    fn direct_is_the_colour_path() {
+        let zones = [ZONES[0], ZONES[2]];
+        let colors = [Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)];
+        let script = |fake: Fake| {
+            fake.answer(0x4A, REG_CMD, &[0x03, 0x00])
+                .answer(0x4F, REG_CMD, &[0x03, 0x00])
+        };
+
+        let mut expected = script(Fake::default());
+        apply_colors(&mut expected, &zones, &colors).unwrap();
+
+        let mut fake = script(Fake::default());
+        apply_mode(&mut fake, &zones, 1, &colors).unwrap();
+
+        assert_eq!(fake.writes, expected.writes);
+        assert_eq!(fake.writes[0], (0x4A, REG_MODE, 1));
+    }
+
+    /// The colour path keeps no state: after Off, `apply_colors` writes the
+    /// custom mode to every zone controller again, then the colours, exactly
+    /// as on a fresh card.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let zones = [ZONES[0], ZONES[1]];
+        let colors = [Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)];
+        let script = |fake: Fake| {
+            fake.answer(0x4A, REG_CMD, &[0x03, 0x00])
+                .answer(0x2A, REG_CMD, &[0xE9, 0xE0])
+        };
+
+        let mut fresh = script(Fake::default());
+        apply_colors(&mut fresh, &zones, &colors).unwrap();
+        assert_eq!(fresh.writes[0], (0x4A, REG_MODE, MODE_CUSTOM));
+        assert_eq!(fresh.writes[1], (0x2A, REG_MODE, MODE_CUSTOM));
+
+        let mut fake = script(Fake::default());
+        apply_mode(&mut fake, &zones, 0, &colors).unwrap();
+        let before = fake.writes.len();
+        apply_colors(&mut fake, &zones, &colors).unwrap();
+
+        assert_eq!(
+            fake.writes[..before],
+            [(0x4A, REG_MODE, 0), (0x2A, REG_MODE, 0)]
+        );
+        assert_eq!(fake.writes[before..], fresh.writes[..]);
+    }
+
+    #[test]
+    fn unknown_mode_is_unsupported() {
+        let mut fake = Fake::default();
+        assert!(apply_mode(&mut fake, &[ZONES[0]], 2, &[Rgb::WHITE]).is_err());
+        assert!(fake.writes.is_empty());
     }
 }

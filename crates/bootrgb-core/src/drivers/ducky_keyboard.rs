@@ -19,6 +19,11 @@
 //! (OpenRGB's empty names for matrix holes are called "Unused"). Colours are
 //! sent as plain R, G, B bytes, one triple per LED. Nothing is ever saved
 //! to the keyboard.
+//!
+//! Lighting modes: OpenRGB's controller has the single mode "Direct" (value
+//! 0xFFFF, per-LED colours) and an empty `DeviceUpdateMode()`, so
+//! [`Device::modes`] lists just that one and selecting it uploads the
+//! colours exactly like [`Device::set_colors`].
 
 use std::io;
 use std::thread;
@@ -29,6 +34,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DUCKY_VID: u16 = 0x04D9;
@@ -39,6 +45,8 @@ const REPORT_LEN: usize = 65;
 /// OpenRGB's colour buffer: 155 LEDs of 3 bytes.
 const COLOR_BUFFER_LEN: usize = 155 * 3;
 const PACKET_DELAY: Duration = Duration::from_millis(2);
+/// Value of OpenRGB's "Direct" mode.
+const MODE_DIRECT: u32 = 0xFFFF;
 
 /// One keyboard the OpenRGB detector registers.
 #[derive(Debug, PartialEq, Eq)]
@@ -419,6 +427,27 @@ impl Device for Keyboard {
 
         Ok(())
     }
+
+    /// OpenRGB: "Direct" only.
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match direct_modes().get(index) {
+            Some(_) => self.set_colors(colors),
+            None => Err(Error::unsupported("no such mode")),
+        }
+    }
+}
+
+fn direct_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
 }
 
 #[cfg(test)]
@@ -568,6 +597,47 @@ mod tests {
         // 324 colour bytes, then padding
         assert_eq!(sent[2][0x19..0x1C], [255, 255, 255]);
         assert_eq!(sent[9][0x05..], [0; 60]);
+    }
+
+    fn keyboard(recorder: &Recorder) -> Keyboard {
+        Keyboard {
+            info: DeviceInfo {
+                id: "hid:04d9:0356:x".into(),
+                name: MODELS[1].name.into(),
+                vendor: "Ducky".into(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: "ducky_keyboard".into(),
+                zones: vec![ZoneInfo::fixed("Keyboard", 108)],
+            },
+            io: Box::new(recorder.clone()),
+            initialized: false,
+        }
+    }
+
+    #[test]
+    fn modes_are_direct_only() {
+        let recorder = Recorder::default();
+        let mut keyboard = keyboard(&recorder);
+        let modes = keyboard.modes();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].flags.bits(), 1 << 5);
+        assert_eq!(modes[0].defaults.color_mode, crate::mode::ColorMode::PerLed);
+        assert!(keyboard.zone_modes(0).is_empty());
+
+        // Direct does what set_colors does: direct-mode packet, then 10 reports
+        let colors = vec![Rgb::new(1, 2, 3); 108];
+        keyboard.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        assert!(keyboard.set_mode(1, &modes[0].defaults, &colors).is_err());
+
+        let sent = recorder.0.lock().unwrap();
+        assert_eq!(sent.len(), 1 + 10);
+        assert_eq!(sent[0][1..3], [0x41, 0x01]);
+        assert_eq!(sent[2][0x19..0x1C], [1, 2, 3]);
     }
 
     #[test]

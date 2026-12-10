@@ -22,6 +22,13 @@
 //! order; [`LED_ORDER`] is OpenRGB's table. The keypad's matrix is not
 //! modelled, only the LED names ([`led_names`]).
 //!
+//! # Modes
+//!
+//! OpenRGB implements "Direct" only (value 0, per-LED colours): the
+//! keypad's onboard effects are not handled, and `DeviceUpdateMode` is
+//! empty. The keypad's own hue-shift effect is what it falls back to when
+//! the host goes quiet, not a mode OpenRGB offers.
+//!
 //! # Writing colours
 //!
 //! 1. once: feature report `0E 00 01 00 00` (enter host-controlled mode,
@@ -48,6 +55,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x10F5;
@@ -360,6 +368,27 @@ impl Device for Kp7 {
         self.start_keepalive();
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
+    }
+}
+
+/// OpenRGB's only mode, "Direct".
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 impl Drop for Kp7 {
@@ -375,6 +404,7 @@ impl Drop for Kp7 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
 
     #[test]
     fn led_order_is_a_permutation() {
@@ -441,5 +471,16 @@ mod tests {
         info.interface_number = Some(4);
         info.product_id = 0x503E;
         assert!(!is_supported(&info));
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
     }
 }

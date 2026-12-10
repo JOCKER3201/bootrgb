@@ -34,6 +34,9 @@
 //!   65-byte output report `00 0d 00 02 00` that OpenRGB sends after every
 //!   update.
 //!
+//! Lighting modes: OpenRGB offers the single mode `Direct` (per-LED
+//! colours, value 0) for every device here; `set_mode` is `set_colors`.
+//!
 //! Detection only opens the nodes and sends nothing. The nodes of product
 //! id 0x1122 are matched on any interface, like OpenRGB; a second node of
 //! the same device gets the id suffix `#2`.
@@ -46,6 +49,7 @@ use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::dmi::DmiInfo;
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::sysfs;
 
@@ -67,6 +71,10 @@ const KLC_PACKET_ID: u8 = 0x66;
 const ALC_PACKET_ID: u8 = 0x06;
 const LIGHTBAR_LEDS_PER_PACKET: usize = 30;
 const LIGHTBAR_COMMIT_LEN: usize = 65;
+
+/// The only mode of `RGBController_MSILaptop`: `Direct`, value 0 (never set
+/// by OpenRGB, so the `mode` default).
+const MODE_DIRECT: u32 = 0;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(MsiLaptop)]
@@ -412,6 +420,22 @@ impl<T: Output> Device for MsiDevice<T> {
 
         result.map_err(|err| Error::io("MSI laptop RGB write", err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported("no such mode")),
+        }
+    }
 }
 
 /// Nodes of ours with their ids; a second node of the same device gets
@@ -541,6 +565,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::BUS_USB;
+    use crate::mode::{check_modes, ColorMode};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -794,6 +819,53 @@ mod tests {
         keyboard.set_colors(&[Rgb::new(9, 9, 9); 102]).unwrap();
         assert_eq!(log.lock().unwrap().len(), 1);
         assert_eq!(log.lock().unwrap()[0].1.len(), PACKET_SIZE);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let node = node("/dev/hidraw1", 0x1122, None);
+        let recorder = Recorder::default();
+        let log = Arc::clone(&recorder.log);
+        let mut keyboard = build_device(
+            recorder,
+            &node,
+            Kind::Klc,
+            "MSI Laptop Keyboard",
+            "kb".into(),
+            Lightbar::RaiderA18,
+        );
+        let modes = keyboard.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
+
+        let colors = [Rgb::new(1, 2, 3); 102];
+        keyboard.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            log.lock().unwrap()[0].1,
+            slots_packet(Kind::Klc, &keyboard.leds, &colors).to_vec()
+        );
+        assert!(keyboard.set_mode(1, &modes[0].defaults, &colors).is_err());
+
+        for (kind, lightbar) in [
+            (Kind::Alc, Lightbar::RaiderA18),
+            (Kind::KlcLightbar, Lightbar::Ge68hx),
+        ] {
+            let device = build_device(
+                Recorder::default(),
+                &node,
+                kind,
+                "lightbar",
+                "lb".into(),
+                lightbar,
+            );
+            assert!(check_modes(&device.modes()).is_empty());
+            assert_eq!(device.modes().len(), 1);
+        }
     }
 
     #[test]

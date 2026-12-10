@@ -48,7 +48,8 @@
 //! A device has four RGB LEDs. `set_colors` writes red, green and blue of
 //! LED `n` to registers `0x10 + 3n`, `0x11 + 3n` and `0x12 + 3n` and then
 //! `1` to register `0x0C` (latch), as one 65 byte burst. OpenRGB's
-//! "Direct" mode is the only mode, so nothing is ever stored.
+//! "Direct" mode (value 0, per-LED colours, no parameters) is the only mode,
+//! and `set_mode` sends the same burst; nothing is ever stored.
 //!
 //! # Differences from OpenRGB
 //!
@@ -91,6 +92,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "fanbus";
@@ -116,6 +118,11 @@ const TERMINATOR: u8 = 0xFF;
 const REG_ID: u8 = 0x00;
 const REG_LATCH: u8 = 0x0C;
 const REG_FIRST_COLOR: u8 = 0x10;
+
+/// The `RGBController_FanBus` constructor: "Direct" only.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
 
 /// The LED names OpenRGB gives the four LEDs.
 pub const LED_NAMES: [&str; LED_COUNT] = ["LED 0", "LED 1", "LED 2", "LED 3"];
@@ -433,6 +440,26 @@ impl<P: Port> Device for FanBusDevice<P> {
             .send(&frame)
             .map_err(|err| Error::io(format!("{}: write failed", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= mode_list().len() {
+            return Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        }
+
+        self.set_colors(colors)
+    }
 }
 
 fn device_id(port: &str, address: u8) -> String {
@@ -559,6 +586,7 @@ mod tests {
 
     use super::*;
     use crate::dmi::DmiInfo;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
 
     /// A bus with devices at some addresses, seen through a serial line.
@@ -705,6 +733,36 @@ mod tests {
         assert_eq!(&frame[60..], &[0, 0x0C, 0x22, 1, 0xFF]);
         // 65 bytes at 38400 baud take about 17 ms
         assert_eq!(*model.pauses.last().unwrap(), Duration::from_micros(16927));
+    }
+
+    #[test]
+    fn the_only_mode_is_direct_and_sends_the_colour_burst() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].has_speed() && !modes[0].has_brightness());
+
+        let model = model(false, &[0x21]);
+        let mut ctx = context();
+        let mut devices = probe_port(&mut ctx, "/dev/ttyUSB0", SharedModel(Arc::clone(&model)));
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        let before = model.lock().unwrap().writes.len();
+
+        devices[0]
+            .set_mode(0, &settings, &[Rgb::new(9, 8, 7); 4])
+            .unwrap();
+        assert!(devices[0].set_mode(1, &settings, &[Rgb::BLACK; 4]).is_err());
+
+        let model = model.lock().unwrap();
+        assert_eq!(model.writes.len(), before + 1);
+        assert_eq!(
+            model.writes[before],
+            color_frame(0x21, &[Rgb::new(9, 8, 7); 4])
+        );
     }
 
     #[test]

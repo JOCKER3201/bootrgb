@@ -33,6 +33,18 @@
 //! the red/green swap header back (and writes zeros when it enters Direct
 //! mode); this port never writes that header, see the differences below.
 //!
+//! Modes (OpenRGB `RGBController_PolychromeUSB`, 16 entries, no zone
+//! modes): `set_mode` sends what `DeviceUpdateMode` sends after its swap
+//! header write, one set-zone packet per zone that has LEDs with the mode
+//! value, the mode's speed (as the raw speed byte, 0xFF slowest to 0x00
+//! fastest) and the zone's first LED colour. "Direct" does what
+//! `set_colors` does. The firmware picks the colour of the mode from that
+//! first LED, so every mode takes the device's per-LED colours. OpenRGB's
+//! "Music" entry reuses the "Random" mode object (a copy and paste slip in
+//! its constructor): it carries Random's value 0x05, speed range and speed
+//! but only the brightness flag. It is ported as it is. OpenRGB sets
+//! `MODE_FLAG_AUTOMATIC_SAVE` on none of the modes, so none is set here.
+//!
 //! `set_colors` shows the colours in OpenRGB's Direct mode: one set-zone
 //! packet with mode 0x0F per zone that has LEDs (colour: the zone's first
 //! LED), then the direct stream. The firmware may store zone writes itself
@@ -75,6 +87,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const ASROCK_VID: u16 = 0x26CE;
@@ -96,7 +109,26 @@ const CFG_AVAILABLE: u8 = 0x01;
 const CFG_LED_COUNT: u8 = 0x02;
 const CFG_RGSWAP: u8 = 0x03;
 
+const MODE_OFF: u32 = 0x00;
+const MODE_STATIC: u32 = 0x01;
+const MODE_BREATHING: u32 = 0x02;
+const MODE_STROBE: u32 = 0x03;
+const MODE_SPECTRUM_CYCLE: u32 = 0x04;
+const MODE_RANDOM: u32 = 0x05;
+const MODE_WAVE: u32 = 0x07;
+const MODE_SPRING: u32 = 0x08;
+const MODE_STACK: u32 = 0x09;
+const MODE_CRAM: u32 = 0x0A;
+const MODE_SCAN: u32 = 0x0B;
+const MODE_NEON: u32 = 0x0C;
+const MODE_WATER: u32 = 0x0D;
+const MODE_RAINBOW: u32 = 0x0E;
 const MODE_DIRECT: u8 = 0x0F;
+/// OpenRGB `POLYCHROME_USB_SPEED_MIN` (slowest), `_MAX` (fastest) and
+/// `_DEFAULT`.
+const SPEED_SLOWEST: u32 = 0xFF;
+const SPEED_FASTEST: u32 = 0x00;
+const SPEED_DEFAULT: u32 = 0xE0;
 const CHUNK_FIRST: u8 = 0xE3;
 const CHUNK_NEXT: u8 = 0xE4;
 
@@ -200,6 +232,39 @@ fn zone_layouts(tables: &ConfigTables) -> Vec<ZoneLayout> {
             }
         })
         .collect()
+}
+
+/// OpenRGB's `modes` list, in constructor order.
+fn polychrome_modes() -> Vec<ModeInfo> {
+    let moving = |name: &str, value: u32| {
+        ModeInfo::new(name, value).with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_DEFAULT)
+    };
+
+    // OpenRGB reuses its `Random` object for "Music": Random's value and
+    // speed settings, the brightness flag only (range 0..0).
+    let mut music = ModeInfo::new("Music", MODE_RANDOM).with_brightness(0, 0, 0);
+    music.speed_min = SPEED_SLOWEST;
+    music.speed_max = SPEED_FASTEST;
+    music.defaults.speed = SPEED_DEFAULT;
+
+    vec![
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Static", MODE_STATIC).with_per_led_colors(),
+        moving("Breathing", MODE_BREATHING).with_per_led_colors(),
+        moving("Strobe", MODE_STROBE).with_per_led_colors(),
+        moving("Spectrum Cycle", MODE_SPECTRUM_CYCLE),
+        moving("Random", MODE_RANDOM),
+        music,
+        moving("Wave", MODE_WAVE),
+        moving("Spring", MODE_SPRING),
+        moving("Stack", MODE_STACK),
+        moving("Cram", MODE_CRAM),
+        moving("Scan", MODE_SCAN),
+        ModeInfo::new("Neon", MODE_NEON),
+        moving("Water", MODE_WATER),
+        moving("Rainbow", MODE_RAINBOW),
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+    ]
 }
 
 fn read_header_packet(cfg: u8) -> [u8; PACKET_LEN] {
@@ -545,6 +610,53 @@ impl<P: Port + Send> Device for PolychromeDevice<P> {
         Ok(())
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        polychrome_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = polychrome_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+
+        if mode.value == u32::from(MODE_DIRECT) {
+            return self.set_colors(colors);
+        }
+
+        let total = self.info.led_count();
+
+        if colors.len() < total {
+            return Err(Error::config(format!(
+                "{}: expected {total} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        // OpenRGB's DeviceUpdateMode (minus the swap header write): one
+        // set-zone packet per zone that has LEDs
+        let mut offset = 0;
+
+        for zone in &self.zones {
+            if zone.num_leds > 0 {
+                let packet =
+                    zone_packet(zone, mode.value as u8, settings.speed as u8, colors[offset]);
+                exchange(&mut self.port, &packet, WRITE_TIMEOUT)
+                    .map_err(|err| self.write_error(err))?;
+            }
+
+            offset += zone.num_leds;
+        }
+
+        Ok(())
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         let name = self.info.name.clone();
         let layout = self
@@ -598,6 +710,7 @@ impl<P: Port + Send> Device for PolychromeDevice<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{ColorMode, ModeFlags};
     use std::collections::VecDeque;
     use std::path::PathBuf;
 
@@ -937,6 +1050,204 @@ mod tests {
         assert!(device.resize_zone(2, 101).is_err());
         assert!(device.resize_zone(2, 30).is_err());
         assert!(device.resize_zone(9, 1).is_err());
+        assert!(device.port.sent.is_empty());
+    }
+
+    fn mode_index(device: &PolychromeDevice<FakePort>, name: &str) -> usize {
+        crate::mode::find_mode(&device.modes(), name).unwrap()
+    }
+
+    fn settings_of(device: &PolychromeDevice<FakePort>, name: &str) -> ModeSettings {
+        let mode = &device.modes()[mode_index(device, name)];
+        mode.settings(&crate::mode::ModeChoice::new(name))
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let device = fake_device();
+        let modes = device.modes();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Off",
+                "Static",
+                "Breathing",
+                "Strobe",
+                "Spectrum Cycle",
+                "Random",
+                "Music",
+                "Wave",
+                "Spring",
+                "Stack",
+                "Cram",
+                "Scan",
+                "Neon",
+                "Water",
+                "Rainbow",
+                "Direct"
+            ]
+        );
+
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [0, 1, 2, 3, 4, 5, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+
+        let strobe = &modes[3];
+        assert_eq!(
+            (strobe.speed_min, strobe.speed_max, strobe.defaults.speed),
+            (0xFF, 0x00, 0xE0)
+        );
+        assert_eq!(strobe.defaults.color_mode, ColorMode::PerLed);
+        assert!(strobe.has_speed() && !strobe.has_brightness());
+
+        // OpenRGB's "Music" is a renamed copy of its Random object
+        let music = &modes[6];
+        assert!(music.has_brightness() && !music.has_speed());
+        assert_eq!(music.defaults.speed, 0xE0);
+        assert_eq!(music.defaults.color_mode, ColorMode::None);
+
+        assert!(modes[0].flags == ModeFlags::NONE);
+        assert!(modes[12].flags == ModeFlags::NONE);
+        assert_eq!(modes[15].flags, ModeFlags::PER_LED_COLOR);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn set_mode_sends_one_packet_per_zone() {
+        let mut device = fake_device();
+        let colors: Vec<Rgb> = (0..46).map(|i| Rgb::new(i, 100, 200)).collect();
+        let strobe = mode_index(&device, "Strobe");
+        let settings = ModeSettings {
+            speed: 0x40,
+            ..settings_of(&device, "Strobe")
+        };
+
+        device.set_mode(strobe, &settings, &colors).unwrap();
+
+        let sent = &device.port.sent;
+        // Five zones, no stream
+        assert_eq!(sent.len(), 5);
+        assert!(sent.iter().all(|packet| packet.len() == PACKET_LEN));
+        assert_eq!(
+            &sent[0][..11],
+            [0x00, 0x10, 0x00, 0x00, 0x03, 100, 0, 200, 0x40, 0xFF, 0x00]
+        );
+        assert_eq!(&sent[1][3..9], [0x01, 0x03, 100, 1, 200, 0x40]);
+        assert_eq!(&sent[2][3..9], [0x02, 0x03, 100, 2, 200, 0x40]);
+        // The PCH has its swap bit set: red, green
+        assert_eq!(&sent[3][3..9], [0x04, 0x03, 34, 100, 200, 0x40]);
+        assert_eq!(&sent[4][3..9], [0x07, 0x03, 100, 36, 200, 0x40]);
+    }
+
+    #[test]
+    fn set_mode_without_parameters_sends_initial_speed() {
+        let mut device = fake_device();
+        let colors = vec![Rgb::new(1, 2, 3); 46];
+
+        // Off has no speed: the byte is OpenRGB's initial 0
+        let off = mode_index(&device, "Off");
+        device
+            .set_mode(off, &settings_of(&device, "Off"), &colors)
+            .unwrap();
+        assert!(device
+            .port
+            .sent
+            .iter()
+            .all(|packet| packet[4] == 0 && packet[8] == 0));
+        device.port.sent.clear();
+
+        // Music carries Random's value and speed 0xE0 although it has no
+        // speed parameter
+        let music = mode_index(&device, "Music");
+        device
+            .set_mode(music, &settings_of(&device, "Music"), &colors)
+            .unwrap();
+        assert!(device
+            .port
+            .sent
+            .iter()
+            .all(|packet| packet[4] == 0x05 && packet[8] == 0xE0));
+        device.port.sent.clear();
+
+        let wave = mode_index(&device, "Wave");
+        device
+            .set_mode(wave, &settings_of(&device, "Wave"), &colors)
+            .unwrap();
+        assert!(device
+            .port
+            .sent
+            .iter()
+            .all(|packet| packet[4] == 0x07 && packet[8] == 0xE0));
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors() {
+        let colors: Vec<Rgb> = (0..46).map(|i| Rgb::new(i, 100, 200)).collect();
+
+        let mut via_mode = fake_device();
+        let direct = mode_index(&via_mode, "Direct");
+        let settings = settings_of(&via_mode, "Direct");
+        via_mode.set_mode(direct, &settings, &colors).unwrap();
+
+        let mut via_colors = fake_device();
+        via_colors.set_colors(&colors).unwrap();
+
+        assert_eq!(via_mode.port.sent, via_colors.port.sent);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors: Vec<Rgb> = (0..46).map(|i| Rgb::new(i, 100, 200)).collect();
+
+        let mut fresh = fake_device();
+        fresh.set_colors(&colors).unwrap();
+
+        let mut device = fake_device();
+        let strobe = mode_index(&device, "Strobe");
+        let settings = settings_of(&device, "Strobe");
+        device.set_mode(strobe, &settings, &colors).unwrap();
+        device.port.sent.clear();
+        device.set_colors(&colors).unwrap();
+
+        // Every zone is switched back to Direct (0x0F) before the stream
+        assert_eq!(device.port.sent, fresh.port.sent);
+        assert_eq!(device.port.sent[0][4], MODE_DIRECT);
+    }
+
+    #[test]
+    fn set_mode_skips_empty_zones_and_never_saves() {
+        let mut device = fake_device();
+        device.resize_zone(2, 0).unwrap();
+        device.port.sent.clear();
+
+        let scan = mode_index(&device, "Scan");
+        let settings = settings_of(&device, "Scan");
+        device.set_mode(scan, &settings, &[Rgb::WHITE; 14]).unwrap();
+
+        let zone_bytes: Vec<u8> = device.port.sent.iter().map(|packet| packet[3]).collect();
+        assert_eq!(zone_bytes, [0, 1, 4, 7]);
+        // Only set-zone packets: no swap header write (0x15), no commit (0x12)
+        assert!(device
+            .port
+            .sent
+            .iter()
+            .all(|packet| packet[1] == CMD_SET_ZONE));
+    }
+
+    #[test]
+    fn set_mode_validates_input() {
+        let mut device = fake_device();
+        let settings = settings_of(&device, "Wave");
+
+        assert!(device.set_mode(16, &settings, &[Rgb::WHITE; 46]).is_err());
+        assert!(device.set_mode(7, &settings, &[Rgb::WHITE; 45]).is_err());
         assert!(device.port.sent.is_empty());
     }
 

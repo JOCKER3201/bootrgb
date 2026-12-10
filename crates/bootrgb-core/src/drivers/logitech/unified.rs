@@ -16,6 +16,32 @@
 //!
 //! Wired USB devices with zone lighting only are left to
 //! `logitech_hidpp20`.
+//!
+//! Lighting modes follow `RGBController_LogitechHIDPP20` (unified path)
+//! and `RGBController_LogitechLightspeed` (legacy path) as far as detection
+//! knows the device: it records the Static effect of each cluster but not
+//! the other effects, so the effect modes (Spectrum Cycle, Breathing, Color
+//! Wave, Ripple, Audio Visualizer, ...) are not offered. Unified: per-key
+//! keyboards "Direct", "Off"; zone devices "Direct", "Off", "Static";
+//! 0x0620 headsets "Off", "Direct". Lightspeed: "Off", "Direct", "Static".
+//! Differences to OpenRGB, all to keep writes volatile: SetEffect carries
+//! persistence 0 (OpenRGB persists 0x8071 effects and the legacy 0x8071
+//! SetEffect); the software-control claim is the one `set_colors` sends
+//! (OpenRGB's unified claim also writes power and idle settings, and the
+//! legacy path releases software control for every mode but Direct).
+//!
+//! Deliberate difference from OpenRGB on 0x0620 headsets (G522): "Off"
+//! sends the frame `set_colors` sends with every LED black (host mode on,
+//! 0x0620 SetRGBZonesSingleValue, FrameEnd `[0x01]`), all volatile.
+//! OpenRGB's "Off" only claims host mode, because a 0x0620 headset has no
+//! effect cluster to blank, so the earcups keep their last colours.
+//!
+//! No device here keeps state between calls: every `set_colors` sends the
+//! colour path's own mode switch (the software-control claim and Static on
+//! each cluster; the per-key claim and host-mode switch before the frame;
+//! the 0x0620 host-mode claim before the frame). Colours sent after
+//! `set_mode`, in the same process or in a new one, therefore end the
+//! effect exactly like colours sent to a freshly detected device.
 
 use std::collections::{BTreeMap, HashSet};
 use std::thread;
@@ -26,6 +52,7 @@ use crate::detect::DetectContext;
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{HidDeviceInfo, BUS_BLUETOOTH, BUS_USB};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::hidpp::{
@@ -57,6 +84,7 @@ const FN_8071_SET_EFFECT: u8 = 0x10;
 const FN_8071_SW_CONTROL: u8 = 0x50;
 const FN_8081_GET_INFO: u8 = 0x00;
 const FN_8081_SET_INDIVIDUAL: u8 = 0x10;
+const FN_8081_SET_RANGE: u8 = 0x50;
 const FN_8081_FRAME_END: u8 = 0x70;
 const FN_0620_GET_RGB_ZONE_INFO: u8 = 0x10;
 const FN_0620_SET_SINGLE_VALUE: u8 = 0x50;
@@ -793,6 +821,82 @@ impl<L: Link> UnifiedDevice<L> {
         }
     }
 
+    /// Whether this is OpenRGB's legacy Lightspeed controller.
+    fn legacy(&self) -> bool {
+        self.info.driver == DRIVER_LIGHTSPEED
+    }
+
+    /// The software-control claim of a per-key keyboard, then the volatile
+    /// switch to host mode (OpenRGB `SetHostMode`).
+    fn claim_per_key(
+        &mut self,
+        rgb_effects: Option<u8>,
+        profile_management: Option<u8>,
+        onboard_profiles: Option<u8>,
+    ) -> Result<(), Error> {
+        if let Some(rgb) = rgb_effects {
+            self.send(
+                rgb,
+                FN_8071_SW_CONTROL,
+                &[0x01, 0x03, 0x05],
+                "claiming software control",
+            )?;
+        }
+
+        // OpenRGB SetHostMode: volatile switch away from the onboard
+        // profile so the host frames show
+        if let Some(profiles) = profile_management {
+            self.send(
+                profiles,
+                FN_8101_GET_SET_MODE,
+                &[0x05],
+                "selecting host mode",
+            )?;
+        } else if let Some(onboard) = onboard_profiles {
+            self.send(
+                onboard,
+                FN_8100_SET_ONBOARD_MODE,
+                &[0x02],
+                "selecting host mode",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// SetEffect on every cluster: `params` gives the parameters of a
+    /// cluster and its LED position, `None` skips the cluster. Every
+    /// cluster is tried; the first error is returned.
+    fn set_clusters(
+        &mut self,
+        feature: RgbFeature,
+        index: u8,
+        clusters: &[Cluster],
+        params: impl Fn(usize, &Cluster) -> Option<[u8; 16]>,
+    ) -> Result<(), Error> {
+        let (function, claim) = feature.claim();
+        self.send(index, function, claim, "claiming software control")?;
+
+        let mut first_error = None;
+
+        for (position, cluster) in clusters.iter().enumerate() {
+            let Some(params) = params(position, cluster) else {
+                continue;
+            };
+
+            if let Err(err) = self.send(
+                index,
+                feature.set_effect_function(),
+                &params,
+                "setting a cluster",
+            ) {
+                first_error.get_or_insert(err);
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn send(&mut self, feature: u8, function: u8, params: &[u8], what: &str) -> Result<(), Error> {
         self.hidpp
             .request(feature, function, params, self.policy)
@@ -866,6 +970,83 @@ pub fn headset_packets(zone_ids: &[u8], colors: &[Rgb]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// OpenRGB's "Off" mode value of the unified controller.
+const MODE_OFF: u32 = 0xFF;
+/// OpenRGB `LOGITECH_DEVICE_LED_OFF`: the legacy "Off" mode value.
+const LEGACY_MODE_OFF: u32 = 0x00;
+/// OpenRGB `LOGITECH_G_PRO_WIRELESS_BRIGHTNESS_MIN` / `_MAX`.
+const LEGACY_BRIGHTNESS_MIN: u32 = 0x01;
+const LEGACY_BRIGHTNESS_MAX: u32 = 0x64;
+
+/// The modes of a device as far as detection knows its effects: the
+/// `RGBController_LogitechHIDPP20` list (`legacy` false) or the
+/// `RGBController_LogitechLightspeed` list (`legacy` true), with the
+/// effects detection did not read left out.
+pub fn device_modes(lighting: &Lighting, legacy: bool) -> Vec<ModeInfo> {
+    let direct = |value: u32| ModeInfo::new("Direct", value).with_per_led_colors();
+
+    if legacy {
+        let mut modes = vec![ModeInfo::new("Off", LEGACY_MODE_OFF)];
+
+        // LOGITECH_DEVICE_LED_ON adds "Direct" and "Static"
+        if let Lighting::Zones { clusters, .. } = lighting {
+            if let Some(effect) = clusters.first().and_then(|cluster| cluster.static_effect) {
+                let effect = u32::from(effect);
+                modes.push(direct(effect));
+                modes.push(
+                    ModeInfo::new("Static", effect)
+                        .with_per_led_colors()
+                        .with_brightness(
+                            LEGACY_BRIGHTNESS_MIN,
+                            LEGACY_BRIGHTNESS_MAX,
+                            LEGACY_BRIGHTNESS_MAX,
+                        ),
+                );
+            }
+        }
+
+        return modes;
+    }
+
+    match lighting {
+        Lighting::PerKey { .. } => vec![direct(0), ModeInfo::new("Off", MODE_OFF)],
+        Lighting::Headset { .. } => vec![ModeInfo::new("Off", MODE_OFF), direct(0)],
+        Lighting::Zones { clusters, .. } => {
+            let mut modes = vec![direct(0), ModeInfo::new("Off", MODE_OFF)];
+
+            if let Some(effect) = clusters.first().and_then(|cluster| cluster.static_effect) {
+                let fixed = ModeInfo::new("Static", u32::from(effect));
+
+                // One colour per cluster on multi-cluster devices
+                modes.push(if clusters.len() > 1 {
+                    fixed.with_per_led_colors()
+                } else {
+                    fixed.with_mode_colors(1, 1, &[Rgb::BLACK])
+                });
+            }
+
+            modes
+        }
+    }
+}
+
+/// Legacy `logitech_device::setMode` for an `LED_ON` (Static) or `LED_OFF`
+/// effect: zone, effect index and colour only, persistence 0 (OpenRGB
+/// writes 1 on 0x8071).
+pub fn legacy_effect_params(cluster: u8, effect: u8, color: Rgb) -> [u8; 16] {
+    let mut params = [0u8; 16];
+    params[..5].copy_from_slice(&[cluster, effect, color.r, color.g, color.b]);
+    params
+}
+
+/// 0x8081 SetRangeRGBZones over every key (OpenRGB `SetAllPerKeyColor`):
+/// `[first, last, R, G, B]`.
+pub fn per_key_range(keys: &[u8], color: Rgb) -> Option<[u8; 5]> {
+    let first = keys.iter().copied().filter(|&key| key > 0).min()?;
+    let last = keys.iter().copied().max()?;
+    Some([first, last, color.r, color.g, color.b])
+}
+
 impl<L: Link> Device for UnifiedDevice<L> {
     fn info(&self) -> &DeviceInfo {
         &self.info
@@ -886,31 +1067,14 @@ impl<L: Link> Device for UnifiedDevice<L> {
                 feature,
                 index,
                 clusters,
-            } => {
-                let (function, params) = feature.claim();
-                self.send(index, function, params, "claiming software control")?;
-
-                let mut first_error = None;
-
-                for (cluster, &color) in clusters.iter().zip(colors) {
-                    let Some(effect) = cluster.static_effect else {
-                        continue;
-                    };
-
-                    let params = static_effect_params(cluster.index, effect, color);
-
-                    if let Err(err) = self.send(
-                        index,
-                        feature.set_effect_function(),
-                        &params,
-                        "setting a cluster",
-                    ) {
-                        first_error.get_or_insert(err);
-                    }
-                }
-
-                first_error.map_or(Ok(()), Err)
-            }
+            } => self.set_clusters(feature, index, &clusters, |position, cluster| {
+                let effect = cluster.static_effect?;
+                Some(static_effect_params(
+                    cluster.index,
+                    effect,
+                    colors[position],
+                ))
+            }),
             Lighting::PerKey {
                 index,
                 keys,
@@ -918,32 +1082,7 @@ impl<L: Link> Device for UnifiedDevice<L> {
                 profile_management,
                 onboard_profiles,
             } => {
-                if let Some(rgb) = rgb_effects {
-                    self.send(
-                        rgb,
-                        FN_8071_SW_CONTROL,
-                        &[0x01, 0x03, 0x05],
-                        "claiming software control",
-                    )?;
-                }
-
-                // OpenRGB SetHostMode: volatile switch away from the onboard
-                // profile so the host frames show
-                if let Some(profiles) = profile_management {
-                    self.send(
-                        profiles,
-                        FN_8101_GET_SET_MODE,
-                        &[0x05],
-                        "selecting host mode",
-                    )?;
-                } else if let Some(onboard) = onboard_profiles {
-                    self.send(
-                        onboard,
-                        FN_8100_SET_ONBOARD_MODE,
-                        &[0x02],
-                        "selecting host mode",
-                    )?;
-                }
+                self.claim_per_key(rgb_effects, profile_management, onboard_profiles)?;
 
                 for packet in per_key_packets(&keys, colors) {
                     self.send(index, FN_8081_SET_INDIVIDUAL, &packet, "setting keys")?;
@@ -965,6 +1104,105 @@ impl<L: Link> Device for UnifiedDevice<L> {
                     &[0x01, 0x00, 0x00, 0x00],
                     "ending the frame",
                 )
+            }
+        }
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        device_modes(&self.lighting, self.legacy())
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
+        }
+
+        let per_led = settings.color_mode == ColorMode::PerLed;
+
+        if per_led && colors.len() != self.targets.len() {
+            return Err(Error::config(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.targets.len(),
+                colors.len()
+            )));
+        }
+
+        let off = mode.name == "Off";
+        let mode_color = if settings.color_mode == ColorMode::ModeSpecific {
+            settings.colors.first().copied().unwrap_or(Rgb::BLACK)
+        } else {
+            Rgb::BLACK
+        };
+        let color_at = |position: usize| {
+            if per_led {
+                colors[position]
+            } else {
+                mode_color
+            }
+        };
+
+        match self.lighting.clone() {
+            Lighting::Zones {
+                feature,
+                index,
+                clusters,
+            } if self.legacy() => {
+                // Off is effect index 0, Static the LED_ON effect; brightness
+                // is not sent for either (OpenRGB setMode)
+                let effect = mode.value as u8;
+                self.set_clusters(feature, index, &clusters, |position, cluster| {
+                    Some(legacy_effect_params(
+                        cluster.index,
+                        effect,
+                        if off { Rgb::BLACK } else { color_at(position) },
+                    ))
+                })
+            }
+            Lighting::Zones {
+                feature,
+                index,
+                clusters,
+            } => {
+                // Off: static black; Static: each cluster's own Static effect
+                self.set_clusters(feature, index, &clusters, |position, cluster| {
+                    let effect = cluster.static_effect?;
+                    let color = if off { Rgb::BLACK } else { color_at(position) };
+                    Some(static_effect_params(cluster.index, effect, color))
+                })
+            }
+            Lighting::PerKey {
+                index,
+                keys,
+                rgb_effects,
+                profile_management,
+                onboard_profiles,
+            } => {
+                // Only "Off" besides "Direct": every key black
+                self.claim_per_key(rgb_effects, profile_management, onboard_profiles)?;
+
+                if let Some(range) = per_key_range(&keys, Rgb::BLACK) {
+                    self.send(index, FN_8081_SET_RANGE, &range, "setting keys")?;
+                }
+
+                self.send(index, FN_8081_FRAME_END, &[0u8; 16], "ending the frame")
+            }
+            Lighting::Headset { .. } => {
+                // Only "Off" besides "Direct": the host-mode frame of
+                // set_colors with every LED black (OpenRGB only claims host
+                // mode and leaves the earcups lit)
+                let black = vec![Rgb::BLACK; self.targets.len()];
+                self.set_colors(&black)
             }
         }
     }
@@ -1369,6 +1607,7 @@ mod tests {
     use super::*;
     use crate::hid::HidUsage;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
     pub fn node(pid: u16, bus: u16, interface: Option<u8>, usages: &[(u16, u16)]) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -1638,6 +1877,267 @@ mod tests {
         );
         // Volatile: persistence byte 0
         assert_eq!(written[1][16], 0);
+    }
+
+    fn zones(count: u8, static_effect: Option<u8>) -> Lighting {
+        Lighting::Zones {
+            feature: RgbFeature::RgbEffects,
+            index: 0x0A,
+            clusters: (0..count)
+                .map(|index| Cluster {
+                    index,
+                    location: u16::from(index) + 1,
+                    static_effect,
+                })
+                .collect(),
+        }
+    }
+
+    fn per_key() -> Lighting {
+        Lighting::PerKey {
+            index: 0x0B,
+            keys: vec![4, 5, 30, 7],
+            rgb_effects: Some(0x0A),
+            profile_management: Some(0x0C),
+            onboard_profiles: None,
+        }
+    }
+
+    /// The reports a [`FakeLink`] recorded.
+    type Written = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn mode_device(lighting: Lighting, driver: &str) -> (UnifiedDevice<FakeLink>, Written) {
+        let link = FakeLink::new(Box::new(|request: &[u8]| vec![answer(request, &[])]));
+        let written = link.written.clone();
+        let hidpp = Hidpp::new(link, Framing::Standard { device_index: 2 });
+        let caps = Capabilities {
+            name: Some("Test".to_string()),
+            device_type: Some(TYPE_MOUSE),
+            lighting,
+        };
+        let layout = layout(&caps, 0x4099);
+        let info = DeviceInfo {
+            id: "x".to_string(),
+            name: "Test".to_string(),
+            vendor: "Logitech".to_string(),
+            kind: DeviceKind::Mouse,
+            location: String::new(),
+            driver: driver.to_string(),
+            zones: layout.zones,
+        };
+        let device = UnifiedDevice::new(info, hidpp, &caps, layout.targets, &POLICY_RELIABLE);
+        (device, written)
+    }
+
+    fn run(
+        device: &mut UnifiedDevice<FakeLink>,
+        name: &str,
+        adjust: impl FnOnce(&mut ModeSettings),
+        colors: &[Rgb],
+    ) {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).expect("mode");
+        let mut settings = modes[index].defaults.clone();
+        adjust(&mut settings);
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let headset = Lighting::Headset {
+            index: 4,
+            zone_ids: vec![1, 2],
+        };
+        let lists = [
+            device_modes(&per_key(), false),
+            device_modes(&headset, false),
+            device_modes(&zones(1, Some(1)), false),
+            device_modes(&zones(3, Some(1)), false),
+            device_modes(&zones(2, None), false),
+            device_modes(&zones(2, Some(0)), true),
+            device_modes(&zones(1, None), true),
+        ];
+
+        for modes in &lists {
+            assert!(crate::mode::check_modes(modes).is_empty(), "{modes:?}");
+        }
+
+        let names = |modes: &[ModeInfo]| modes.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&lists[0]), ["Direct", "Off"]);
+        assert_eq!(names(&lists[1]), ["Off", "Direct"]);
+        assert_eq!(names(&lists[2]), ["Direct", "Off", "Static"]);
+        assert!(lists[2][2].has_mode_colors());
+        assert_eq!(lists[3][2].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(names(&lists[5]), ["Off", "Direct", "Static"]);
+        assert_eq!(lists[5][2].brightness_max, 0x64);
+        assert_eq!(names(&lists[6]), ["Off"]);
+    }
+
+    #[test]
+    fn zone_static_and_off_are_volatile() {
+        let (mut device, written) = mode_device(zones(1, Some(1)), DRIVER_UNIFIED);
+        let color = Rgb::new(9, 8, 7);
+        run(
+            &mut device,
+            "Static",
+            |settings| settings.colors = vec![color],
+            &[Rgb::WHITE],
+        );
+
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports[0][..7], [0x11, 0x02, 0x0A, 0x5B, 0x01, 0x03, 0x05]);
+        assert_eq!(
+            reports[1][..10],
+            [0x11, 0x02, 0x0A, 0x1B, 0, 1, 9, 8, 7, 0x02]
+        );
+        assert_eq!(reports[1][16], 0);
+
+        written.lock().unwrap().clear();
+        run(&mut device, "Off", |_| {}, &[Rgb::WHITE]);
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports[1][4..10], [0, 1, 0, 0, 0, 0]);
+
+        // Several clusters: per-LED colours
+        let (mut device, written) = mode_device(zones(2, Some(1)), DRIVER_UNIFIED);
+        run(&mut device, "Static", |_| {}, &[Rgb::WHITE, color]);
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[2][4..10], [1, 1, 9, 8, 7, 0x02]);
+    }
+
+    #[test]
+    fn legacy_static_sends_no_ramp_byte() {
+        let (mut device, written) = mode_device(zones(2, Some(3)), DRIVER_LIGHTSPEED);
+        run(
+            &mut device,
+            "Static",
+            |settings| settings.brightness = 50,
+            &[Rgb::new(1, 2, 3), Rgb::WHITE],
+        );
+
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[1][4..17], [0, 3, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(reports[2][4..9], [1, 3, 255, 255, 255]);
+
+        written.lock().unwrap().clear();
+        run(&mut device, "Off", |_| {}, &[Rgb::WHITE; 2]);
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports[1][4..9], [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn per_key_off_blanks_the_key_range() {
+        let (mut device, written) = mode_device(per_key(), DRIVER_UNIFIED);
+        run(&mut device, "Off", |_| {}, &[]);
+
+        let reports = written.lock().unwrap().clone();
+        let calls: Vec<(u8, u8)> = reports.iter().map(|r| (r[2], r[3] & 0xF0)).collect();
+        assert_eq!(
+            calls,
+            vec![(0x0A, 0x50), (0x0C, 0x60), (0x0B, 0x50), (0x0B, 0x70)]
+        );
+        assert_eq!(reports[2][4..9], [4, 30, 0, 0, 0]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let cases = [
+            (zones(1, Some(1)), DRIVER_UNIFIED),
+            (zones(2, Some(1)), DRIVER_UNIFIED),
+            (zones(2, Some(3)), DRIVER_LIGHTSPEED),
+            (per_key(), DRIVER_UNIFIED),
+        ];
+
+        for (lighting, driver) in cases {
+            let (mut fresh, written) = mode_device(lighting.clone(), driver);
+            let colors: Vec<Rgb> = (0..fresh.targets.len())
+                .map(|led| Rgb::new(led as u8 + 1, 0x20, 0x30))
+                .collect();
+            fresh.set_colors(&colors).unwrap();
+            let expected = written.lock().unwrap().clone();
+
+            for mode in device_modes(&lighting, driver == DRIVER_LIGHTSPEED) {
+                if mode.name == "Direct" {
+                    continue;
+                }
+
+                let (mut device, written) = mode_device(lighting.clone(), driver);
+                run(&mut device, &mode.name, |_| {}, &colors);
+                written.lock().unwrap().clear();
+                device.set_colors(&colors).unwrap();
+                assert_eq!(*written.lock().unwrap(), expected, "{driver} {}", mode.name);
+            }
+        }
+
+        // The colour path's switch: the claim, then Static with the colour
+        let (mut device, written) = mode_device(zones(2, Some(3)), DRIVER_LIGHTSPEED);
+        run(&mut device, "Off", |_| {}, &[Rgb::WHITE; 2]);
+        written.lock().unwrap().clear();
+        device.set_colors(&[Rgb::new(1, 2, 3), Rgb::WHITE]).unwrap();
+        let reports = written.lock().unwrap().clone();
+        assert_eq!(reports[0][..7], [0x11, 0x02, 0x0A, 0x5B, 0x01, 0x03, 0x05]);
+        assert_eq!(reports[1][4..10], [0, 3, 1, 2, 3, 0x02]);
+    }
+
+    /// The bridged G522 of `g522`, detected, with the detection traffic
+    /// cleared.
+    fn g522_device() -> (UnifiedDevice<FakeLink>, Written) {
+        let link = FakeLink::new(Box::new(g522));
+        let written = link.written.clone();
+        let mut hidpp = open_centurion(link).expect("transport");
+        let caps = discover(&mut hidpp, true, true).expect("capabilities");
+        let layout = layout(&caps, 0x0B18);
+        let info = DeviceInfo {
+            id: "x".to_string(),
+            name: "G522 LIGHTSPEED".to_string(),
+            vendor: "Logitech".to_string(),
+            kind: DeviceKind::Headset,
+            location: String::new(),
+            driver: DRIVER_UNIFIED.to_string(),
+            zones: layout.zones,
+        };
+        let device = UnifiedDevice::new(info, hidpp, &caps, layout.targets, &POLICY_RELIABLE);
+        written.lock().unwrap().clear();
+        (device, written)
+    }
+
+    #[test]
+    fn headset_off_sends_a_black_frame() {
+        let (mut device, written) = g522_device();
+        assert_eq!(device.modes()[0].name, "Off");
+        device
+            .set_mode(0, &device.modes()[0].defaults.clone(), &[])
+            .unwrap();
+        let off = written.lock().unwrap().clone();
+
+        // Host mode on, every earcup LED black in one SetRGBZonesSingleValue,
+        // transient FrameEnd
+        let functions: Vec<(u8, u8)> = off.iter().map(|r| (r[8], r[9] & 0xF0)).collect();
+        assert_eq!(functions, vec![(0x04, 0x80), (0x04, 0x50), (0x04, 0x60)]);
+        assert_eq!(off[0][10], 0x01);
+        assert_eq!(off[1][10..22], [0, 0, 0, 8, 8, 7, 4, 3, 6, 5, 2, 1]);
+        assert_eq!(off[2][10..14], [0x01, 0, 0, 0]);
+
+        // Exactly what set_colors sends for black
+        let (mut fresh, written) = g522_device();
+        fresh.set_colors(&[Rgb::BLACK; 8]).unwrap();
+        assert_eq!(off, *written.lock().unwrap());
+    }
+
+    #[test]
+    fn headset_colors_after_mode_end_the_effect() {
+        let colors = [Rgb::new(0, 255, 0); 8];
+        let (mut fresh, written) = g522_device();
+        fresh.set_colors(&colors).unwrap();
+        let expected = written.lock().unwrap().clone();
+        assert_eq!(expected[0][8..11], [0x04, 0x8B, 0x01]);
+
+        let (mut device, written) = g522_device();
+        run(&mut device, "Off", |_| {}, &[]);
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(*written.lock().unwrap(), expected);
     }
 
     #[test]

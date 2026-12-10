@@ -66,6 +66,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "e131";
@@ -495,6 +496,30 @@ impl Device for E131Group {
 
         failure.map_or(Ok(()), Err)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![direct_mode()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no lighting mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// OpenRGB's only mode, `Direct` (value 0; `DeviceUpdateMode` is empty).
+fn direct_mode() -> ModeInfo {
+    ModeInfo::new("Direct", 0).with_per_led_colors()
 }
 
 /// Files the endpoint list may live in, most specific first.
@@ -626,6 +651,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice, ModeFlags};
     use std::sync::{Arc, Mutex};
 
     type Datagram = (Vec<u8>, SocketAddrV4);
@@ -879,5 +905,37 @@ mod tests {
         assert_eq!(mapped.colors, [Rgb::new(255, 0, 0), Rgb::new(0, 255, 0)]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_sends_what_set_colors_sends() {
+        let colors: Vec<Rgb> = (0..60).map(|i| Rgb::new(i, 2 * i, 3)).collect();
+        let build = |recorder: &Recorder| {
+            E131Group::new(
+                vec![endpoint("strip", "10.0.0.2", 60, 1, 1)],
+                Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), PORT)),
+                Box::new(recorder.clone()),
+            )
+        };
+        let reference = Recorder::default();
+        build(&reference).set_colors(&colors).unwrap();
+
+        let recorder = Recorder::default();
+        let mut device = build(&recorder);
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        let index = find_mode(&modes, "Direct").unwrap();
+        let settings = modes[index].settings(&ModeChoice::new("Direct"));
+        device.set_mode(index, &settings, &colors).unwrap();
+
+        assert_eq!(*recorder.0.lock().unwrap(), *reference.0.lock().unwrap());
+        assert!(device.set_mode(1, &settings, &colors).is_err());
     }
 }

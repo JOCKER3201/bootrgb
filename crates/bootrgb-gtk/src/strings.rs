@@ -50,7 +50,7 @@ pub const OPENRGB_BANNER: &str =
 // Device page.
 pub const LIGHTING: &str = "Lighting";
 pub const LIGHTING_ON: &str = "On";
-pub const LIGHTING_ON_SUBTITLE: &str = "Off turns every LED black";
+pub const LIGHTING_ON_SUBTITLE: &str = "Off turns every LED black and ends the effect";
 pub const COLOUR: &str = "Colour";
 pub const COLOUR_ALL_LEDS: &str = "Every LED of this device";
 pub const COLOUR_MIXED: &str = "LEDs have different colours; pick one to set them all";
@@ -86,10 +86,56 @@ pub const LED_COUNT_SUBTITLE: &str = "How many LEDs are connected to this header
 pub const CHOOSE_LED_COLOUR: &str = "LED Colour";
 pub const CHOOSE_COLOUR: &str = "Colour";
 
+// Effects (hardware lighting modes).
+pub const EFFECT_GROUP: &str = "Effect";
+pub const EFFECT_GROUP_DESCRIPTION: &str =
+    "Effects run in the device itself and keep running after BootRGB exits";
+pub const EFFECT: &str = "Effect";
+pub const EFFECT_COLOURS_DEFAULT: &str = "Colours (default)";
+pub const EFFECT_COLOURS_DEFAULT_SUBTITLE: &str = "The colours below, without an effect";
+pub const EFFECT_FOLLOW_DEVICE: &str = "Follow device";
+pub const EFFECT_ZONE_SUBTITLE: &str = "An effect of this zone's own";
+pub const EFFECT_SPEED: &str = "Speed";
+pub const EFFECT_SLOW: &str = "Slow";
+pub const EFFECT_FAST: &str = "Fast";
+pub const EFFECT_BRIGHTNESS: &str = "Effect brightness";
+pub const EFFECT_DIRECTION: &str = "Direction";
+pub const EFFECT_COLOUR_MODE: &str = "Colours";
+pub const EFFECT_COLOURS: &str = "Effect colours";
+pub const EFFECT_ADD_COLOUR: &str = "Add a colour";
+pub const EFFECT_REMOVE_COLOUR: &str = "Remove the last colour";
+pub const EFFECT_CHOOSE_COLOUR: &str = "Effect Colour";
+pub const EFFECT_AUTOMATIC_SAVE: &str =
+    "The device stores this effect in its own memory; changes reach it at most every two seconds";
+pub const EFFECT_ENTIRE_DEVICE: &str =
+    "The device effect covers the whole device; zone effects do not apply";
+pub const EFFECT_COLOURS_UNUSED: &str = "The effect does not use these colours";
+pub const EFFECT_LIGHTING_OFF: &str =
+    "The lighting is off; the effect is kept and runs again when it is switched on";
+
+/// The effect row's subtitle when the configuration names an effect the
+/// device does not have.
+pub fn effect_unknown(name: &str) -> String {
+    format!("\u{201c}{name}\u{201d} from the settings is not an effect of this device")
+}
+
+/// The subtitle of a zone's effect row.
+pub fn zone_effect(effect: Option<&str>) -> String {
+    match effect {
+        Some(name) => name.to_string(),
+        None => EFFECT_FOLLOW_DEVICE.to_string(),
+    }
+}
+
+/// Tooltip of mode colour button `index` (from 0).
+pub fn effect_colour_tooltip(index: usize) -> String {
+    format!("Effect colour {}", index + 1)
+}
+
 // All devices page.
 pub const ALL_DESCRIPTION: &str = "Change every included device at once";
 pub const ALL_ON_SUBTITLE: &str = "Turn every included device on or off";
-pub const ALL_COLOUR_SUBTITLE: &str = "Replaces the colours of every included device";
+pub const ALL_COLOUR_SUBTITLE: &str = "Replaces the colours and effects of every included device";
 pub const INCLUDED: &str = "Included devices";
 pub const INCLUDED_DESCRIPTION: &str = "Only these devices follow the settings above";
 pub const INCLUDED_NOT_CONTROLLED: &str = "Not controlled by BootRGB";
@@ -157,6 +203,11 @@ pub fn imported(devices: usize, skipped: usize) -> String {
 
 pub fn apply_failed(device: &str, error: &str) -> String {
     format!("{device}: {error}")
+}
+
+/// The toast when effect settings were clamped or ignored.
+pub fn apply_warnings(device: &str, warnings: &[String]) -> String {
+    format!("{device}: {}", warnings.join("; "))
 }
 
 /// The toast after an LED count query: per zone, `name: count` or

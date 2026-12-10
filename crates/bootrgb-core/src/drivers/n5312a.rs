@@ -20,6 +20,14 @@
 //! the Direct mode packet at full brightness (0x64), speed 0, which is what
 //! OpenRGB sends when "Direct" is selected.
 //!
+//! Modes (OpenRGB `RGBController_N5312A`, in its order): "Direct",
+//! "Breathing", "Single Breath", "Off". `set_mode` sends what
+//! `DeviceUpdateMode` sends: the colour packet (the first LED colour; black
+//! for "Off") and then the mode packet with the mode's value, brightness
+//! 10-100 and speed 1-10. "Direct" and "Off" take no speed (sent as 0;
+//! "Off" also sends brightness 0, OpenRGB's unset default). The mouse has
+//! no save command.
+//!
 //! Detection write: OpenRGB sends the init packet when it creates the
 //! controller. bootrgb does the same, except in a dry run, where the init
 //! packet is deferred to the first colour write.
@@ -29,6 +37,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "n5312a";
@@ -46,10 +55,35 @@ const PACKET_LENGTH: usize = 8;
 const INIT_BYTE: u8 = 0xA0;
 const SET_MODE_BYTE: u8 = 0x0A;
 const SET_COLOR_BYTE: u8 = 0x0B;
-const MODE_DIRECT: u8 = 0x02;
-const BRIGHTNESS_MAX: u8 = 0x64;
+const MODE_BREATHING: u32 = 0x00;
+const MODE_SINGLE_BREATH: u32 = 0x01;
+const MODE_DIRECT: u32 = 0x02;
+const MODE_OFF: u32 = 0x03;
+const BRIGHTNESS_MIN: u32 = 0x0A;
+const BRIGHTNESS_MAX: u32 = 0x64;
+const SPEED_MIN: u32 = 0x01;
+const SPEED_MAX: u32 = 0x0A;
 /// The Direct mode has no speed; OpenRGB leaves it at 0.
 const SPEED_NONE: u8 = 0;
+
+/// OpenRGB's mode list, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    let breathing = |name: &str, value: u32| {
+        ModeInfo::new(name, value)
+            .with_speed(SPEED_MIN, SPEED_MAX, SPEED_MIN)
+            .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_per_led_colors()
+    };
+
+    vec![
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_per_led_colors(),
+        breathing("Breathing", MODE_BREATHING),
+        breathing("Single Breath", MODE_SINGLE_BREATH),
+        ModeInfo::new("Off", MODE_OFF),
+    ]
+}
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(N5312a)]
@@ -81,17 +115,17 @@ fn color_packet(color: Rgb) -> [u8; PACKET_LENGTH] {
     buffer
 }
 
-fn mode_packet(mode: u8, brightness: u8, speed: u8) -> [u8; PACKET_LENGTH] {
+fn mode_packet(mode: u32, brightness: u32, speed: u32) -> [u8; PACKET_LENGTH] {
     let mut buffer = [0u8; PACKET_LENGTH];
 
     buffer[0] = REPORT_ID;
     buffer[1] = SET_MODE_BYTE;
-    buffer[2] = mode;
+    buffer[2] = mode as u8;
     buffer[3] = 0x01;
     buffer[4] = 0x01;
     buffer[5] = 0x01;
-    buffer[6] = speed;
-    buffer[7] = brightness;
+    buffer[6] = speed as u8;
+    buffer[7] = brightness as u8;
     buffer
 }
 
@@ -228,7 +262,47 @@ impl<L: Link> Device for N5312aMouse<L> {
         }
 
         self.send(&color_packet(color))?;
-        self.send(&mode_packet(MODE_DIRECT, BRIGHTNESS_MAX, SPEED_NONE))
+        self.send(&mode_packet(
+            MODE_DIRECT,
+            BRIGHTNESS_MAX,
+            u32::from(SPEED_NONE),
+        ))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+        if !self.initialized {
+            self.initialize()?;
+        }
+
+        match mode.value {
+            MODE_OFF => {
+                self.send(&color_packet(Rgb::BLACK))?;
+                self.send(&mode_packet(MODE_OFF, 0, 0))
+            }
+            MODE_DIRECT => {
+                self.send(&color_packet(color))?;
+                self.send(&mode_packet(MODE_DIRECT, settings.brightness, 0))
+            }
+            value => {
+                self.send(&color_packet(color))?;
+                self.send(&mode_packet(value, settings.brightness, settings.speed))
+            }
+        }
     }
 }
 
@@ -236,6 +310,7 @@ impl<L: Link> Device for N5312aMouse<L> {
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::check_modes;
     use std::path::PathBuf;
 
     fn node(interface: Option<u8>, page: u16) -> HidDeviceInfo {
@@ -300,6 +375,88 @@ mod tests {
 
         let kinds: Vec<u8> = mouse.link.reports.iter().map(|report| report[1]).collect();
         assert_eq!(kinds, [0xA0, 0x0B, 0x0A, 0x0B, 0x0A]);
+    }
+
+    fn mouse() -> N5312aMouse<Recorder> {
+        N5312aMouse {
+            info: build_info(&node(Some(1), 0xFF01)),
+            link: Recorder::default(),
+            initialized: true,
+        }
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = mouse().modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(names, ["Direct", "Breathing", "Single Breath", "Off"]);
+        assert_eq!(modes[0].defaults.brightness, 0x64);
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (1, 10));
+        assert!(!modes[0].has_speed() && !modes[3].has_brightness());
+    }
+
+    #[test]
+    fn breathing_sends_colour_then_mode_with_speed_and_brightness() {
+        let mut device = mouse();
+        let mut settings = device.modes()[2].defaults.clone();
+        settings.speed = 7;
+        settings.brightness = 0x32;
+
+        device.set_mode(2, &settings, &[Rgb::new(1, 2, 3)]).unwrap();
+
+        assert_eq!(
+            device.link.reports,
+            [
+                vec![0x07, 0x0B, 1, 1, 2, 3, 0, 0],
+                vec![0x07, 0x0A, 0x01, 1, 1, 1, 7, 0x32],
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_matches_set_colors_and_off_clears_the_colour() {
+        let mut device = mouse();
+        let modes = device.modes();
+
+        device
+            .set_mode(0, &modes[0].defaults, &[Rgb::new(9, 8, 7)])
+            .unwrap();
+        device.set_colors(&[Rgb::new(9, 8, 7)]).unwrap();
+        device
+            .set_mode(3, &modes[3].defaults, &[Rgb::new(9, 8, 7)])
+            .unwrap();
+
+        assert_eq!(device.link.reports[..2], device.link.reports[2..4]);
+        assert_eq!(device.link.reports[4], [0x07, 0x0B, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(device.link.reports[5], [0x07, 0x0A, 0x03, 1, 1, 1, 0, 0]);
+        assert!(device.set_mode(4, &modes[0].defaults, &[]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(9, 8, 7)];
+        let mut fresh = mouse();
+
+        fresh.set_colors(&colors).unwrap();
+        // The colour is followed by the Direct mode packet, which ends
+        // Breathing and Single Breath
+        assert_eq!(fresh.link.reports[1][2], MODE_DIRECT as u8);
+
+        for (index, mode) in mode_list().iter().enumerate() {
+            let mut device = mouse();
+
+            device.set_mode(index, &mode.defaults, &colors).unwrap();
+            device.link.reports.clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(
+                device.link.reports, fresh.link.reports,
+                "after {}",
+                mode.name
+            );
+        }
     }
 
     #[test]

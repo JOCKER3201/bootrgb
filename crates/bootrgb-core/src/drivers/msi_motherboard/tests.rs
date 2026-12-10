@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use super::protocol::*;
 use super::*;
 use crate::hid::HidUsage;
+use crate::mode::{check_modes, find_mode};
 use crate::openrgb::{OpenRgbMode, OpenRgbZone};
 
 /// Records everything sent and answers reads from queues.
@@ -824,4 +825,530 @@ fn imports_zone_based_profiles() {
     let mut other = controller.clone();
     other.description = "MSI GPU".to_string();
     assert!(MsiMotherboardDriver.import_openrgb(&other).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Lighting modes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mode_lists_match_openrgb() {
+    let lists = [
+        (modes::modes_112(), 22),
+        (modes::modes_162(), 21),
+        (modes::modes_185(true), 23),
+        (modes::modes_185(false), 22),
+        (modes::modes_761(), 1),
+    ];
+
+    for (list, count) in &lists {
+        assert!(check_modes(list).is_empty(), "{:#?}", check_modes(list));
+        assert_eq!(list.len(), *count);
+        assert!(list.iter().all(|mode| !mode.saves_automatically()
+            && !mode.requires_entire_device()
+            && mode.directions().is_empty()
+            && !mode.has_mode_colors()));
+    }
+
+    let find = |list: &[ModeInfo], name: &str| list[find_mode(list, name).unwrap()].clone();
+
+    let modes_112 = modes::modes_112();
+    assert_eq!(
+        (modes_112[0].name.as_str(), modes_112[0].value),
+        ("Direct", 100)
+    );
+    assert_eq!(modes_112[0].color_modes(), [ColorMode::PerLed]);
+    assert!(!modes_112[0].has_speed() && !modes_112[0].has_brightness());
+    let static_mode = &modes_112[1];
+    assert_eq!(
+        (static_mode.name.as_str(), static_mode.value),
+        ("Static", 1)
+    );
+    assert!(!static_mode.has_speed());
+    assert_eq!(
+        (
+            static_mode.brightness_min,
+            static_mode.brightness_max,
+            static_mode.defaults.brightness
+        ),
+        (0, 10, 10)
+    );
+    let breathing = find(&modes_112, "Breathing");
+    assert_eq!(
+        (
+            breathing.speed_min,
+            breathing.speed_max,
+            breathing.defaults.speed
+        ),
+        (0, 2, 1)
+    );
+    assert_eq!(breathing.color_modes(), [ColorMode::PerLed]);
+    let flashing = find(&modes_112, "Flashing");
+    assert_eq!(
+        flashing.color_modes(),
+        [ColorMode::PerLed, ColorMode::Random]
+    );
+    assert_eq!(flashing.defaults.color_mode, ColorMode::PerLed);
+    let planetary = find(&modes_112, "Planetary");
+    assert_eq!(
+        (planetary.value, planetary.defaults.color_mode),
+        (16, ColorMode::Random)
+    );
+    assert_eq!(find(&modes_112, "Stack").value, 8);
+    assert_eq!(modes_112[21].name, "Rainbow double flashing");
+
+    let modes_162 = modes::modes_162();
+    assert_eq!(
+        (modes_162[0].name.as_str(), modes_162[0].value),
+        ("Direct", 1)
+    );
+    assert!(modes_162[0].has_brightness() && !modes_162[0].has_speed());
+    assert_eq!(modes_162[1].name, "Breathing");
+
+    let modes_185 = modes::modes_185(true);
+    let names: Vec<&str> = modes_185.iter().map(|mode| mode.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Direct",
+            "Static",
+            "Breathing",
+            "Flashing",
+            "Double flashing",
+            "Lightning",
+            "Meteor",
+            "Color ring",
+            "Planetary",
+            "Double meteor",
+            "Energy",
+            "Blink",
+            "Clock",
+            "Color pulse",
+            "Color shift",
+            "Color wave",
+            "Marquee",
+            "Rainbow wave",
+            "Visor",
+            "Rainbow flashing",
+            "Color ring double flashing",
+            "Stack",
+            "Fire"
+        ]
+    );
+    let values: Vec<u32> = modes_185.iter().map(|mode| mode.value).collect();
+    assert_eq!(
+        values,
+        [100, 1, 2, 3, 4, 5, 7, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 29, 35, 36, 38]
+    );
+    assert_eq!(
+        find(&modes_185, "Color ring").color_modes(),
+        [ColorMode::Random]
+    );
+    assert_eq!(modes::modes_185(false)[0].name, "Static");
+    assert_eq!(modes::modes_761()[0].name, "Direct");
+}
+
+/// Writes the zone slot `offset` of an expected packet.
+fn slot(packet: &mut [u8], offset: usize, bytes: [u8; 10]) {
+    packet[offset..offset + 10].copy_from_slice(&bytes);
+}
+
+fn effect_slot(effect: u8, color: Rgb, speed_brightness: u8, color_flags: u8) -> [u8; 10] {
+    [
+        effect,
+        color.r,
+        color.g,
+        color.b,
+        speed_brightness,
+        color.r,
+        color.g,
+        color.b,
+        color_flags,
+        0,
+    ]
+}
+
+fn led_colors(count: usize) -> Vec<Rgb> {
+    (0..count as u8)
+        .map(|index| Rgb::new(index + 1, 0x40 + index, 0x80 + index))
+        .collect()
+}
+
+fn settings_for(device: &MysticLightDevice<MockTransport>, name: &str) -> (usize, ModeSettings) {
+    let modes = device.modes();
+    let index = find_mode(&modes, name).unwrap();
+    (index, modes[index].defaults.clone())
+}
+
+fn legacy_device(size: usize) -> MysticLightDevice<MockTransport> {
+    let info = hid_info(0x1462, 0x7B18, (0x0001, 0x00));
+    let mut mock = MockTransport::default();
+    mock.features.push_back(Ok(config_answer(size)));
+    device_for(
+        &info,
+        identify(&mut mock, 0x7B18, "", "MSI X", false).unwrap(),
+    )
+}
+
+#[test]
+fn modes_112_packets() {
+    let mut device = legacy_device(112);
+    let colors = led_colors(10);
+
+    // Breathing: speed high, brightness 50 %, per-LED colours.
+    let (index, mut settings) = settings_for(&device, "Breathing");
+    settings.speed = 2;
+    settings.brightness = 5;
+    device.set_mode(index, &settings, &colors).unwrap();
+
+    let mut expected = config_answer(112);
+    let breathing = |color| effect_slot(2, color, 0x16, 0x80);
+    // JRGB1, JRAINBOW1, JCORSAIR
+    slot(&mut expected, 1, breathing(colors[0]));
+    slot(&mut expected, 11, breathing(colors[1]));
+    slot(&mut expected, 21, breathing(colors[2]));
+    // Onboard LED i (zone 13 + i) also sets slot i + 1; LED 0 also slot 0
+    // (sync master flag 0x81 loses its sync bit up to double flashing);
+    // LED 6 has no slot.
+    slot(&mut expected, 41, breathing(colors[3]));
+    for led in 0..6 {
+        slot(&mut expected, 51 + led * 10, breathing(colors[3 + led]));
+    }
+    assert_eq!(device.transport().sent, [expected.clone()]);
+
+    // Meteor with random colours: synchronised, only the slots up to
+    // onboard LED 0 take the effect, the colours still go everywhere.
+    let (index, mut settings) = settings_for(&device, "Meteor");
+    settings.color_mode = ColorMode::Random;
+    settings.speed = 0;
+    device.set_mode(index, &settings, &colors).unwrap();
+
+    let meteor = |color| effect_slot(7, color, 0x28 | 0x80, 0x01);
+    for (offset, color) in [
+        (1, colors[0]),
+        (11, colors[1]),
+        (21, colors[2]),
+        (41, colors[3]),
+    ] {
+        slot(&mut expected, offset, meteor(color));
+    }
+    assert_eq!(device.transport().sent.len(), 2);
+    assert_eq!(
+        device.transport().sent[1],
+        expected,
+        "slots 51-101 keep Breathing"
+    );
+    assert_eq!(device.transport().sent[1][111], 0, "never saved");
+
+    // Direct is the direct packet of set_colors.
+    let (index, settings) = settings_for(&device, "Direct");
+    device.set_mode(index, &settings, &colors).unwrap();
+    let mut direct = legacy_device(112);
+    direct.set_colors(&colors).unwrap();
+    assert_eq!(device.transport().sent[2], direct.transport().sent[0]);
+}
+
+#[test]
+fn modes_162_packets() {
+    let colors = led_colors(9);
+
+    // "Direct" at full brightness is exactly what set_colors sends.
+    let mut device = legacy_device(162);
+    let (index, mut settings) = settings_for(&device, "Direct");
+    assert_eq!(index, 0);
+    device.set_mode(index, &settings, &colors).unwrap();
+    let mut reference = legacy_device(162);
+    reference.set_colors(&colors).unwrap();
+    assert_eq!(device.transport().sent, reference.transport().sent);
+
+    // ... and takes OpenRGB's brightness.
+    settings.brightness = 3;
+    device.set_mode(index, &settings, &colors).unwrap();
+    let packet = &device.transport().sent[1];
+    assert_eq!(packet.len(), 162);
+    assert_eq!(zone_bytes(packet, 1), effect_slot(1, colors[0], 0x0C, 0x80));
+    // JRGB2 at 151, JRAINBOW1 at 11
+    assert_eq!(
+        zone_bytes(packet, 151),
+        effect_slot(1, colors[1], 0x0C, 0x80)
+    );
+    assert_eq!(
+        zone_bytes(packet, 11),
+        effect_slot(1, colors[2], 0x0C, 0x80)
+    );
+    assert_eq!(packet[161], 0);
+
+    // Clock: random only, speed low.
+    let (index, mut settings) = settings_for(&device, "Clock");
+    assert_eq!(settings.color_mode, ColorMode::Random);
+    settings.speed = 0;
+    device.set_mode(index, &settings, &colors).unwrap();
+    let packet = &device.transport().sent[2];
+    assert_eq!(
+        zone_bytes(packet, 1),
+        effect_slot(20, colors[0], 0xA8, 0x01)
+    );
+    assert_eq!(
+        zone_bytes(packet, 41),
+        effect_slot(20, colors[3], 0xA8, 0x01)
+    );
+}
+
+fn per_led_185_device() -> MysticLightDevice<MockTransport> {
+    let info = hid_info(0x1462, 0x7C90, (0x0001, 0x00));
+    let mut mock = MockTransport::default();
+    mock.features.push_back(Ok(config_answer(185)));
+    let identified = identify(&mut mock, 0x7C90, "", "MSI X", false).unwrap();
+    device_for(&info, identified)
+}
+
+#[test]
+fn modes_185_device_sequence() {
+    let mut device = per_led_185_device();
+    let leds = device.info().led_count();
+    let colors = led_colors(leds);
+    let first_of = |zone: usize| colors[device.info().zone_offset(zone)];
+    let (jrgb1, pipe1, onboard) = (first_of(0), first_of(4), first_of(5));
+
+    // Breathing, speed high, brightness 50 %: the controller's settings
+    // go back unsaved first, then the new ones.
+    let (index, mut settings) = settings_for(&device, "Breathing");
+    assert_eq!(index, 2);
+    settings.speed = 2;
+    settings.brightness = 5;
+    let mut current = config_answer(185);
+    current[184] = 1;
+    current[7] = 0x33;
+    device.transport.features.push_back(Ok(current.clone()));
+    device.set_mode(index, &settings, &colors).unwrap();
+
+    let mut expected = config_answer(185);
+    let breathing = |color| effect_slot(2, color, 0x16, 0x80);
+    slot(&mut expected, 1, breathing(jrgb1));
+    slot(&mut expected, 11, breathing(pipe1));
+    // onboard LED 0 and the 6 onboard slots after it (up to lightning)
+    for onboard_slot in 0..=6 {
+        slot(&mut expected, 74 + onboard_slot * 10, breathing(onboard));
+    }
+    current[184] = 0;
+    let transport = device.transport();
+    assert_eq!(transport.requested.last(), Some(&(0x52, 185)));
+    assert_eq!(transport.sent, [current, expected]);
+
+    // Direct enables per-LED data again before the colours.
+    let (index, settings) = settings_for(&device, "Direct");
+    device.set_mode(index, &settings, &colors).unwrap();
+    let sent = &device.transport().sent[2..];
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0][0], sent[0][74]), (0x52, 0x25));
+    assert_eq!(sent[1][..5], [0x53, 0x25, 0x06, 0x00, 0x00]);
+    device.set_mode(index, &settings, &colors).unwrap();
+    assert_eq!(device.transport().sent.len(), 6, "Direct always enables");
+
+    // Effects need every per-LED colour, random ones do not.
+    let (index, mut settings) = settings_for(&device, "Flashing");
+    assert!(device.set_mode(index, &settings, &colors[1..]).is_err());
+    settings.color_mode = ColorMode::Random;
+    device.set_mode(index, &settings, &[]).unwrap();
+    let packet = device.transport().sent.last().unwrap();
+    assert_eq!(
+        zone_bytes(packet, 1),
+        effect_slot(3, Rgb::BLACK, 0x29, 0x00)
+    );
+    assert!(device.set_mode(23, &settings, &colors).is_err());
+}
+
+#[test]
+fn mode_packet_185_without_onboard_leds() {
+    // MPG Z790-S WIFI: JRGB1 only; Meteor with random colours
+    let z790 = layout(0x7D88);
+    let mut settings = config_answer(SIZE_185);
+    settings[184] = 1;
+    settings[74 + 4] = 0x7F;
+    settings[74 + 8] = 0x40;
+    let color = [rgb(0xABCDEF)];
+    let effect = Effect {
+        mode: 7,
+        speed: 0,
+        brightness: 10,
+        random: true,
+    };
+    let packet = z790.mode_packet(&settings, &[(ZONE_J_RGB_1, &color)], effect);
+
+    assert_eq!(packet[184], 0);
+    assert_eq!(
+        zone_bytes(&packet, 1),
+        [7, 0xAB, 0xCD, 0xEF, 0x28, 0xAB, 0xCD, 0xEF, 0x00, 0]
+    );
+    // the onboard zone follows JRGB1 and syncs JRGB/JPIPE above lightning
+    assert_eq!(
+        zone_bytes(&packet, 74),
+        [7, 0xAB, 0xCD, 0xEF, 0xFF, 0xAB, 0xCD, 0xEF, 0x71, 0]
+    );
+}
+
+#[test]
+fn mode_packet_185_onboard_and_rainbow3() {
+    let board = Board185 {
+        pid: 0x1234,
+        ..boards::DEFAULT_185
+    };
+    let default = Layout185::new(board, 0x1234);
+    let mut settings = config_answer(SIZE_185);
+    settings[63] = 60;
+    let onboard = [rgb(0x0000AA), rgb(0x00BB00)];
+    let rainbow3 = [rgb(0x445566)];
+    // Fire, speed medium, brightness 70 %, random colours
+    let effect = Effect {
+        mode: 38,
+        speed: 1,
+        brightness: 7,
+        random: true,
+    };
+    let packet = default.mode_packet(
+        &settings,
+        &[
+            (ZONE_J_RAINBOW_3, &rainbow3),
+            (ZONE_ON_BOARD_LED_0, &onboard),
+        ],
+        effect,
+    );
+
+    assert_eq!(
+        &packet[53..64],
+        [38, 0x44, 0x55, 0x66, 0x1D, 0x44, 0x55, 0x66, 0x00, 4, 60]
+    );
+    assert_eq!(
+        zone_bytes(&packet, 74),
+        [38, 0, 0, 0xAA, 0x9D, 0, 0, 0xAA, 0x30, 0]
+    );
+    // above lightning the onboard slots keep their effect, take the colour
+    for onboard_slot in 1..=6 {
+        assert_eq!(
+            zone_bytes(&packet, 74 + onboard_slot * 10),
+            [0, 0, 0, 0xAA, 0, 0, 0, 0xAA, 0, 0]
+        );
+    }
+}
+
+#[test]
+fn modes_185_without_direct_and_761() {
+    // CREATOR TRX40 has no direct mode
+    let info = hid_info(0x1462, 0x7C59, (0x0001, 0x00));
+    let mut mock = MockTransport::default();
+    mock.features.push_back(Ok(config_answer(185)));
+    let identified = identify(&mut mock, 0x7C59, "", "MSI X", false).unwrap();
+    let device = device_for(&info, identified);
+    assert_eq!(device.modes(), modes::modes_185(false));
+
+    let info = hid_info(0x0DB0, 0x0076, (0xFF00, 0x01));
+    let identified = |dry_run| {
+        let mut mock = MockTransport::default();
+        mock.features.push_back(Ok(vec![0x52; 64]));
+        identify(
+            &mut mock,
+            0x0076,
+            "",
+            "MSI MPG X870E EDGE TI WIFI (MS-7E59)",
+            dry_run,
+        )
+        .unwrap()
+    };
+    let mut device = device_for(&info, identified(false));
+    assert_eq!(device.modes(), modes::modes_761());
+    let colors = led_colors(device.info().led_count());
+    let (index, settings) = settings_for(&device, "Direct");
+    device.set_mode(index, &settings, &colors).unwrap();
+    let mut reference = device_for(&info, identified(false));
+    reference.set_colors(&colors).unwrap();
+    assert_eq!(device.transport().sent, reference.transport().sent);
+
+    let mut unprobed = device_for(&info, identified(true));
+    assert!(unprobed.set_mode(index, &settings, &colors).is_err());
+    assert!(unprobed.transport().sent.is_empty());
+}
+
+/// Builds the device of `pid` with a configuration answer of `size` bytes.
+fn device_of(pid: u16, size: usize) -> MysticLightDevice<MockTransport> {
+    let info = hid_info(0x1462, pid, (0x0001, 0x00));
+    let mut mock = MockTransport::default();
+    mock.features.push_back(Ok(config_answer(size)));
+    device_for(&info, identify(&mut mock, pid, "", "MSI X", false).unwrap())
+}
+
+/// After every effect mode, `set_colors` must send what it sends on a
+/// freshly detected device: the packets of the colour path.
+fn assert_colors_end_every_effect(make: impl Fn() -> MysticLightDevice<MockTransport>) {
+    let mut fresh = make();
+    let colors = led_colors(fresh.info().led_count());
+    fresh.set_colors(&colors).unwrap();
+    // The enable packet (when there is one) and the colour packet(s)
+    let expected = fresh.transport().sent.clone();
+    let expected_colour = expected.last().unwrap().clone();
+
+    let modes = fresh.modes();
+    let mut checked = 0;
+
+    for (index, mode) in modes.iter().enumerate() {
+        if mode.value == u32::from(MODE_DIRECT_DUMMY) {
+            continue;
+        }
+
+        let mut device = make();
+        let settings = mode.defaults.clone();
+        device.set_mode(index, &settings, &colors).unwrap();
+        let before = device.transport().sent.len();
+
+        device.set_colors(&colors).unwrap();
+        let sent = &device.transport().sent[before..];
+
+        assert_eq!(
+            sent.last(),
+            Some(&expected_colour),
+            "{} then set_colors",
+            mode.name
+        );
+        // A second call needs no new enable packet either way
+        assert_eq!(sent.len(), expected.len(), "{} then set_colors", mode.name);
+        checked += 1;
+    }
+
+    assert!(checked > 0);
+}
+
+#[test]
+fn set_colors_after_mode_ends_the_effect_112_and_162() {
+    assert_colors_end_every_effect(|| legacy_device(112));
+    assert_colors_end_every_effect(|| legacy_device(162));
+}
+
+#[test]
+fn set_colors_after_mode_ends_the_effect_185_per_led() {
+    assert_colors_end_every_effect(per_led_185_device);
+
+    // The per-LED data is enabled again, not skipped as after set_colors
+    let mut device = per_led_185_device();
+    let colors = led_colors(device.info().led_count());
+    device.set_colors(&colors).unwrap();
+    let (index, settings) = settings_for(&device, "Breathing");
+    device.set_mode(index, &settings, &colors).unwrap();
+    let before = device.transport().sent.len();
+    device.set_colors(&colors).unwrap();
+    let sent = &device.transport().sent[before..];
+    assert_eq!((sent[0][0], sent[0][74]), (0x52, 0x25));
+    assert_eq!(sent[1][..2], [0x53, 0x25]);
+}
+
+#[test]
+fn set_colors_after_mode_ends_the_effect_185_static_and_zone_based() {
+    // CREATOR TRX40 has no direct mode: the static effect
+    assert_colors_end_every_effect(|| device_of(0x7C59, 185));
+    // 0x7C36 is zone based
+    assert_colors_end_every_effect(|| device_of(0x7C36, 185));
+}
+
+#[test]
+fn set_colors_after_mode_761_has_no_effects() {
+    // The 761-byte controller only has "Direct": nothing to end
+    assert_eq!(modes::modes_761().len(), 1);
 }

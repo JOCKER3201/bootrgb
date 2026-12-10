@@ -40,10 +40,31 @@
 //! Each report is followed by a 5 ms pause, because the panel holds the
 //! control pipe for tens of milliseconds per report.
 //!
+//! # Lighting modes
+//!
+//! The mode lists are OpenRGB's, chosen from the report format found at
+//! detection: ten modes for the legacy 0x71 controller
+//! (`RGBController_MSIMonitor`: Direct, Static, Breathing, Flashing,
+//! Lightning, Marquee, Meteor, Rainbow, Random, Off) and 28 for the 0x72
+//! controller (`RGBController_MSIMonitor72`). The 0x72 modes are sent
+//! exactly like OpenRGB's `ApplyMode(false)`: volatile, store byte 0.
+//!
+//! The legacy controller sends every mode update with its last byte
+//! (`last_bit`) set to 1, which OpenRGB's comment describes as "probably
+//! a write to device bit - 0x01 saves to device". bootrgb never stores to
+//! a device, so the legacy modes are sent with that byte 0 (as Direct
+//! mode is). Whether a legacy monitor then runs the effect without the
+//! byte is unverified; the 0x72 modes (store byte 0 in OpenRGB, too) are
+//! not affected. OpenRGB's `MODE_FLAG_AUTOMATIC_SAVE` flags of the legacy
+//! Marquee, Meteor, Rainbow, Random and Off modes are kept. The
+//! `MODE_FLAG_MANUAL_SAVE` flags of the 0x72 modes and
+//! `DeviceSaveMode()` are not ported. Dual-block monitors stay disabled
+//! (see below), so the 0x72 modes never fill the first colour array.
+//!
 //! # Not ported
 //!
-//! * The monitor's own effect modes and brightness/speed settings (the
-//!   boot tool only sets colours) and "Save To Device" (never written).
+//! * The monitor's brightness/speed settings outside the modes and "Save
+//!   To Device" (never written).
 //! * The dual-block versions 11, 13 and 15 (MPG273CQR, MPG343CQR,
 //!   MPG323CQR): OpenRGB stubs them out but keeps them disabled because
 //!   the per-LED split is unconfirmed. The "advanced" 0x82 versions 31
@@ -62,6 +83,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "msi_monitor";
@@ -95,6 +117,21 @@ const PACKET_72_ARRAY_A_INDEX: usize = 23;
 const PACKET_72_ARRAY_B_INDEX: usize = 95;
 const PACKET_72_ARRAY_SLOTS: usize = 24;
 const BRIGHTNESS_FULL: u8 = 100;
+
+// Mode values (`MSIMonitorController.h`).
+const LEGACY_MODE_OFF: u32 = 0x00;
+const LEGACY_MODE_BREATHING: u32 = 0x02;
+const LEGACY_MODE_FLASHING: u32 = 0x03;
+const LEGACY_MODE_LIGHTNING: u32 = 0x05;
+const LEGACY_MODE_MARQUEE: u32 = 0x06;
+const LEGACY_MODE_METEOR: u32 = 0x08;
+const LEGACY_MODE_RAINBOW: u32 = 0x1A;
+const LEGACY_MODE_RANDOM: u32 = 0x1F;
+
+const SPEED_LOW: u32 = 0;
+const SPEED_MEDIUM: u32 = 1;
+const SPEED_HIGH: u32 = 2;
+const BRIGHTNESS_MAX: u32 = 100;
 
 /// Fill order of the firmware (vendor `Direction`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +339,137 @@ fn build_direct_72(colors: &[Rgb], reverse: bool) -> [u8; PACKET_72_SIZE] {
 }
 
 // ---------------------------------------------------------------------------
+// Lighting modes
+// ---------------------------------------------------------------------------
+
+/// `RGBController_MSIMonitor`: the legacy controller's ten modes.
+fn legacy_modes() -> Vec<ModeInfo> {
+    let per_led = |name: &str, value: u32| ModeInfo::new(name, value).with_per_led_colors();
+    let automatic =
+        |name: &str, value: u32| ModeInfo::new(name, value).with_flags(ModeFlags::AUTOMATIC_SAVE);
+
+    vec![
+        per_led("Direct", u32::from(MODE_STATIC)),
+        per_led("Static", u32::from(MODE_STATIC)),
+        per_led("Breathing", LEGACY_MODE_BREATHING),
+        per_led("Flashing", LEGACY_MODE_FLASHING),
+        per_led("Lightning", LEGACY_MODE_LIGHTNING),
+        automatic("Marquee", LEGACY_MODE_MARQUEE),
+        automatic("Meteor", LEGACY_MODE_METEOR),
+        automatic("Rainbow", LEGACY_MODE_RAINBOW),
+        automatic("Random", LEGACY_MODE_RANDOM).with_random_colors(),
+        automatic("Off", LEGACY_MODE_OFF),
+    ]
+}
+
+/// How the colours of a 0x72 effect are chosen.
+#[derive(Clone, Copy)]
+enum Palette {
+    /// `MODE_COLORS_NONE`.
+    None,
+    /// `MODE_COLORS_MODE_SPECIFIC` with the given number of colours and
+    /// `MODE_FLAG_HAS_RANDOM_COLOR`.
+    Colors(usize),
+}
+
+/// `RGBController_MSIMonitor72`: the 0x72 controller's 28 modes.
+fn modes_72() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u32, palette: Palette| {
+        let info = ModeInfo::new(name, value)
+            .with_speed(SPEED_LOW, SPEED_HIGH, SPEED_MEDIUM)
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+        match palette {
+            Palette::None => info,
+            Palette::Colors(count) => info
+                .with_mode_colors(count, count, &vec![Rgb::BLACK; count])
+                .with_random_colors(),
+        }
+    };
+
+    vec![
+        ModeInfo::new("Direct", 1)
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_per_led_colors(),
+        ModeInfo::new("Static", 1)
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_mode_colors(1, 1, &[Rgb::BLACK]),
+        effect("Breathing", 2, Palette::Colors(1)),
+        effect("Flashing", 3, Palette::Colors(2)),
+        effect("Double Flashing", 4, Palette::Colors(2)),
+        effect("Lightning", 5, Palette::Colors(1)),
+        effect("Scanner", 6, Palette::Colors(1)),
+        effect("Meteor", 7, Palette::Colors(1)),
+        effect("Water Drop", 8, Palette::Colors(1)),
+        effect("Rainbow", 9, Palette::None),
+        effect("Color Ring", 15, Palette::Colors(1)),
+        effect("Planetary", 16, Palette::Colors(1)),
+        effect("Double Meteor", 17, Palette::Colors(1)),
+        effect("Energy", 18, Palette::Colors(1)),
+        effect("Blink", 19, Palette::Colors(1)),
+        effect("Clock", 20, Palette::Colors(1)),
+        effect("Color Pulse", 21, Palette::Colors(1)),
+        effect("Color Shift", 22, Palette::Colors(2)),
+        effect("Color Wave", 23, Palette::Colors(2)),
+        effect("Marquee", 24, Palette::Colors(1)),
+        effect("Spectrum Cycle", 25, Palette::None),
+        effect("Rainbow Wave", 26, Palette::None),
+        effect("Visor", 27, Palette::Colors(1)),
+        effect("JRainbow", 28, Palette::None),
+        effect("Rainbow Flashing", 29, Palette::None),
+        effect("Rainbow Double Flashing", 30, Palette::None),
+        effect("Rainbow Line", 33, Palette::None),
+        ModeInfo::new("Off", 0),
+    ]
+}
+
+/// `RGBController_MSIMonitor72::ApplyMode(false)`: the 0x72 report of one
+/// mode. Per-LED modes paint `colors`, mode-specific colours paint the
+/// first mode colour on every LED, other modes leave the palette clear.
+fn build_mode_72(
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+    led_count: usize,
+    reverse: bool,
+) -> [u8; PACKET_72_SIZE] {
+    let mut color1 = Rgb::BLACK;
+    let mut color2 = Rgb::BLACK;
+    let mut user_palette = false;
+    let mut led_colors: Vec<Rgb> = Vec::new();
+
+    match settings.color_mode {
+        ColorMode::PerLed => {
+            user_palette = true;
+            led_colors = colors.to_vec();
+            color1 = led_colors.first().copied().unwrap_or(Rgb::BLACK);
+        }
+        ColorMode::ModeSpecific => {
+            user_palette = true;
+            color1 = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+            color2 = settings.colors.get(1).copied().unwrap_or(Rgb::BLACK);
+            led_colors = vec![color1; led_count];
+        }
+        ColorMode::None | ColorMode::Random => {}
+    }
+
+    if reverse {
+        led_colors.reverse();
+    }
+
+    build_packet_72(&Mode72 {
+        mode: mode.value as u8,
+        speed: settings.speed as u8,
+        brightness: settings.brightness as u8,
+        color1,
+        color2,
+        user_palette,
+        store: false,
+        led_colors: &led_colors,
+        fill_both_arrays: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Device
 // ---------------------------------------------------------------------------
 
@@ -364,6 +532,27 @@ struct MsiMonitor<T: Transport> {
     io: T,
 }
 
+impl<T: Transport> MsiMonitor<T> {
+    /// One feature report, followed by the pause the panel needs.
+    fn send_report(&mut self, report: &[u8], what: &str) -> Result<(), Error> {
+        let written = self
+            .io
+            .send_feature(report)
+            .map_err(|err| Error::io(format!("{}: {what}", self.info.name), err))?;
+        self.io.pause(PIPE_IDLE);
+
+        if written != report.len() {
+            return Err(Error::protocol(format!(
+                "{}: short feature report ({written} of {} bytes)",
+                self.info.name,
+                report.len()
+            )));
+        }
+
+        Ok(())
+    }
+}
+
 impl<T: Transport> Device for MsiMonitor<T> {
     fn info(&self) -> &DeviceInfo {
         &self.info
@@ -384,21 +573,40 @@ impl<T: Transport> Device for MsiMonitor<T> {
             Format::Packet72 { reverse, .. } => build_direct_72(colors, reverse).to_vec(),
         };
 
-        let written = self
-            .io
-            .send_feature(&report)
-            .map_err(|err| Error::io(format!("{}: writing colours", self.info.name), err))?;
-        self.io.pause(PIPE_IDLE);
+        self.send_report(&report, "writing colours")
+    }
 
-        if written != report.len() {
-            return Err(Error::protocol(format!(
-                "{}: short feature report ({written} of {} bytes)",
-                self.info.name,
-                report.len()
-            )));
+    fn modes(&self) -> Vec<ModeInfo> {
+        match self.format {
+            Format::Legacy71 => legacy_modes(),
+            Format::Packet72 { .. } => modes_72(),
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{}: no mode {index}", self.info.name))
+            })?;
+
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
         }
 
-        Ok(())
+        let report: Vec<u8> = match self.format {
+            // OpenRGB sends the store byte 1 here; never store to the device.
+            Format::Legacy71 => build_legacy_packet(mode.value as u8, colors, false).to_vec(),
+            Format::Packet72 { leds, reverse } => {
+                build_mode_72(&mode, settings, colors, leds, reverse).to_vec()
+            }
+        };
+
+        self.send_report(&report, "writing a mode")
     }
 }
 
@@ -574,6 +782,7 @@ mod tests {
 
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::check_modes;
     use crate::openrgb::{OpenRgbMode, OpenRgbZone};
 
     #[derive(Default)]
@@ -915,11 +1124,280 @@ mod tests {
         assert_eq!(import_colors(&controller), Some(vec![Rgb::WHITE; 3]));
     }
 
+    fn settings_of(modes: &[ModeInfo], name: &str) -> (usize, ModeSettings) {
+        let index = crate::mode::find_mode(modes, name).unwrap();
+        (
+            index,
+            modes[index].settings(&crate::mode::ModeChoice::new(name)),
+        )
+    }
+
+    fn modern(leds: usize, reverse: bool) -> MsiMonitor<Script> {
+        monitor(Format::Packet72 { leds, reverse })
+    }
+
+    #[test]
+    fn mode_lists_are_consistent_and_complete() {
+        let legacy = legacy_modes();
+        let modern = modes_72();
+
+        assert!(check_modes(&legacy).is_empty());
+        assert!(check_modes(&modern).is_empty());
+        assert_eq!(legacy.len(), 10);
+        assert_eq!(modern.len(), 28);
+
+        let names: Vec<&str> = legacy.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Lightning",
+                "Marquee",
+                "Meteor",
+                "Rainbow",
+                "Random",
+                "Off"
+            ]
+        );
+        assert!(legacy[5..].iter().all(ModeInfo::saves_automatically));
+        assert!(legacy[..5].iter().all(|mode| !mode.saves_automatically()));
+        assert_eq!(legacy[8].defaults.color_mode, ColorMode::Random);
+        assert_eq!(legacy[0].defaults.color_mode, ColorMode::PerLed);
+
+        assert!(modern.iter().all(|mode| !mode.saves_automatically()));
+        let flashing = &modern[3];
+        assert_eq!(flashing.name, "Flashing");
+        assert_eq!((flashing.colors_min, flashing.colors_max), (2, 2));
+        assert_eq!(
+            (
+                flashing.speed_min,
+                flashing.speed_max,
+                flashing.defaults.speed
+            ),
+            (0, 2, 1)
+        );
+        assert_eq!(flashing.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            flashing.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(modern[1].color_modes(), [ColorMode::ModeSpecific]);
+        assert_eq!(modern[9].name, "Rainbow");
+        assert_eq!(modern[9].color_modes(), [ColorMode::None]);
+        assert_eq!(modern[27].name, "Off");
+        assert!(!modern[27].has_brightness());
+    }
+
+    #[test]
+    fn modes_follow_the_report_format() {
+        assert_eq!(monitor(Format::Legacy71).modes().len(), 10);
+        assert_eq!(modern(9, false).modes().len(), 28);
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors() {
+        let mut device = modern(9, false);
+        let modes = device.modes();
+        let (index, settings) = settings_of(&modes, "Direct");
+        device.set_mode(index, &settings, &ramp(9)).unwrap();
+
+        assert_eq!(device.io.features.len(), 1);
+        assert_eq!(device.io.features[0], build_direct_72(&ramp(9), false));
+
+        let mut legacy = monitor(Format::Legacy71);
+        let modes = legacy.modes();
+        let (index, settings) = settings_of(&modes, "Direct");
+        legacy.set_mode(index, &settings, &ramp(9)).unwrap();
+        assert_eq!(
+            legacy.io.features[0],
+            build_legacy_packet(MODE_STATIC, &ramp(9), false)
+        );
+    }
+
+    #[test]
+    fn breathing_72_carries_speed_brightness_and_colour() {
+        let mut device = modern(9, false);
+        let modes = device.modes();
+        let (index, mut settings) = settings_of(&modes, "Breathing");
+        settings.speed = 2;
+        settings.brightness = 40;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        device.set_mode(index, &settings, &ramp(9)).unwrap();
+
+        let packet = &device.io.features[0];
+        assert_eq!(packet.len(), 168);
+        assert_eq!(packet[0], 0x72);
+        for base in [1, 12] {
+            assert_eq!(
+                &packet[base..base + 11],
+                &[2, 1, 2, 3, 2, 40, 0, 0, 0, 0x80, 0]
+            );
+        }
+        // The mode colour paints every LED of the second array.
+        assert!(packet[23..95].iter().all(|&byte| byte == 0));
+        for slot in 0..9 {
+            assert_eq!(&packet[95 + slot * 3..98 + slot * 3], &[1, 2, 3]);
+        }
+        assert!(packet[122..167].iter().all(|&byte| byte == 0));
+        assert_eq!(packet[167], 0, "volatile");
+        assert_eq!(device.io.pauses, vec![Duration::from_millis(5)]);
+    }
+
+    #[test]
+    fn two_colour_mode_72_fills_the_second_colour() {
+        let mut device = modern(8, true);
+        let modes = device.modes();
+        let (index, mut settings) = settings_of(&modes, "Color Wave");
+        settings.colors = vec![Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)];
+        device.set_mode(index, &settings, &ramp(8)).unwrap();
+
+        let packet = &device.io.features[0];
+        assert_eq!(&packet[1..12], &[23, 9, 8, 7, 1, 100, 6, 5, 4, 0x80, 0]);
+        assert_eq!(&packet[95..98], &[9, 8, 7]);
+        assert_eq!(&packet[116..119], &[9, 8, 7]);
+        assert!(packet[119..167].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn random_colours_72_clear_the_palette() {
+        let mut device = modern(9, false);
+        let modes = device.modes();
+        let (index, mut settings) = settings_of(&modes, "Meteor");
+        settings.color_mode = ColorMode::Random;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        device.set_mode(index, &settings, &ramp(9)).unwrap();
+
+        let packet = &device.io.features[0];
+        assert_eq!(&packet[1..12], &[7, 0, 0, 0, 1, 100, 0, 0, 0, 0, 0]);
+        assert!(packet[12 + 11..167].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn rainbow_and_off_72_send_no_palette() {
+        let mut device = modern(9, false);
+        let modes = device.modes();
+        let (index, mut settings) = settings_of(&modes, "Rainbow Wave");
+        settings.speed = 0;
+        settings.brightness = 100;
+        device.set_mode(index, &settings, &ramp(9)).unwrap();
+        let (index, settings) = settings_of(&modes, "Off");
+        device.set_mode(index, &settings, &ramp(9)).unwrap();
+
+        assert_eq!(
+            &device.io.features[0][1..12],
+            &[26, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&device.io.features[1][1..12], &[0; 11]);
+        assert!(device.io.features[1][12..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn static_72_paints_the_mode_colour_mirrored_models_alike() {
+        let mut device = modern(8, true);
+        let modes = device.modes();
+        let (index, mut settings) = settings_of(&modes, "Static");
+        settings.colors = vec![Rgb::new(200, 100, 50)];
+        settings.brightness = 70;
+        device.set_mode(index, &settings, &ramp(8)).unwrap();
+
+        let packet = &device.io.features[0];
+        assert_eq!(&packet[1..12], &[1, 200, 100, 50, 0, 70, 0, 0, 0, 0x80, 0]);
+        assert_eq!(&packet[95..98], &[200, 100, 50]);
+        assert_eq!(&packet[116..119], &[200, 100, 50]);
+    }
+
+    #[test]
+    fn per_led_colours_in_a_mode_are_mirrored_for_right_to_left_models() {
+        let mut device = modern(8, true);
+        let mode = modes_72()[0].clone();
+        let mut settings = mode.settings(&crate::mode::ModeChoice::new("Direct"));
+        settings.color_mode = ColorMode::PerLed;
+        let packet = build_mode_72(&mode, &settings, &ramp(8), 8, true);
+
+        assert_eq!(&packet[2..5], &[10, 100, 200]);
+        assert_eq!(&packet[95..98], &[17, 107, 207]);
+        device.set_mode(0, &settings, &ramp(8)).unwrap();
+    }
+
+    #[test]
+    fn legacy_modes_use_the_volatile_report_with_the_mode_value() {
+        let mut device = monitor(Format::Legacy71);
+        let modes = device.modes();
+
+        for (name, value) in [
+            ("Static", 1u8),
+            ("Breathing", 2),
+            ("Flashing", 3),
+            ("Lightning", 5),
+            ("Marquee", 6),
+            ("Meteor", 8),
+            ("Rainbow", 0x1A),
+            ("Random", 0x1F),
+            ("Off", 0),
+        ] {
+            let (index, settings) = settings_of(&modes, name);
+            device.set_mode(index, &settings, &ramp(9)).unwrap();
+            let packet = device.io.features.last().unwrap();
+
+            assert_eq!(packet.len(), 78, "{name}");
+            assert_eq!(
+                packet,
+                &build_legacy_packet(value, &ramp(9), false),
+                "{name}"
+            );
+            assert_eq!(packet[12], value, "{name}");
+            assert_eq!(packet[0], 0x71, "{name}");
+            assert_eq!(packet[77], 0, "{name}: never stored");
+            assert_eq!(&packet[50..53], &[10, 100, 200], "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_mode_index_is_rejected_without_writing() {
+        let mut device = modern(9, false);
+        let settings = ModeSettings::default();
+
+        assert!(device.set_mode(99, &settings, &ramp(9)).is_err());
+        assert!(device.io.features.is_empty());
+    }
+
     #[test]
     fn driver_is_registered() {
         let drivers = drivers();
 
         assert_eq!(drivers.len(), 1);
         assert_eq!(drivers[0].name(), "msi_monitor");
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // Both report formats put the mode in every colour report (legacy
+        // 0x71: mode byte 1, 0x72: static mode), so nothing is cached.
+        for format in [
+            Format::Legacy71,
+            Format::Packet72 {
+                leds: 9,
+                reverse: false,
+            },
+            Format::Packet72 {
+                leds: 8,
+                reverse: true,
+            },
+        ] {
+            let colors = ramp(format.leds());
+            let mut fresh = monitor(format);
+            fresh.set_colors(&colors).unwrap();
+
+            let mut device = monitor(format);
+            let modes = device.modes();
+            let (index, settings) = settings_of(&modes, "Breathing");
+            device.set_mode(index, &settings, &colors).unwrap();
+            let after_mode = device.io.features.len();
+            device.set_colors(&colors).unwrap();
+            assert_eq!(device.io.features[after_mode..], fresh.io.features);
+        }
     }
 }

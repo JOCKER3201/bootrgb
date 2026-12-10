@@ -56,6 +56,12 @@
 //!   neither: the colours stay until the controller's own timeout and are not
 //!   refreshed. Nothing is ever saved to the device.
 //! - The 33 ms rate limit of OpenRGB's updates is not needed.
+//!
+//! # Modes
+//!
+//! OpenRGB offers exactly one mode, "Direct" (value 0, per-LED colours); its
+//! `DeviceUpdateMode()` sends the colours with `SetDirectColor`, which is what
+//! `set_colors` does. There are no hardware effects and no zone modes.
 
 use std::io;
 use std::time::Duration;
@@ -65,6 +71,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "corsair_commander_core";
@@ -100,6 +107,9 @@ const PACKET_SIZE_V1: usize = 1025;
 const PACKET_SIZE_V2: usize = 97;
 const PACKET_SIZE_V3: usize = 65;
 const PACKET_SIZE_XT: usize = 385;
+
+/// `CORSAIR_COMMANDER_CORE_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0;
 
 const FAN_HEADERS: usize = 6;
 const LEDS_PER_FAN_HEADER: usize = 34;
@@ -454,6 +464,23 @@ impl Device for CommanderCore {
 
         let data = pack_colors(&self.info.zones, colors);
         self.link.write_colors(&data)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match self.modes().get(index).map(|mode| mode.value) {
+            // DeviceUpdateMode(): SetDirectColor
+            Some(MODE_DIRECT) => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("no mode {index}"))),
+        }
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -998,6 +1025,35 @@ mod tests {
         assert!(wake < data);
 
         assert!(device.set_colors(&colors[..3]).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_sends_the_colours() {
+        use crate::mode::{check_modes, ColorMode};
+
+        let n = node(PID_CORE, Some(0), 0xFF42);
+        let (link, fake) = fake_link(PID_CORE, [2, 0, 0], &[24]);
+        let (mut device, _) = start(&n, NAME_CORE, link, false).unwrap();
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(device.zone_modes(0).is_empty());
+
+        let colors = vec![Rgb::new(9, 8, 7); device.info.led_count()];
+        fake.lock().unwrap().written.clear();
+        device
+            .set_mode(0, &modes[0].defaults.clone(), &colors)
+            .unwrap();
+        let via_mode = fake.lock().unwrap().written.clone();
+
+        fake.lock().unwrap().written.clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(via_mode, fake.lock().unwrap().written);
+        assert!(device.set_mode(1, &modes[0].defaults, &colors).is_err());
     }
 
     #[test]

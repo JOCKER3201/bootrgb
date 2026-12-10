@@ -7,6 +7,25 @@
 //! Ported from OpenRGB 1.1 `AsusAuraCoreController` and
 //! `RGBController_AsusAuraCore`.
 //!
+//! # Lighting modes
+//!
+//! The mode lists are OpenRGB's, per device kind (see [`modes_for`]):
+//! the keyboard has Static, Breathing and Color Cycle (three modes), the
+//! GA15DH has Static, Breathing, Color Cycle, Rainbow, Strobe, Comet,
+//! Flash & Dash, Irradiation and Direct (nine). Faithful to OpenRGB 1.1,
+//! the GA15DH "Direct" entry is a copy of its Static entry with the name,
+//! value and flags of Direct (a quirk of `SetupGA15DH`).
+//!
+//! A mode is sent as OpenRGB's `DeviceUpdateMode` does: a keyboard mode with
+//! per-LED colours sends one `B3` update per zone, any other mode one `B3`
+//! update for zone 0 with the first mode colour (black when the mode has
+//! none), each followed by `B5` (set) and `B4` (apply). The speed byte is
+//! `0xFF` for modes without a speed, the direction byte is 1 only for the
+//! right direction of a left/right mode. GA15DH "Direct" is the colour path
+//! of `set_colors`. Nothing is stored by an extra command; see the notes in
+//! `asus_aura_core.rs` for what the apply report may keep on the four-zone
+//! keyboards.
+//!
 //! # Detection
 //!
 //! Every hidraw node of vendor 0x0B05 and product 0x1854, 0x1866 or 0x1869
@@ -43,6 +62,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDeviceInfo, BUS_USB};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::{FeatureIo, ASUS_VID};
@@ -63,6 +83,19 @@ const COMMAND_SET: u8 = 0xB5;
 const COMMAND_DIRECT: u8 = 0xBC;
 
 const MODE_STATIC: u8 = 0;
+const MODE_BREATHING: u32 = 1;
+const MODE_SPECTRUM_CYCLE: u32 = 2;
+const MODE_RAINBOW: u32 = 3;
+const MODE_STROBE: u32 = 10;
+const MODE_COMET: u32 = 11;
+const MODE_FLASH_AND_DASH: u32 = 12;
+const MODE_IRRADIATION: u32 = 17;
+/// "Not a real mode - but need a way to differentiate" (OpenRGB).
+const MODE_DIRECT: u32 = 255;
+
+const SPEED_SLOW: u32 = 0xE1;
+const SPEED_NORMAL: u32 = 0xEB;
+const SPEED_FAST: u32 = 0xF5;
 /// The speed OpenRGB sends for modes without a speed.
 const SPEED_NONE: u8 = 0xFF;
 
@@ -130,6 +163,44 @@ impl Kind {
         match self {
             Kind::Keyboard => DeviceKind::Keyboard,
             Kind::Ga15dh => DeviceKind::LedStrip,
+        }
+    }
+}
+
+/// The modes of a device kind, as `SetupKeyboard` and `SetupGA15DH` push
+/// them.
+fn modes_for(kind: Kind) -> Vec<ModeInfo> {
+    match kind {
+        Kind::Keyboard => vec![
+            ModeInfo::new("Static", u32::from(MODE_STATIC)).with_per_led_colors(),
+            ModeInfo::new("Breathing", MODE_BREATHING).with_per_led_colors(),
+            ModeInfo::new("Color Cycle", MODE_SPECTRUM_CYCLE),
+        ],
+        Kind::Ga15dh => {
+            let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOW, SPEED_FAST, SPEED_NORMAL);
+            let black = [Rgb::BLACK];
+            let mut direct = ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors();
+
+            // The copy of Static keeps its colour count limits
+            direct.colors_min = 1;
+            direct.colors_max = 1;
+
+            vec![
+                ModeInfo::new("Static", u32::from(MODE_STATIC)).with_mode_colors(1, 1, &black),
+                speed(ModeInfo::new("Breathing", MODE_BREATHING)).with_mode_colors(
+                    1,
+                    2,
+                    &[Rgb::BLACK, Rgb::BLACK],
+                ),
+                speed(ModeInfo::new("Color Cycle", MODE_SPECTRUM_CYCLE)),
+                speed(ModeInfo::new("Rainbow", MODE_RAINBOW))
+                    .with_directions(ModeFlags::DIRECTION_LR, Direction::Right),
+                ModeInfo::new("Strobe", MODE_STROBE).with_mode_colors(1, 1, &black),
+                ModeInfo::new("Comet", MODE_COMET).with_mode_colors(1, 1, &black),
+                ModeInfo::new("Flash & Dash", MODE_FLASH_AND_DASH).with_mode_colors(1, 1, &black),
+                ModeInfo::new("Irradiation", MODE_IRRADIATION),
+                direct,
+            ]
         }
     }
 }
@@ -323,6 +394,23 @@ impl AuraCore {
         Ok(())
     }
 
+    /// `SendUpdate`, `SendSet` and `SendApply` for one zone.
+    fn update_zone(
+        &mut self,
+        zone: u8,
+        mode: u8,
+        speed: u8,
+        dir: u8,
+        color: Rgb,
+    ) -> Result<(), Error> {
+        let update = update_packet(&self.desc, zone, mode, speed, dir, color);
+        self.send(&update, "setting a zone")?;
+        let set = set_packet(&self.desc);
+        self.send(&set, "sending set")?;
+        let apply = apply_packet(&self.desc);
+        self.send(&apply, "sending apply")
+    }
+
     /// OpenRGB reads and ignores the answers.
     fn read_answer(&mut self) {
         let mut buffer = [0u8; MESSAGE_SIZE];
@@ -349,13 +437,7 @@ impl Device for AuraCore {
         match self.desc.kind {
             Kind::Keyboard => {
                 for (zone, &color) in colors.iter().enumerate() {
-                    let update =
-                        update_packet(&self.desc, zone as u8, MODE_STATIC, SPEED_NONE, 0, color);
-                    self.send(&update, "setting a zone")?;
-                    let set = set_packet(&self.desc);
-                    self.send(&set, "sending set")?;
-                    let apply = apply_packet(&self.desc);
-                    self.send(&apply, "sending apply")?;
+                    self.update_zone(zone as u8, MODE_STATIC, SPEED_NONE, 0, color)?;
                 }
             }
             Kind::Ga15dh => {
@@ -376,6 +458,69 @@ impl Device for AuraCore {
                     self.send(&packet, "sending colours")?;
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        modes_for(self.desc.kind)
+    }
+
+    /// `DeviceUpdateMode` (and `DeviceUpdateLEDs` for per-LED colours).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        if mode.value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        if self.desc.kind == Kind::Ga15dh && !self.handshake_done {
+            // OpenRGB handshakes in the constructor
+            self.handshake()?;
+            self.handshake_done = true;
+        }
+
+        // The strip leaves its direct mode as soon as an update goes out, so
+        // the next colour write must announce it again, also after an error
+        self.direct_started = false;
+
+        let speed = if mode.has_speed() {
+            settings.speed as u8
+        } else {
+            SPEED_NONE
+        };
+        let dir =
+            u8::from(mode.has(ModeFlags::DIRECTION_LR) && settings.direction == Direction::Right);
+
+        if settings.color_mode == ColorMode::PerLed {
+            if colors.len() != self.desc.num_leds {
+                return Err(Error::config(format!(
+                    "{} takes {} colours, got {}",
+                    self.info.name,
+                    self.desc.num_leds,
+                    colors.len()
+                )));
+            }
+
+            for (zone, &color) in colors.iter().enumerate() {
+                self.update_zone(zone as u8, mode.value as u8, speed, dir, color)?;
+            }
+        } else {
+            let color = match settings.color_mode {
+                ColorMode::ModeSpecific => settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+                _ => Rgb::BLACK,
+            };
+
+            self.update_zone(0, mode.value as u8, speed, dir, color)?;
         }
 
         Ok(())
@@ -486,6 +631,7 @@ mod tests {
     use super::super::testing::{node, FakeIo};
     use super::*;
     use crate::dmi::DmiInfo;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
 
     fn keyboard() -> Descriptor {
@@ -764,5 +910,317 @@ mod tests {
         ] {
             assert!(import_with(&wrong, &nodes).is_none());
         }
+    }
+
+    fn settings_for(device: &AuraCore, name: &str, choice: ModeChoice) -> (usize, ModeSettings) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        (index, modes[index].settings(&choice))
+    }
+
+    #[test]
+    fn mode_lists_follow_openrgb() {
+        let keyboard = modes_for(Kind::Keyboard);
+        let strip = modes_for(Kind::Ga15dh);
+
+        assert!(check_modes(&keyboard).is_empty());
+        assert!(check_modes(&strip).is_empty());
+
+        let names = |modes: &[ModeInfo]| -> Vec<String> {
+            modes.iter().map(|mode| mode.name.clone()).collect()
+        };
+        assert_eq!(names(&keyboard), ["Static", "Breathing", "Color Cycle"]);
+        assert_eq!(
+            names(&strip),
+            [
+                "Static",
+                "Breathing",
+                "Color Cycle",
+                "Rainbow",
+                "Strobe",
+                "Comet",
+                "Flash & Dash",
+                "Irradiation",
+                "Direct"
+            ]
+        );
+
+        let values: Vec<u32> = strip.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0, 1, 2, 3, 10, 11, 12, 17, 255]);
+
+        // Keyboard: per-LED colours, no parameters
+        assert_eq!(keyboard[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(keyboard[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(keyboard[2].flags, ModeFlags::NONE);
+        assert_eq!(keyboard[2].defaults.color_mode, ColorMode::None);
+
+        // Strip: Breathing has speed and one or two colours
+        let breathing = &strip[1];
+        assert!(breathing.has_speed() && breathing.has_mode_colors());
+        assert_eq!(
+            (
+                breathing.speed_min,
+                breathing.speed_max,
+                breathing.defaults.speed
+            ),
+            (0xE1, 0xF5, 0xEB)
+        );
+        assert_eq!((breathing.colors_min, breathing.colors_max), (1, 2));
+        assert_eq!(breathing.defaults.colors.len(), 2);
+
+        let rainbow = &strip[3];
+        assert_eq!(rainbow.flags, ModeFlags::SPEED | ModeFlags::DIRECTION_LR);
+        assert_eq!(rainbow.defaults.direction, Direction::Right);
+        assert_eq!(rainbow.defaults.color_mode, ColorMode::None);
+
+        // The quirk: Direct is a Static copy with per-LED colours only
+        let direct = &strip[8];
+        assert_eq!(direct.flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+
+        // None of them saves by itself
+        assert!(strip
+            .iter()
+            .chain(&keyboard)
+            .all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn device_modes_depend_on_the_kind() {
+        let keyboard = device(Kind::Keyboard, FakeIo::new());
+        let strip = device(Kind::Ga15dh, FakeIo::new());
+
+        assert_eq!(keyboard.modes().len(), 3);
+        assert_eq!(strip.modes().len(), 9);
+        assert!(keyboard.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn keyboard_static_mode_matches_the_colour_path() {
+        let colors = [
+            Rgb::new(1, 0, 0),
+            Rgb::new(0, 2, 0),
+            Rgb::new(0, 0, 3),
+            Rgb::WHITE,
+        ];
+
+        let io = FakeIo::new();
+        let reference = io.sent_handle();
+        device(Kind::Keyboard, io).set_colors(&colors).unwrap();
+
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut keyboard = device(Kind::Keyboard, io);
+        let (index, settings) = settings_for(&keyboard, "Static", ModeChoice::new("Static"));
+        keyboard.set_mode(index, &settings, &colors).unwrap();
+
+        assert_eq!(*sent.lock().unwrap(), *reference.lock().unwrap());
+    }
+
+    #[test]
+    fn keyboard_breathing_sends_every_zone_with_its_mode_value() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut keyboard = device(Kind::Keyboard, io);
+        let colors = [
+            Rgb::new(10, 11, 12),
+            Rgb::new(20, 21, 22),
+            Rgb::new(30, 31, 32),
+            Rgb::new(40, 41, 42),
+        ];
+        let (index, settings) = settings_for(&keyboard, "Breathing", ModeChoice::new("Breathing"));
+        keyboard.set_mode(index, &settings, &colors).unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 12);
+        assert_eq!(&sent[0][..9], &[0x5D, 0xB3, 1, 1, 10, 11, 12, 0xFF, 0]);
+        assert_eq!(&sent[3][..9], &[0x5D, 0xB3, 2, 1, 20, 21, 22, 0xFF, 0]);
+        assert_eq!(&sent[9][..9], &[0x5D, 0xB3, 4, 1, 40, 41, 42, 0xFF, 0]);
+        assert_eq!(&sent[10][..2], &[0x5D, 0xB5]);
+        assert_eq!(&sent[11][..2], &[0x5D, 0xB4]);
+    }
+
+    #[test]
+    fn keyboard_colour_cycle_updates_zone_zero_only() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut keyboard = device(Kind::Keyboard, io);
+        let (index, settings) =
+            settings_for(&keyboard, "Color Cycle", ModeChoice::new("Color Cycle"));
+        keyboard
+            .set_mode(index, &settings, &[Rgb::WHITE; 4])
+            .unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(&sent[0][..9], &[0x5D, 0xB3, 1, 2, 0, 0, 0, 0xFF, 0]);
+        assert_eq!(&sent[1][..2], &[0x5D, 0xB5]);
+        assert_eq!(&sent[2][..2], &[0x5D, 0xB4]);
+    }
+
+    #[test]
+    fn keyboard_per_led_mode_needs_four_colours() {
+        let mut keyboard = device(Kind::Keyboard, FakeIo::new());
+        let (index, settings) = settings_for(&keyboard, "Breathing", ModeChoice::new("Breathing"));
+        assert!(keyboard.set_mode(index, &settings, &[Rgb::WHITE]).is_err());
+        assert!(keyboard.set_mode(7, &settings, &[Rgb::WHITE; 4]).is_err());
+    }
+
+    #[test]
+    fn strip_breathing_sends_speed_and_first_colour() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut strip = device(Kind::Ga15dh, io);
+        let choice = ModeChoice {
+            speed: Some(0xF0),
+            colors: Some(vec![Rgb::new(9, 8, 7), Rgb::new(1, 2, 3)]),
+            ..ModeChoice::new("Breathing")
+        };
+        let (index, settings) = settings_for(&strip, "Breathing", choice);
+        strip.set_mode(index, &settings, &[Rgb::BLACK; 20]).unwrap();
+
+        let sent = sent.lock().unwrap();
+        // handshake (id string, query), update, set, apply
+        assert_eq!(sent.len(), 5);
+        assert!(sent.iter().all(|packet| packet.len() == 64));
+        assert_eq!(&sent[0][1..5], b"ASUS");
+        assert_eq!(&sent[1][..6], &[0x5E, 5, 0x20, 0x31, 0, 0x10]);
+        assert_eq!(&sent[2][..9], &[0x5E, 0xB3, 0, 1, 9, 8, 7, 0xF0, 0]);
+        assert_eq!(&sent[3][..2], &[0x5E, 0xB5]);
+        assert_eq!(&sent[4][..2], &[0x5E, 0xB4]);
+    }
+
+    #[test]
+    fn strip_static_without_speed_sends_ff() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut strip = device(Kind::Ga15dh, io);
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(4, 5, 6)]),
+            ..ModeChoice::new("Static")
+        };
+        let (index, settings) = settings_for(&strip, "Static", choice);
+        strip.set_mode(index, &settings, &[Rgb::BLACK; 20]).unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(&sent[2][..9], &[0x5E, 0xB3, 0, 0, 4, 5, 6, 0xFF, 0]);
+    }
+
+    #[test]
+    fn strip_rainbow_direction_byte() {
+        for (direction, byte) in [(Direction::Right, 1), (Direction::Left, 0)] {
+            let io = FakeIo::new();
+            let sent = io.sent_handle();
+            let mut strip = device(Kind::Ga15dh, io);
+            let choice = ModeChoice {
+                direction: Some(direction),
+                speed: Some(0xE1),
+                ..ModeChoice::new("Rainbow")
+            };
+            let (index, settings) = settings_for(&strip, "Rainbow", choice);
+            strip.set_mode(index, &settings, &[Rgb::BLACK; 20]).unwrap();
+
+            let sent = sent.lock().unwrap();
+            assert_eq!(&sent[2][..9], &[0x5E, 0xB3, 0, 3, 0, 0, 0, 0xE1, byte]);
+        }
+    }
+
+    #[test]
+    fn strip_modes_without_colours_send_black() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut strip = device(Kind::Ga15dh, io);
+        let (index, settings) = settings_for(&strip, "Irradiation", ModeChoice::new("Irradiation"));
+        strip.set_mode(index, &settings, &[Rgb::WHITE; 20]).unwrap();
+
+        assert_eq!(
+            &sent.lock().unwrap()[2][..9],
+            &[0x5E, 0xB3, 0, 17, 0, 0, 0, 0xFF, 0]
+        );
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(9, 8, 7); 20];
+
+        // The keyboard has no direct mode: the colours are static updates
+        let keyboard_colors = [
+            Rgb::new(1, 0, 0),
+            Rgb::new(0, 2, 0),
+            Rgb::new(0, 0, 3),
+            Rgb::WHITE,
+        ];
+        let io = FakeIo::new();
+        let reference = io.sent_handle();
+        device(Kind::Keyboard, io)
+            .set_colors(&keyboard_colors)
+            .unwrap();
+
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut keyboard = device(Kind::Keyboard, io);
+        let (index, settings) = settings_for(&keyboard, "Breathing", ModeChoice::new("Breathing"));
+        keyboard
+            .set_mode(index, &settings, &keyboard_colors)
+            .unwrap();
+        sent.lock().unwrap().clear();
+        keyboard.set_colors(&keyboard_colors).unwrap();
+        assert_eq!(*sent.lock().unwrap(), *reference.lock().unwrap());
+
+        // The strip announces its direct mode again before the colours
+        let io = FakeIo::new();
+        let reference = io.sent_handle();
+        device(Kind::Ga15dh, io).set_colors(&colors).unwrap();
+        let fresh = reference.lock().unwrap().clone();
+
+        for name in [
+            "Breathing",
+            "Color Cycle",
+            "Rainbow",
+            "Comet",
+            "Irradiation",
+        ] {
+            let io = FakeIo::new();
+            let sent = io.sent_handle();
+            let mut strip = device(Kind::Ga15dh, io);
+            let (index, settings) = settings_for(&strip, name, ModeChoice::new(name));
+            strip.set_mode(index, &settings, &colors).unwrap();
+            sent.lock().unwrap().clear();
+
+            strip.set_colors(&colors).unwrap();
+
+            // The handshake is done: the direct announcement and the colours
+            // (the last five reports of a fresh instance's colour write)
+            assert_eq!(
+                *sent.lock().unwrap(),
+                fresh[fresh.len() - 5..],
+                "after {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_direct_mode_is_the_colour_path_and_restarts_after_effects() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut strip = device(Kind::Ga15dh, io);
+        let colors = [Rgb::new(9, 8, 7); 20];
+
+        let (direct, settings) = settings_for(&strip, "Direct", ModeChoice::new("Direct"));
+        strip.set_mode(direct, &settings, &colors).unwrap();
+        // handshake (2), direct init (3), colours (2)
+        assert_eq!(sent.lock().unwrap().len(), 7);
+        assert_eq!(&sent.lock().unwrap()[2][..4], &[0x5E, 0xBC, 0xD0, 0x00]);
+
+        let (comet, settings) = settings_for(&strip, "Comet", ModeChoice::new("Comet"));
+        strip.set_mode(comet, &settings, &colors).unwrap();
+        // only update, set, apply: the handshake was done
+        assert_eq!(sent.lock().unwrap().len(), 10);
+        assert_eq!(sent.lock().unwrap()[7][3], 11);
+
+        strip.set_colors(&colors).unwrap();
+        // direct mode is announced again
+        assert_eq!(sent.lock().unwrap().len(), 15);
+        assert_eq!(&sent.lock().unwrap()[10][..4], &[0x5E, 0xBC, 0xD0, 0x00]);
     }
 }

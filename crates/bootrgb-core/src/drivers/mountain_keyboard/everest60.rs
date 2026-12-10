@@ -22,32 +22,74 @@
 //! colours stay lit after the process ends cannot be said without
 //! hardware.
 //!
-//! Not ported: OpenRGB's effect modes. Writing a mode (0x17) is always
-//! followed by the save report (0x1A) there, which this tool never sends.
+//! Lighting modes (OpenRGB's list, in its order): Direct, Off, Static,
+//! Rainbow Wave, ColorWave, Tornado, Breathing, Reactive, Matrix and Yeti.
+//! Selecting a mode sends the reset (once) and the select-mode report (0x16)
+//! when the keyboard is not already in a mode with that value, then the
+//! mode report (0x17) with speed, brightness, colour mode, direction and
+//! colours. OpenRGB follows every mode report with the save report (0x1A)
+//! and flags all modes `MANUAL_SAVE`: the save report is never sent here and
+//! the flag is dropped. Whether the keyboard keeps showing a mode that was
+//! not saved can not be said without hardware. "Direct" is what `set_colors`
+//! does, with the mode's own brightness.
+//!
+//! OpenRGB's "Off" mode reads the colour-mode byte of its report out of an
+//! empty list (undefined behaviour in the C++ code); it is sent as 0 here.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::modes::{direction_code, Ranges};
 use super::port::{Port, REPORT_LEN};
 use crate::device::{Device, DeviceInfo, Rgb};
 use crate::error::Error;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 
 const MAGIC: [u8; 3] = [0x46, 0x23, 0xEA];
 
 const CMD_RESET: u8 = 0x03;
 const CMD_CHECK_NUMPAD: u8 = 0x08;
 const CMD_SELECT_MODE: u8 = 0x16;
+const CMD_SEND_MODE: u8 = 0x17;
 const CMD_START_DIRECT: u8 = 0x34;
 const CMD_MAP_DIRECT: u8 = 0x35;
 const CMD_END_DIRECT: u8 = 0x36;
 
-/// OpenRGB `MOUNTAIN60_KEYBOARD_MODE_CUSTOM`, the mode behind "Direct".
-const MODE_CUSTOM: u8 = 0x07;
+// Mode values (`MOUNTAIN60_KEYBOARD_MODE_*`)
+const MODE_STATIC: u32 = 0x01;
+const MODE_COLOR_WAVE: u32 = 0x02;
+const MODE_TORNADO: u32 = 0x03;
+const MODE_BREATHING: u32 = 0x04;
+const MODE_REACTIVE: u32 = 0x05;
+const MODE_MATRIX: u32 = 0x06;
+/// The mode behind "Direct".
+const MODE_CUSTOM: u32 = 0x07;
+const MODE_YETI: u32 = 0x08;
+const MODE_OFF: u32 = 0x09;
 
 /// Brightness byte of the start report: OpenRGB's maximum level 4 * 25.
 const BRIGHTNESS: u8 = 100;
+/// Wire units per brightness and speed step.
+const STEP: u8 = 25;
+
+/// Colour-mode byte of the mode report.
+const COLOR_MODE_RAINBOW: u8 = 0x02;
+const COLOR_MODE_SINGLE: u8 = 0x00;
+const COLOR_MODE_DUAL: u8 = 0x10;
+
+/// Speed byte of "Static", which has no speed setting.
+const STATIC_SPEED: u8 = 0x32;
+
+/// Speed and brightness limits of the mode list.
+const RANGES: Ranges = Ranges {
+    brightness_max: 4,
+    speed_default: 2,
+};
+
+/// Wait after the mode report (OpenRGB's 10 ms before its save report).
+const MODE_DELAY: Duration = Duration::from_millis(10);
 
 const HEADER_LEN: usize = 9;
 const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN;
@@ -233,6 +275,37 @@ fn select_mode_report(mode: u8) -> [u8; REPORT_LEN] {
     report
 }
 
+/// The report that sets a mode's parameters (`SendModeDetails`, without
+/// the save report that follows it in OpenRGB).
+fn mode_report(value: u32, settings: &ModeSettings) -> [u8; REPORT_LEN] {
+    let mut report = feature_report(CMD_SEND_MODE);
+    report[5] = value as u8;
+    report[7] = if value == MODE_STATIC {
+        STATIC_SPEED
+    } else {
+        settings.speed as u8 * STEP
+    };
+    report[8] = settings.brightness as u8 * STEP;
+    report[9] = if settings.color_mode == ColorMode::Random {
+        COLOR_MODE_RAINBOW
+    } else if settings.colors.len() >= 2 {
+        COLOR_MODE_DUAL
+    } else {
+        COLOR_MODE_SINGLE
+    };
+    report[10] = direction_code(settings.direction, value == MODE_TORNADO);
+
+    for (index, color) in settings.colors.iter().enumerate() {
+        let at = 12 + index * 3;
+        if at + 3 > REPORT_LEN {
+            break;
+        }
+        report[at..at + 3].copy_from_slice(&[color.r, color.g, color.b]);
+    }
+
+    report
+}
+
 fn start_report(brightness: u8) -> [u8; REPORT_LEN] {
     let mut report = feature_report(CMD_START_DIRECT);
     report[5] = brightness;
@@ -256,10 +329,11 @@ fn records(colors: &[Rgb]) -> Vec<u8> {
         .collect()
 }
 
-/// Every report that shows `colors`, in OpenRGB's `SendDirect` order.
-fn frame(colors: &[Rgb]) -> Vec<[u8; REPORT_LEN]> {
+/// Every report that shows `colors` at `brightness` (the wire value), in
+/// OpenRGB's `SendDirect` order.
+fn frame(colors: &[Rgb], brightness: u8) -> Vec<[u8; REPORT_LEN]> {
     let data = records(colors);
-    let mut reports = vec![start_report(BRIGHTNESS)];
+    let mut reports = vec![start_report(brightness)];
     let mut rest = data.as_slice();
 
     while !rest.is_empty() {
@@ -329,7 +403,10 @@ pub(super) struct Everest60<P: Port> {
     info: DeviceInfo,
     port: Arc<Mutex<P>>,
     interval: Duration,
-    initialised: bool,
+    /// Whether the reset report went out (OpenRGB sends it on detection).
+    reset_sent: bool,
+    /// The value of the mode the keyboard was last switched to.
+    selected: Option<u32>,
     keepalive: Option<Keepalive>,
 }
 
@@ -343,7 +420,8 @@ impl<P: Port> Everest60<P> {
             info,
             port: Arc::new(Mutex::new(port)),
             interval,
-            initialised: false,
+            reset_sent: false,
+            selected: None,
             keepalive: None,
         }
     }
@@ -351,14 +429,41 @@ impl<P: Port> Everest60<P> {
     fn io_error(&self, err: std::io::Error) -> Error {
         Error::io(format!("writing to {}", self.info.name), err)
     }
-}
 
-impl<P: Port> Device for Everest60<P> {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
+    /// Runs `send` with the port once the keyboard is reset and switched
+    /// to `mode` (the reset and the select-mode report only go out when
+    /// they are needed), then makes sure the keepalive runs.
+    fn in_mode(
+        &mut self,
+        mode: u32,
+        send: impl FnOnce(&mut P) -> std::io::Result<()>,
+    ) -> Result<(), Error> {
+        {
+            let mut port = lock(&self.port);
+
+            if !self.reset_sent {
+                transact(&mut *port, &feature_report(CMD_RESET)).map_err(|e| self.io_error(e))?;
+                self.reset_sent = true;
+            }
+
+            if self.selected != Some(mode) {
+                transact(&mut *port, &select_mode_report(mode as u8))
+                    .map_err(|e| self.io_error(e))?;
+                self.selected = Some(mode);
+            }
+
+            send(&mut *port).map_err(|e| self.io_error(e))?;
+        }
+
+        if self.keepalive.is_none() {
+            self.keepalive = Some(Keepalive::start(self.port.clone(), self.interval));
+        }
+
+        Ok(())
     }
 
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+    /// One complete upload of the per-LED colours.
+    fn show(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         if colors.len() != LED_COUNT {
             return Err(Error::config(format!(
                 "{} takes {LED_COUNT} colours, got {}",
@@ -367,26 +472,70 @@ impl<P: Port> Device for Everest60<P> {
             )));
         }
 
-        {
-            let mut port = lock(&self.port);
-
-            if !self.initialised {
-                transact(&mut *port, &feature_report(CMD_RESET)).map_err(|e| self.io_error(e))?;
-                transact(&mut *port, &select_mode_report(MODE_CUSTOM))
-                    .map_err(|e| self.io_error(e))?;
-                self.initialised = true;
+        self.in_mode(MODE_CUSTOM, |port| {
+            for report in frame(colors, brightness) {
+                transact(port, &report)?;
             }
+            Ok(())
+        })
+    }
+}
 
-            for report in frame(colors) {
-                transact(&mut *port, &report).map_err(|e| self.io_error(e))?;
-            }
+/// OpenRGB's mode list of the Everest 60, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", MODE_CUSTOM)
+            .with_brightness(0, 4, 4)
+            .with_per_led_colors(),
+        RANGES.off(MODE_OFF),
+        RANGES.static_mode(MODE_STATIC),
+        RANGES.rainbow_wave(MODE_COLOR_WAVE),
+        RANGES.color_wave(MODE_COLOR_WAVE),
+        RANGES.tornado(MODE_TORNADO),
+        RANGES.breathing(MODE_BREATHING),
+        RANGES.reactive(MODE_REACTIVE),
+        RANGES.matrix(MODE_MATRIX),
+        RANGES
+            .effect("Yeti", MODE_YETI)
+            .with_mode_colors(1, 2, &[Rgb::BLACK; 2]),
+    ]
+}
+
+impl<P: Port> Device for Everest60<P> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.show(colors, BRIGHTNESS)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.name == "Direct" {
+            return self.show(colors, settings.brightness as u8 * STEP);
         }
 
-        if self.keepalive.is_none() {
-            self.keepalive = Some(Keepalive::start(self.port.clone(), self.interval));
-        }
+        let report = mode_report(mode.value, settings);
 
-        Ok(())
+        self.in_mode(mode.value, |port| {
+            transact(port, &report)?;
+            port.pause(MODE_DELAY);
+            Ok(())
+        })
     }
 }
 
@@ -431,7 +580,7 @@ mod tests {
         let reset = feature_report(CMD_RESET);
         assert_eq!(&reset[..6], &[0, 0x03, 0x46, 0x23, 0xEA, 0]);
 
-        let select = select_mode_report(MODE_CUSTOM);
+        let select = select_mode_report(MODE_CUSTOM as u8);
         assert_eq!(&select[..10], &[0, 0x16, 0x46, 0x23, 0xEA, 1, 0, 0, 0, 7]);
     }
 
@@ -454,7 +603,7 @@ mod tests {
 
     #[test]
     fn frame_chunking_and_padding() {
-        let reports = frame(&vec![Rgb::BLACK; LED_COUNT]);
+        let reports = frame(&vec![Rgb::BLACK; LED_COUNT], BRIGHTNESS);
 
         // start + ceil(588 / 56) = 11 chunks + end
         assert_eq!(reports.len(), 13);
@@ -547,5 +696,305 @@ mod tests {
         let count = log.lock().unwrap().len();
         thread::sleep(Duration::from_millis(30));
         assert_eq!(log.lock().unwrap().len(), count);
+    }
+
+    // Lighting modes
+
+    use crate::mode::{check_modes, find_mode, Direction, ModeChoice};
+
+    fn device() -> (Everest60<FakePort>, super::super::port::fake::Log) {
+        let (port, log) = FakePort::new();
+        (
+            Everest60::with_keepalive(info(), port, Duration::from_secs(60)),
+            log,
+        )
+    }
+
+    /// The feature reports sent by `set_mode(name)`, each with its first
+    /// bytes.
+    fn run_mode(name: &str, choice: impl FnOnce(ModeChoice) -> ModeChoice) -> Vec<Vec<u8>> {
+        let (mut device, log) = device();
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice(ModeChoice::new(name)));
+
+        device
+            .set_mode(index, &settings, &vec![Rgb::BLACK; LED_COUNT])
+            .unwrap();
+
+        let entries = log.lock().unwrap();
+        entries
+            .iter()
+            .filter(|(kind, _)| *kind == Kind::Feature)
+            .map(|(_, report)| report.clone())
+            .collect()
+    }
+
+    const RED: Rgb = Rgb::new(0xAA, 0x11, 0x22);
+    const BLUE: Rgb = Rgb::new(0x33, 0x44, 0xBB);
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let (device, _log) = device();
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Off",
+                "Static",
+                "Rainbow Wave",
+                "ColorWave",
+                "Tornado",
+                "Breathing",
+                "Reactive",
+                "Matrix",
+                "Yeti"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [7, 9, 1, 2, 2, 3, 4, 5, 6, 8]);
+
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        // Brightness has four steps, the speed starts at 2
+        assert_eq!((modes[0].brightness_min, modes[0].brightness_max), (0, 4));
+        assert_eq!(modes[0].defaults.brightness, 4);
+        assert_eq!(modes[3].defaults.speed, 2);
+        assert_eq!(modes[9].colors_max, 2);
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn static_resets_selects_and_sends_the_mode_report() {
+        let sent = run_mode("Static", |choice| ModeChoice {
+            brightness: Some(3),
+            colors: Some(vec![RED]),
+            ..choice
+        });
+
+        // Reset, select-mode, mode report: no save report
+        assert_eq!(sent.len(), 3);
+        assert_eq!(&sent[0][..5], &[0, 0x03, 0x46, 0x23, 0xEA]);
+        assert_eq!(&sent[1][..10], &[0, 0x16, 0x46, 0x23, 0xEA, 1, 0, 0, 0, 1]);
+        assert_eq!(
+            &sent[2][..15],
+            &[0, 0x17, 0x46, 0x23, 0xEA, 1, 0, 0x32, 75, 0x00, 0x04, 0, 0xAA, 0x11, 0x22]
+        );
+        assert!(sent[2][15..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn color_wave_with_two_colours() {
+        let sent = run_mode("ColorWave", |choice| ModeChoice {
+            speed: Some(4),
+            brightness: Some(2),
+            direction: Some(Direction::Down),
+            colors: Some(vec![RED, BLUE]),
+            ..choice
+        });
+
+        assert_eq!(sent[1][9], 2);
+        assert_eq!(
+            &sent[2][..18],
+            &[
+                0, 0x17, 0x46, 0x23, 0xEA, 2, 0, 100, 50, 0x10, 0x02, 0, 0xAA, 0x11, 0x22, 0x33,
+                0x44, 0xBB
+            ]
+        );
+    }
+
+    #[test]
+    fn rainbow_wave_has_no_colours() {
+        let sent = run_mode("Rainbow Wave", |choice| ModeChoice {
+            direction: Some(Direction::Right),
+            ..choice
+        });
+
+        assert_eq!(
+            &sent[2][..14],
+            &[0, 0x17, 0x46, 0x23, 0xEA, 2, 0, 50, 100, 0x02, 0x00, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn tornado_rotation_and_random_colours() {
+        let sent = run_mode("Tornado", |choice| ModeChoice {
+            speed: Some(1),
+            direction: Some(Direction::Left),
+            colors: Some(vec![BLUE]),
+            ..choice
+        });
+        assert_eq!(
+            &sent[2][..15],
+            &[0, 0x17, 0x46, 0x23, 0xEA, 3, 0, 25, 100, 0x00, 0x0A, 0, 0x33, 0x44, 0xBB]
+        );
+
+        let random = run_mode("Tornado", |choice| ModeChoice {
+            direction: Some(Direction::Right),
+            color_mode: Some(ColorMode::Random),
+            ..choice
+        });
+        // The colour-mode byte says rainbow, the single colour is still sent
+        assert_eq!(&random[2][9..11], &[0x02, 0x09]);
+    }
+
+    #[test]
+    fn breathing_reactive_matrix_and_yeti() {
+        let breathing = run_mode("Breathing", |choice| ModeChoice {
+            colors: Some(vec![RED, BLUE]),
+            ..choice
+        });
+        assert_eq!(
+            &breathing[2][5..21],
+            &[4, 0, 50, 100, 0x10, 0x04, 0, 0xAA, 0x11, 0x22, 0x33, 0x44, 0xBB, 0, 0, 0]
+        );
+
+        for (name, value) in [("Reactive", 5), ("Matrix", 6), ("Yeti", 8)] {
+            let sent = run_mode(name, |choice| ModeChoice {
+                speed: Some(0),
+                brightness: Some(1),
+                colors: Some(vec![BLUE, RED]),
+                ..choice
+            });
+            assert_eq!(&sent[1][9], &(value as u8), "{name}");
+            assert_eq!(
+                &sent[2][5..18],
+                &[
+                    value as u8,
+                    0,
+                    0,
+                    25,
+                    0x10,
+                    0x04,
+                    0,
+                    0x33,
+                    0x44,
+                    0xBB,
+                    0xAA,
+                    0x11,
+                    0x22
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_sends_an_empty_mode_report() {
+        let sent = run_mode("Off", |choice| choice);
+
+        assert_eq!(&sent[1][..10], &[0, 0x16, 0x46, 0x23, 0xEA, 1, 0, 0, 0, 9]);
+        assert_eq!(
+            &sent[2][..12],
+            &[0, 0x17, 0x46, 0x23, 0xEA, 9, 0, 0, 0, 0x00, 0x04, 0]
+        );
+    }
+
+    #[test]
+    fn direct_uses_its_own_brightness() {
+        let (mut device, log) = device();
+        let modes = device.modes();
+        let settings = modes[0].settings(&ModeChoice {
+            brightness: Some(2),
+            ..ModeChoice::new("Direct")
+        });
+
+        device
+            .set_mode(0, &settings, &vec![RED; LED_COUNT])
+            .unwrap();
+
+        let commands = commands(&log);
+        assert_eq!(commands[0], (Kind::Feature, 0x03));
+        assert_eq!(commands[2], (Kind::Feature, 0x16));
+        assert_eq!(commands[4], (Kind::Feature, 0x34));
+        assert_eq!(log.lock().unwrap()[4].1[5], 50);
+
+        // At the highest step it is exactly what set_colors sends
+        let (mut other, other_log) = self::device();
+        other
+            .set_mode(0, &modes[0].defaults, &vec![RED; LED_COUNT])
+            .unwrap();
+        let (mut plain, plain_log) = self::device();
+        plain.set_colors(&vec![RED; LED_COUNT]).unwrap();
+        assert_eq!(*other_log.lock().unwrap(), *plain_log.lock().unwrap());
+    }
+
+    #[test]
+    fn reset_and_select_go_out_only_when_needed() {
+        let (mut device, log) = device();
+        let modes = device.modes();
+        let colors = vec![RED; LED_COUNT];
+
+        device.set_mode(2, &modes[2].defaults, &colors).unwrap();
+        // reset + select + mode report, each followed by a read
+        assert_eq!(log.lock().unwrap().len(), 6);
+
+        device.set_mode(2, &modes[2].defaults, &colors).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 8);
+
+        // Colours switch back to the custom mode
+        device.set_colors(&colors).unwrap();
+        let commands = commands(&log);
+        assert_eq!(commands[8], (Kind::Feature, 0x16));
+        assert_eq!(commands[10], (Kind::Feature, 0x34));
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![RED; LED_COUNT];
+        let (mut fresh, fresh_log) = device();
+        fresh.set_colors(&colors).unwrap();
+        let fresh_entries = fresh_log.lock().unwrap().clone();
+        // The reset and the custom mode select go out before the colours
+        assert_eq!(fresh_entries[0].1[1], CMD_RESET);
+        assert_eq!(fresh_entries[2].1[1], CMD_SELECT_MODE);
+
+        for index in 1..mode_list().len() {
+            let (mut device, log) = self::device();
+            let modes = device.modes();
+
+            device
+                .set_mode(index, &modes[index].defaults, &colors)
+                .unwrap();
+            log.lock().unwrap().clear();
+
+            // The keyboard is reset already; the select-mode report of
+            // the custom mode and the upload follow, as on a fresh instance
+            device.set_colors(&colors).unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                fresh_entries[2..],
+                "after {}",
+                modes[index].name
+            );
+        }
+    }
+
+    #[test]
+    fn modes_never_send_the_save_report() {
+        let (mut device, log) = device();
+        let colors = vec![RED; LED_COUNT];
+
+        for (index, mode) in device.modes().iter().enumerate() {
+            device.set_mode(index, &mode.defaults, &colors).unwrap();
+        }
+
+        assert!(commands(&log)
+            .iter()
+            .filter(|(kind, _)| *kind == Kind::Feature)
+            .all(|(_, command)| *command != 0x1A));
+    }
+
+    #[test]
+    fn unknown_modes_and_wrong_colour_counts_are_errors() {
+        let (mut device, log) = device();
+        let settings = device.modes()[0].defaults.clone();
+
+        assert!(device.set_mode(10, &settings, &[]).is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::WHITE]).is_err());
+        assert!(log.lock().unwrap().is_empty());
     }
 }

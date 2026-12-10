@@ -12,10 +12,21 @@
 //! of each LED is in the table below (OpenRGB `led_names`). The device
 //! applies what it is sent to profile 1 by itself (OpenRGB: `AUTOMATIC_SAVE`),
 //! there is no separate save command to leave out.
+//!
+//! Lighting modes are OpenRGB's seven: "Custom" (per-key colours, the mode
+//! `set_colors` uses), "Static", "Breathing" (one colour, or per-key colours
+//! with every key breathing), "Reactive", "Explosion", "Spectrum Cycle" and
+//! "Rainbow Wave". `set_mode` sends what `DeviceUpdateMode` sends: for per-key
+//! colours the four per-key mode reports and the "custom" mode (7, direction 1),
+//! otherwise the mode, its direction byte and its colour; then the brightness,
+//! and for per-key colours the key colours with the terminator
+//! (`DeviceUpdateLEDs`). As in `set_colors`, the profile 1 selection OpenRGB
+//! makes in its constructor goes first. All modes are `AUTOMATIC_SAVE`.
 
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDevice;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::{send_feature, wrong_color_count, Spec, ASUS_LEGACY_USB_VID};
@@ -36,6 +47,17 @@ const KEY_END: u8 = 0xFF;
 const BRIGHTNESS: u8 = 4;
 /// The per-key mode is sent as four groups of 8 keys.
 const KEY_MODE_GROUPS: u8 = 4;
+
+/// Wire values of OpenRGB's modes (`CERBERUS_KEYBOARD_MODE_*`); "Custom"
+/// shares the value of "Static".
+const MODE_STATIC: u32 = 0;
+const MODE_BREATHING: u32 = 1;
+const MODE_REACTIVE: u32 = 2;
+const MODE_EXPLOSION: u32 = 3;
+const MODE_COLOR_CYCLE: u32 = 4;
+const MODE_WAVE: u32 = 6;
+/// OpenRGB `CERBERUS_MECH_BRIGHTNESS_MIN`.
+const BRIGHTNESS_MIN: u32 = 0;
 
 /// (OpenRGB LED name, key code), in OpenRGB's LED order.
 const LEDS: [(&str, u8); 105] = [
@@ -219,6 +241,99 @@ fn mode_packets(
     ]
 }
 
+/// OpenRGB's `modes` list. The "Static" family have one colour of their own
+/// (initially black, as `colors.resize(1)` leaves it).
+fn mode_list() -> Vec<ModeInfo> {
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(BRIGHTNESS_MIN, u32::from(BRIGHTNESS), u32::from(BRIGHTNESS))
+            .with_flags(ModeFlags::AUTOMATIC_SAVE)
+    };
+    let one_color = [Rgb::BLACK];
+
+    vec![
+        brightness(ModeInfo::new("Custom", MODE_STATIC).with_per_led_colors()),
+        brightness(ModeInfo::new("Static", MODE_STATIC).with_mode_colors(1, 1, &one_color)),
+        brightness(
+            ModeInfo::new("Breathing", MODE_BREATHING)
+                .with_mode_colors(1, 1, &one_color)
+                .with_per_led_colors(),
+        ),
+        brightness(ModeInfo::new("Reactive", MODE_REACTIVE).with_mode_colors(1, 1, &one_color)),
+        brightness(
+            ModeInfo::new("Explosion", MODE_EXPLOSION)
+                .with_directions(ModeFlags::DIRECTION_HV, Direction::Vertical)
+                .with_mode_colors(1, 1, &one_color),
+        ),
+        brightness(
+            ModeInfo::new("Spectrum Cycle", MODE_COLOR_CYCLE)
+                .with_directions(ModeFlags::DIRECTION_HV, Direction::Horizontal),
+        ),
+        brightness(
+            ModeInfo::new("Rainbow Wave", MODE_WAVE)
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        ),
+    ]
+}
+
+/// Every report `DeviceUpdateMode` (and, for per-key colours,
+/// `DeviceUpdateLEDs`) sends for `mode` with `settings`, in order, after the
+/// profile selection.
+fn mode_update_packets(
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Vec<[u8; PACKET_LEN]> {
+    let per_led = settings.color_mode == ColorMode::PerLed;
+    let mut packets = vec![profile_packet(PROFILE)];
+    let mut wire_mode = mode.value as u8;
+    let mut direction = 0u8;
+    let mut color = Rgb::BLACK;
+
+    if per_led {
+        wire_mode = MODE_CUSTOM;
+        direction = 1;
+
+        // OpenRGB has no per-key modes: all keys breathe or all are static
+        let key_mode = if mode.value == MODE_BREATHING {
+            0xFF
+        } else {
+            0x00
+        };
+        for group in 0..KEY_MODE_GROUPS {
+            packets.push(key_mode_packet(PROFILE, group, key_mode));
+        }
+    }
+
+    match mode.value {
+        MODE_EXPLOSION => direction = u8::from(settings.direction == Direction::Horizontal),
+        MODE_COLOR_CYCLE => direction = u8::from(settings.direction != Direction::Horizontal),
+        MODE_WAVE => direction = settings.direction.openrgb_value() as u8,
+        _ => {}
+    }
+
+    if settings.color_mode == ColorMode::ModeSpecific {
+        color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+    }
+
+    packets.extend(mode_packets(
+        PROFILE,
+        wire_mode,
+        color,
+        direction,
+        settings.brightness as u8,
+    ));
+
+    if per_led {
+        for ((_, key), color) in LEDS.iter().zip(colors) {
+            packets.push(key_color_packet(PROFILE, *key, *color));
+        }
+
+        packets.push(key_color_packet(PROFILE, KEY_END, Rgb::BLACK));
+    }
+
+    packets
+}
+
 /// Every report `set_colors` sends, in order.
 fn update_packets(colors: &[Rgb]) -> Vec<[u8; PACKET_LEN]> {
     let mut packets = vec![profile_packet(PROFILE)];
@@ -264,12 +379,229 @@ impl Device for Cerberus {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no such mode", self.info.name)))?;
+
+        if settings.color_mode == ColorMode::PerLed && colors.len() != LEDS.len() {
+            return Err(wrong_color_count(&self.info.name, colors.len(), LEDS.len()));
+        }
+
+        for packet in mode_update_packets(&mode, settings, colors) {
+            send_feature(&mut self.io, &self.info.name, &packet)?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use std::collections::HashSet;
+
+    fn settings(mode: &ModeInfo) -> ModeSettings {
+        mode.defaults.clone()
+    }
+
+    fn find(name: &str) -> (ModeInfo, usize) {
+        let modes = mode_list();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        (modes[index].clone(), index)
+    }
+
+    #[test]
+    fn modes_match_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(
+            modes
+                .iter()
+                .map(|mode| mode.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Custom",
+                "Static",
+                "Breathing",
+                "Reactive",
+                "Explosion",
+                "Spectrum Cycle",
+                "Rainbow Wave"
+            ]
+        );
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0, 0, 1, 2, 3, 4, 6]
+        );
+        for mode in &modes {
+            assert!(mode.saves_automatically());
+            assert!(mode.has_brightness());
+            assert_eq!(
+                (
+                    mode.brightness_min,
+                    mode.brightness_max,
+                    mode.defaults.brightness
+                ),
+                (0, 4, 4)
+            );
+        }
+
+        assert_eq!(modes[0].color_modes(), vec![ColorMode::PerLed]);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            modes[2].color_modes(),
+            vec![ColorMode::PerLed, ColorMode::ModeSpecific]
+        );
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            modes[4].directions(),
+            vec![Direction::Horizontal, Direction::Vertical]
+        );
+        assert_eq!(modes[4].defaults.direction, Direction::Vertical);
+        assert_eq!(modes[5].defaults.direction, Direction::Horizontal);
+        assert_eq!(
+            modes[6].directions(),
+            vec![Direction::Left, Direction::Right]
+        );
+        assert_eq!(modes[5].color_modes(), vec![ColorMode::None]);
+        assert!(modes.iter().all(|mode| !mode.has_speed()));
+    }
+
+    #[test]
+    fn custom_mode_matches_set_colors() {
+        let (mode, _) = find("Custom");
+        let colors = vec![Rgb::new(9, 8, 7); LEDS.len()];
+
+        assert_eq!(
+            mode_update_packets(&mode, &settings(&mode), &colors),
+            update_packets(&colors)
+        );
+    }
+
+    #[test]
+    fn static_mode_sends_colour_and_brightness() {
+        let (mode, _) = find("Static");
+        let mut settings = settings(&mode);
+        settings.colors = vec![Rgb::new(10, 20, 30)];
+        settings.brightness = 2;
+
+        assert_eq!(
+            mode_update_packets(&mode, &settings, &[]),
+            vec![
+                [7, 3, 1, 0, 0, 0, 0, 0],
+                [7, 0x0A, 1, 0, 0, 0, 0, 0],
+                [7, 0x0B, 1, 0, 10, 20, 30, 0],
+                [7, 0x0C, 1, 2, 0, 0, 0, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn breathing_per_key_makes_every_key_breathe() {
+        let (mode, _) = find("Breathing");
+        let mut settings = settings(&mode);
+        settings.color_mode = ColorMode::PerLed;
+        let colors = vec![Rgb::new(1, 2, 3); LEDS.len()];
+        let packets = mode_update_packets(&mode, &settings, &colors);
+
+        // profile + 4 key modes + 3 mode reports + 105 keys + terminator
+        assert_eq!(packets.len(), 1 + 4 + 3 + 105 + 1);
+        assert_eq!(packets[1], [7, 0x0E, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(packets[4], [7, 0x0E, 1, 3, 0xFF, 0xFF, 0xFF, 0xFF]);
+        // "custom" mode 7, direction 1, no colour
+        assert_eq!(packets[5], [7, 0x0A, 1, 7, 1, 0, 0, 0]);
+        assert_eq!(packets[6], [7, 0x0B, 1, 7, 0, 0, 0, 0]);
+        assert_eq!(packets[7], [7, 0x0C, 1, 4, 0, 0, 0, 0]);
+        assert_eq!(packets[8], [7, 0x0D, 1, 0x0B, 1, 2, 3, 0]);
+        assert_eq!(packets[packets.len() - 1], [7, 0x0D, 1, 0xFF, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn breathing_one_colour_uses_the_mode_byte() {
+        let (mode, _) = find("Breathing");
+        let mut settings = settings(&mode);
+        settings.colors = vec![Rgb::new(5, 6, 7)];
+        settings.brightness = 1;
+        let packets = mode_update_packets(&mode, &settings, &[]);
+
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[1], [7, 0x0A, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(packets[2], [7, 0x0B, 1, 1, 5, 6, 7, 0]);
+        assert_eq!(packets[3], [7, 0x0C, 1, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn direction_bytes_follow_openrgb() {
+        let direction_byte = |name: &str, direction: Direction| {
+            let (mode, _) = find(name);
+            let mut settings = settings(&mode);
+            settings.direction = direction;
+            mode_update_packets(&mode, &settings, &[])[1][4]
+        };
+
+        assert_eq!(direction_byte("Explosion", Direction::Horizontal), 1);
+        assert_eq!(direction_byte("Explosion", Direction::Vertical), 0);
+        assert_eq!(direction_byte("Spectrum Cycle", Direction::Horizontal), 0);
+        assert_eq!(direction_byte("Spectrum Cycle", Direction::Vertical), 1);
+        assert_eq!(direction_byte("Rainbow Wave", Direction::Left), 0);
+        assert_eq!(direction_byte("Rainbow Wave", Direction::Right), 1);
+
+        // effects that bring their own colours send black
+        let (mode, _) = find("Spectrum Cycle");
+        let packets = mode_update_packets(&mode, &settings(&mode), &[]);
+        assert_eq!(packets[0], [7, 3, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(packets[1], [7, 0x0A, 1, 4, 0, 0, 0, 0]);
+        assert_eq!(packets[2], [7, 0x0B, 1, 4, 0, 0, 0, 0]);
+    }
+
+    /// `set_colors` keeps no mode state: every call selects profile 1, sets
+    /// all four key groups to static, enters the "custom" mode (7, direction
+    /// 1, full brightness) and only then sends the keys, so it ends whichever
+    /// effect ran before. `Cerberus` wraps a hidraw node, so the packet
+    /// builder it uses is tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(9, 8, 7); LEDS.len()];
+        let packets = update_packets(&colors);
+
+        assert_eq!(packets[0], profile_packet(1));
+
+        for group in 0..4 {
+            assert_eq!(
+                packets[1 + group as usize],
+                key_mode_packet(1, group, KEY_MODE_STATIC)
+            );
+        }
+
+        assert_eq!(packets[5], [7, 0x0A, 1, 7, 1, 0, 0, 0]);
+        assert_eq!(packets[6], [7, 0x0B, 1, 7, 0, 0, 0, 0]);
+        assert_eq!(packets[7], [7, 0x0C, 1, 4, 0, 0, 0, 0]);
+
+        // Whatever an effect mode sends, the colour path starts with the
+        // same profile, key mode and "custom" mode reports as the Custom mode
+        let (custom, _) = find("Custom");
+        let custom_packets = mode_update_packets(&custom, &settings(&custom), &colors);
+        assert_eq!(packets, custom_packets);
+
+        for mode in mode_list().iter().filter(|mode| mode.name != "Custom") {
+            let effect = mode_update_packets(mode, &settings(mode), &colors);
+            assert_ne!(effect, packets, "{}", mode.name);
+        }
+    }
 
     #[test]
     fn key_table_is_complete_and_unique() {

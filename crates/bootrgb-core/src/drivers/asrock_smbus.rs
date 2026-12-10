@@ -49,8 +49,52 @@
 //! [`Device::resize_zone`] (Polychrome v1 addressable header), never by
 //! [`Device::set_colors`].
 //!
-//! The ARGB colour order register (0x35) of Polychrome v1/v2 is not
-//! exposed: the Device interface has no setting for it.
+//! The ARGB colour order register (0x35) is not written by
+//! [`Device::set_colors`]; only the Polychrome v1 "ARGB Header Config" mode
+//! (below) writes it.
+//!
+//! # Modes
+//!
+//! The firmware effects are OpenRGB's modes, with its names, order, values,
+//! flags and speed ranges (every mode is "automatic save": the controller
+//! stores each update itself). The mode register 0x30 selects the mode and
+//! the colour/speed data goes to the register of the mode's own value, as
+//! in `SetMode()` and `SetColorsAndSpeed()` of the three controllers:
+//!
+//! - ASR RGB (8 modes: Off, Static, Breathing, Strobe, Spectrum Cycle,
+//!   Random, Music, Wave): mode register, LED select 0, then R, G, B and/or
+//!   the speed (Breathing/Strobe/Spectrum Cycle: R, G, B, speed;
+//!   Random/Wave: speed; Static/Music: R, G, B; Off: nothing).
+//! - Polychrome v1 (16 modes): per zone the sequence of the static colour
+//!   path with the mode value in place of 0x11 (Spring to Water take R, G,
+//!   B, speed; Random, Wave and Rainbow only the speed; Music R, G, B; Off
+//!   only the three selecting writes). OpenRGB's constant for "Meteor" is
+//!   not offered as a mode, so it is not listed here either. The last mode,
+//!   "ARGB Header Config", is a hack of OpenRGB that is not an effect: its
+//!   direction sets the ARGB colour order (Left = RGB, Right = GRB, register
+//!   0x35) and its speed sets the number of LEDs of the addressable header
+//!   (1 to 100, register 0x33 with read-back, like [`Device::resize_zone`]).
+//!   OpenRGB reads the colour order while building the controller; bootrgb
+//!   does not add that read to detection, so the mode starts with Left and
+//!   with the header size detected at start-up. The colour order of the
+//!   hardware is therefore only known to the user. Once the controller kept
+//!   the new size, the addressable header zone of `info().zones` shows it, as
+//!   after `resize_zone`, and [`Device::modes`] lists the mode with that size
+//!   as its default speed (the mode list is rebuilt, the same list otherwise).
+//!   The mode rewrites configuration the firmware keeps (the zone size table,
+//!   register 0x33, and the colour order, register 0x35), so it is
+//!   `AUTOMATIC_SAVE` like every mode of these controllers: the boot path
+//!   leaves it alone and `bootrgb set-mode` needs `--force` to send it.
+//! - Polychrome v2 (14 modes): the mode register, then (everything but
+//!   Off and Static) the speed to the mode's own register, then per LED the
+//!   select and colour writes, except for Off, Spectrum Cycle and Rainbow.
+//!   The zero-length write to register 0x32 of `SetMode()` is omitted for
+//!   the reason given above.
+//!
+//! The per-LED colours are sent for every mode, as `DeviceUpdateLEDs()`
+//! does, even where the effect ignores them. These controllers have no
+//! zone-specific modes and no "Direct" mode, and nothing is ever saved by a
+//! separate command.
 
 use std::io;
 use std::thread;
@@ -61,6 +105,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
 
@@ -80,7 +125,10 @@ const REG_ZONE_CONFIG: u8 = 0x33;
 /// Polychrome v2 colour register.
 const REG_V2_COLOR: u8 = 0x34;
 
+const MODE_OFF: u8 = 0x10;
 const MODE_STATIC: u8 = 0x11;
+/// Polychrome v1: ARGB colour order (0 = RGB, 1 = GRB).
+const REG_ARGB_GRB: u8 = 0x35;
 
 /// Zones the Polychrome controllers report.
 const ZONE_COUNT: usize = 6;
@@ -106,6 +154,77 @@ const V2_ZONE_NAMES: [&str; ZONE_COUNT] = [
     "PCH",
     "IO Cover",
     "Addressable Header",
+];
+
+/// Effects of the ASR RGB and Polychrome v1 controllers that take the
+/// colour and the speed (R, G, B, speed).
+const ASR_V1_COLOR_SPEED_MODES: [u8; 3] = [0x12, 0x13, 0x14];
+/// Polychrome v1 modes of the addressable header (Spring to Water) that
+/// also take R, G, B, speed.
+const V1_HEADER_MODES: std::ops::RangeInclusive<u8> = 0x19..=0x1F;
+/// ASR RGB and Polychrome v1 "Random" and "Wave" (speed only).
+const ASR_RANDOM: u8 = 0x15;
+const ASR_WAVE: u8 = 0x18;
+/// Polychrome v1 "Rainbow" (speed only).
+const V1_RAINBOW: u8 = 0x20;
+/// Polychrome v2 modes that need no LED select and colour writes.
+const V2_SPECTRUM_CYCLE: u8 = 0x14;
+const V2_RAINBOW: u8 = 0x1E;
+
+/// OpenRGB's `ARGB Header Config` mode of Polychrome v1.
+const V1_ARGB_CONFIG_NAME: &str = "ARGB Header Config";
+
+/// A row of a mode table: name, value, speed as (slowest, fastest,
+/// default), and whether the mode takes per-LED colours.
+type ModeRow = (&'static str, u8, Option<(u32, u32, u32)>, bool);
+
+/// `RGBController_ASRockASRRGBSMBus` (all speeds 5, 0, 3).
+const ASR_MODES: [ModeRow; 8] = [
+    ("Off", 0x10, None, false),
+    ("Static", 0x11, None, true),
+    ("Breathing", 0x12, Some((0x05, 0x00, 0x03)), true),
+    ("Strobe", 0x13, Some((0x05, 0x00, 0x03)), true),
+    ("Spectrum Cycle", 0x14, Some((0x05, 0x00, 0x03)), false),
+    ("Random", 0x15, Some((0x05, 0x00, 0x03)), false),
+    ("Music", 0x17, None, true),
+    ("Wave", 0x18, Some((0x05, 0x00, 0x03)), false),
+];
+
+/// `RGBController_ASRockPolychromeV1SMBus`, without "ARGB Header Config".
+const V1_MODES: [ModeRow; 15] = [
+    ("Off", 0x10, None, false),
+    ("Static", 0x11, None, true),
+    ("Breathing", 0x12, Some((0x0A, 0x02, 0x02)), true),
+    ("Strobe", 0x13, Some((0xA0, 0x05, 0x14)), true),
+    ("Spectrum Cycle", 0x14, Some((0xA0, 0x0A, 0x14)), true),
+    ("Random", 0x15, Some((0xA0, 0x05, 0x28)), false),
+    ("Music", 0x17, None, false),
+    ("Wave", 0x18, Some((0x06, 0x01, 0x02)), false),
+    ("Spring", 0x19, Some((0x20, 0x02, 0x04)), true),
+    ("Stack", 0x1B, Some((0x20, 0x02, 0x04)), true),
+    ("Cram", 0x1C, Some((0x20, 0x02, 0x04)), true),
+    ("Scan", 0x1D, Some((0x20, 0x02, 0x0A)), true),
+    ("Neon", 0x1E, Some((0x20, 0x02, 0x20)), true),
+    ("Water", 0x1F, Some((0x20, 0x02, 0x0A)), true),
+    ("Rainbow", 0x20, Some((0x12, 0x01, 0x0A)), false),
+];
+
+/// `RGBController_ASRockPolychromeV2SMBus`.
+const V2_MODES: [ModeRow; 14] = [
+    ("Off", 0x10, None, false),
+    ("Static", 0x11, None, true),
+    ("Breathing", 0x12, Some((0x0A, 0x02, 0x06)), true),
+    ("Strobe", 0x13, Some((0xA0, 0x05, 0x4D)), true),
+    ("Spectrum Cycle", 0x14, Some((0xA0, 0x0A, 0x50)), false),
+    ("Random", 0x15, Some((0xA0, 0x05, 0x4D)), false),
+    ("Wave", 0x17, Some((0x06, 0x01, 0x03)), false),
+    ("Spring", 0x18, Some((0x20, 0x02, 0x11)), false),
+    ("Stack", 0x19, Some((0x20, 0x02, 0x11)), false),
+    ("Cram", 0x1A, Some((0x20, 0x02, 0x11)), false),
+    ("Scan", 0x1B, Some((0x20, 0x02, 0x11)), false),
+    ("Neon", 0x1C, Some((0x20, 0x02, 0x11)), false),
+    ("Water", 0x1D, Some((0x20, 0x02, 0x11)), false),
+    ("Rainbow", 0x1E, Some((0x12, 0x02, 0x08)), false),
 ];
 
 /// Pause OpenRGB leaves between register writes.
@@ -287,6 +406,75 @@ fn layout_for(family: Family, counts: &[u8; ZONE_COUNT]) -> (Layout, Vec<ZoneInf
     }
 }
 
+/// The modes of a board: OpenRGB's list for the firmware family, every
+/// one marked "automatic save". `counts` are the zone sizes read during
+/// detection; the Polychrome v1 "ARGB Header Config" mode starts with the
+/// header size among them.
+fn mode_list(family: Family, counts: &[u8; ZONE_COUNT]) -> Vec<ModeInfo> {
+    let rows: &[ModeRow] = match family {
+        Family::AsrLed => &ASR_MODES,
+        Family::PolychromeV1 => &V1_MODES,
+        Family::PolychromeV2 => &V2_MODES,
+    };
+
+    let mut modes: Vec<ModeInfo> = rows
+        .iter()
+        .map(|&(name, value, speed, per_led)| {
+            let mut mode =
+                ModeInfo::new(name, u32::from(value)).with_flags(ModeFlags::AUTOMATIC_SAVE);
+
+            if let Some((slowest, fastest, default)) = speed {
+                mode = mode.with_speed(slowest, fastest, default);
+            }
+
+            if per_led {
+                mode = mode.with_per_led_colors();
+            }
+
+            mode
+        })
+        .collect();
+
+    if family == Family::PolychromeV1 {
+        // OpenRGB starts with the size the controller reported (which can
+        // be 0 or more than the header takes) and the colour order it read
+        let size = u32::from(counts[ZONE_ADDRESSABLE]).clamp(1, ADDRESSABLE_MAX as u32);
+
+        modes.push(
+            ModeInfo::new(V1_ARGB_CONFIG_NAME, u32::from(REG_ARGB_GRB))
+                .with_speed(1, ADDRESSABLE_MAX as u32, size)
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+                .with_flags(ModeFlags::AUTOMATIC_SAVE),
+        );
+    }
+
+    modes
+}
+
+/// The register data that follows the colour select in `SetColorsAndSpeed()`
+/// of ASR RGB and Polychrome v1: R, G, B and/or speed, in the mode's own
+/// register; empty for Off.
+fn effect_data(family: Family, mode: u8, speed: u8, color: Rgb) -> Vec<u8> {
+    let [r, g, b] = rgb_bytes(color);
+
+    let color_speed = ASR_V1_COLOR_SPEED_MODES.contains(&mode)
+        || (family == Family::PolychromeV1 && V1_HEADER_MODES.contains(&mode));
+    let speed_only = match family {
+        Family::PolychromeV1 => matches!(mode, ASR_RANDOM | ASR_WAVE | V1_RAINBOW),
+        _ => matches!(mode, ASR_RANDOM | ASR_WAVE),
+    };
+
+    if mode == MODE_OFF {
+        Vec::new()
+    } else if color_speed {
+        vec![r, g, b, speed]
+    } else if speed_only {
+        vec![speed]
+    } else {
+        vec![r, g, b]
+    }
+}
+
 fn write_step(port: &mut dyn Port, register: u8, bytes: &[u8]) -> io::Result<()> {
     port.write_block(register, bytes)?;
     port.pause();
@@ -297,36 +485,119 @@ fn rgb_bytes(color: Rgb) -> [u8; 3] {
     [color.r, color.g, color.b]
 }
 
-/// ASR RGB: Static mode, LED 0, one colour.
-fn write_asr_led(port: &mut dyn Port, color: Rgb) -> io::Result<()> {
-    write_step(port, REG_MODE, &[MODE_STATIC])?;
-    write_step(port, REG_SELECT, &[0])?;
-    write_step(port, MODE_STATIC, &rgb_bytes(color))
+/// ASR RGB `SetMode()` and `DeviceUpdateLEDs()`: the mode, LED 0 and the
+/// mode's data.
+fn write_asr_led_mode(port: &mut dyn Port, mode: u8, speed: u8, color: Rgb) -> io::Result<()> {
+    write_step(port, REG_MODE, &[mode])?;
+
+    if mode != MODE_OFF {
+        write_step(port, REG_SELECT, &[0])?;
+    }
+
+    let data = effect_data(Family::AsrLed, mode, speed, color);
+
+    if data.is_empty() {
+        Ok(())
+    } else {
+        write_step(port, mode, &data)
+    }
 }
 
-/// Polychrome v1: every zone gets Static mode and its colour.
-fn write_polychrome_v1(port: &mut dyn Port, zones: &[u8], colors: &[Rgb]) -> io::Result<()> {
+/// Polychrome v1 `DeviceUpdateMode()`: every zone gets the mode and its
+/// colour.
+fn write_polychrome_v1_mode(
+    port: &mut dyn Port,
+    zones: &[u8],
+    mode: u8,
+    speed: u8,
+    colors: &[Rgb],
+) -> io::Result<()> {
     for (&zone, &color) in zones.iter().zip(colors) {
         write_step(port, REG_SET_ALL, &[0])?;
         write_step(port, REG_SELECT, &[zone])?;
-        write_step(port, REG_MODE, &[MODE_STATIC])?;
+        write_step(port, REG_MODE, &[mode])?;
 
-        write_step(port, REG_SELECT, &[zone])?;
-        write_step(port, MODE_STATIC, &rgb_bytes(color))?;
+        if mode != MODE_OFF {
+            write_step(port, REG_SELECT, &[zone])?;
+        }
+
+        let data = effect_data(Family::PolychromeV1, mode, speed, color);
+
+        if !data.is_empty() {
+            write_step(port, mode, &data)?;
+        }
     }
 
     Ok(())
 }
 
-/// Polychrome v2: Static mode, then one select and colour write per LED.
-fn write_polychrome_v2(port: &mut dyn Port, selects: &[u8], colors: &[Rgb]) -> io::Result<()> {
-    write_step(port, REG_MODE, &[MODE_STATIC])?;
+/// Polychrome v2 `SetMode()` and `DeviceUpdateLEDs()`: the mode, its speed
+/// (all but Off and Static), then one select and colour write per LED
+/// unless the effect brings its own colours.
+fn write_polychrome_v2_mode(
+    port: &mut dyn Port,
+    selects: &[u8],
+    mode: u8,
+    speed: u8,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    write_step(port, REG_MODE, &[mode])?;
+
+    if mode != MODE_OFF && mode != MODE_STATIC {
+        write_step(port, mode, &[speed])?;
+    }
+
+    if matches!(mode, MODE_OFF | V2_SPECTRUM_CYCLE | V2_RAINBOW) {
+        return Ok(());
+    }
 
     for (&select, &color) in selects.iter().zip(colors) {
         write_step(port, REG_SELECT, &[select])?;
         write_step(port, REG_V2_COLOR, &rgb_bytes(color))?;
     }
 
+    Ok(())
+}
+
+/// Runs a mode of the board's family; `colors` holds one colour per LED.
+fn write_effect(
+    port: &mut dyn Port,
+    layout: &Layout,
+    info: &DeviceInfo,
+    mode: u8,
+    speed: u8,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    match layout {
+        Layout::AsrLed => write_asr_led_mode(port, mode, speed, colors[0]),
+        Layout::V1 { zones, .. } => {
+            // One colour per zone: the first LED of the zone
+            let zone_colors: Vec<Rgb> = (0..zones.len())
+                .map(|zone| colors[info.zone_offset(zone)])
+                .collect();
+            write_polychrome_v1_mode(port, zones, mode, speed, &zone_colors)
+        }
+        Layout::V2 { selects } => write_polychrome_v2_mode(port, selects, mode, speed, colors),
+    }
+}
+
+/// Polychrome v1 `SetARGBColorOrder()`: 1 = GRB, 0 = RGB. OpenRGB then reads
+/// the register back for its log only, which is left out.
+fn write_argb_order(port: &mut dyn Port, grb: bool) -> io::Result<()> {
+    port.write_block(REG_ARGB_GRB, &[u8::from(grb)])
+}
+
+/// Polychrome v1 "ARGB Header Config": the colour order, then the header
+/// size. `counts` follows the size written.
+fn write_argb_config(
+    port: &mut dyn Port,
+    counts: &mut [u8; ZONE_COUNT],
+    grb: bool,
+    size: u8,
+) -> io::Result<()> {
+    write_argb_order(port, grb)?;
+    write_argb_size(port, counts, size)?;
+    counts[ZONE_ADDRESSABLE] = size;
     Ok(())
 }
 
@@ -346,6 +617,43 @@ fn write_argb_size(port: &mut dyn Port, counts: &[u8; ZONE_COUNT], size: u8) -> 
         ));
     }
 
+    Ok(())
+}
+
+/// Polychrome v1: shows the addressable header size the controller keeps
+/// (`counts` in the layout) in the zone list, as `resize_zone` does, and in
+/// the default speed of "ARGB Header Config", which stands for that size.
+fn sync_addressable_size(layout: &Layout, info: &mut DeviceInfo, modes: &mut Vec<ModeInfo>) {
+    let Layout::V1 { zones, counts } = layout else {
+        return;
+    };
+
+    if let Some(zone) = zones
+        .iter()
+        .position(|&zone| usize::from(zone) == ZONE_ADDRESSABLE)
+    {
+        info.zones[zone].led_count = usize::from(counts[ZONE_ADDRESSABLE]);
+    }
+
+    *modes = mode_list(Family::PolychromeV1, counts);
+}
+
+/// The Polychrome v1 "ARGB Header Config" mode: writes the colour order and
+/// the header size (see [`write_argb_config`]) and, once the controller
+/// kept them, brings the zone list and the mode list up to date.
+fn apply_argb_config(
+    port: &mut dyn Port,
+    layout: &mut Layout,
+    info: &mut DeviceInfo,
+    modes: &mut Vec<ModeInfo>,
+    grb: bool,
+    size: u8,
+) -> io::Result<()> {
+    if let Layout::V1 { counts, .. } = layout {
+        write_argb_config(port, counts, grb, size)?;
+    }
+
+    sync_addressable_size(layout, info, modes);
     Ok(())
 }
 
@@ -421,6 +729,7 @@ impl AsrockSmbus {
         Some(AsrockBoard {
             info,
             bus: adapter.bus.clone(),
+            modes: mode_list(family, &counts),
             layout,
         })
     }
@@ -474,6 +783,8 @@ impl Driver for AsrockSmbus {
 struct AsrockBoard {
     info: DeviceInfo,
     bus: SharedBus,
+    /// The mode list, fixed at detection.
+    modes: Vec<ModeInfo>,
     layout: Layout,
 }
 
@@ -498,19 +809,75 @@ impl Device for AsrockBoard {
             address: ADDRESS,
         };
 
-        let result = match &self.layout {
-            Layout::AsrLed => write_asr_led(&mut port, colors[0]),
-            Layout::V1 { zones, .. } => {
-                // One colour per zone: the first LED of the zone
-                let zone_colors: Vec<Rgb> = (0..zones.len())
-                    .map(|zone| colors[self.info.zone_offset(zone)])
-                    .collect();
-                write_polychrome_v1(&mut port, zones, &zone_colors)
-            }
-            Layout::V2 { selects } => write_polychrome_v2(&mut port, selects, colors),
-        };
+        let result = write_effect(&mut port, &self.layout, &self.info, MODE_STATIC, 0, colors);
 
         result.map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.modes.clone()
+    }
+
+    /// OpenRGB's `DeviceUpdateMode()`. Every mode is saved by the
+    /// controller itself (automatic save); no separate save is sent.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let name = mode.name.clone();
+        let value = mode.value;
+
+        let argb_config =
+            value == u32::from(REG_ARGB_GRB) && matches!(self.layout, Layout::V1 { .. });
+
+        if !argb_config && colors.len() != self.info.led_count() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.info.led_count(),
+                colors.len()
+            )));
+        }
+
+        if argb_config {
+            let mut bus = smbus::lock(&self.bus);
+            let mut port = BusPort {
+                bus: &mut bus,
+                address: ADDRESS,
+            };
+
+            return apply_argb_config(
+                &mut port,
+                &mut self.layout,
+                &mut self.info,
+                &mut self.modes,
+                settings.direction == Direction::Right,
+                settings.speed as u8,
+            )
+            .map_err(|err| Error::io(format!("setting `{name}` on {}", self.info.name), err));
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: ADDRESS,
+        };
+
+        write_effect(
+            &mut port,
+            &self.layout,
+            &self.info,
+            value as u8,
+            settings.speed as u8,
+            colors,
+        )
+        .map_err(|err| Error::io(format!("setting mode `{name}` on {}", self.info.name), err))
     }
 
     /// Polychrome v1 only: sets the number of LEDs the addressable header
@@ -553,7 +920,7 @@ impl Device for AsrockBoard {
         })?;
 
         counts[ZONE_ADDRESSABLE] = leds as u8;
-        self.info.zones[zone].led_count = leds;
+        sync_addressable_size(&self.layout, &mut self.info, &mut self.modes);
         Ok(())
     }
 }
@@ -561,6 +928,7 @@ impl Device for AsrockBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb;
     use std::collections::HashMap;
 
@@ -746,7 +1114,7 @@ mod tests {
     #[test]
     fn writes_the_asr_led_sequence() {
         let mut fake = Fake::default();
-        write_asr_led(&mut fake, Rgb::new(1, 2, 3)).unwrap();
+        write_asr_led_mode(&mut fake, MODE_STATIC, 0, Rgb::new(1, 2, 3)).unwrap();
         assert_eq!(
             fake.writes(),
             [(0x30, vec![0x11]), (0x31, vec![0]), (0x11, vec![1, 2, 3]),]
@@ -757,9 +1125,11 @@ mod tests {
     #[test]
     fn writes_the_polychrome_v1_sequence() {
         let mut fake = Fake::default();
-        write_polychrome_v1(
+        write_polychrome_v1_mode(
             &mut fake,
             &[0, 5],
+            MODE_STATIC,
+            0,
             &[Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)],
         )
         .unwrap();
@@ -783,9 +1153,11 @@ mod tests {
     #[test]
     fn writes_the_polychrome_v2_sequence() {
         let mut fake = Fake::default();
-        write_polychrome_v2(
+        write_polychrome_v2_mode(
             &mut fake,
             &[0, 0x19],
+            MODE_STATIC,
+            0,
             &[Rgb::new(1, 1, 1), Rgb::new(2, 3, 4)],
         )
         .unwrap();
@@ -806,9 +1178,10 @@ mod tests {
     #[test]
     fn never_writes_the_save_or_color_order_registers() {
         let mut fake = Fake::default();
-        write_asr_led(&mut fake, Rgb::WHITE).unwrap();
-        write_polychrome_v1(&mut fake, &[0, 1, 5], &[Rgb::WHITE; 3]).unwrap();
-        write_polychrome_v2(&mut fake, &[0, 1, 0x19], &[Rgb::WHITE; 3]).unwrap();
+        write_asr_led_mode(&mut fake, MODE_STATIC, 0, Rgb::WHITE).unwrap();
+        write_polychrome_v1_mode(&mut fake, &[0, 1, 5], MODE_STATIC, 0, &[Rgb::WHITE; 3]).unwrap();
+        write_polychrome_v2_mode(&mut fake, &[0, 1, 0x19], MODE_STATIC, 0, &[Rgb::WHITE; 3])
+            .unwrap();
         assert!(fake
             .writes()
             .iter()
@@ -848,6 +1221,7 @@ mod tests {
                 Bus::open(std::path::Path::new("/dev/null"), false)
                     .expect("/dev/null opens for reading and writing"),
             )),
+            modes: mode_list(family, &counts),
             layout,
         }
     }
@@ -904,5 +1278,497 @@ mod tests {
         }
 
         assert_eq!(Family::from_description("ASRock GPU RGB Controller"), None);
+    }
+
+    fn mode_index(modes: &[ModeInfo], name: &str) -> usize {
+        crate::mode::find_mode(modes, name).expect("mode exists")
+    }
+
+    fn names(modes: &[ModeInfo]) -> Vec<&str> {
+        modes.iter().map(|mode| mode.name.as_str()).collect()
+    }
+
+    #[test]
+    fn mode_lists_follow_openrgb() {
+        let asr = mode_list(Family::AsrLed, &[0; 6]);
+        let v1 = mode_list(Family::PolychromeV1, &[1, 1, 1, 1, 1, 30]);
+        let v2 = mode_list(Family::PolychromeV2, &[1, 1, 1, 1, 1, 1]);
+
+        for modes in [&asr, &v1, &v2] {
+            assert!(check_modes(modes).is_empty(), "{:?}", check_modes(modes));
+            assert!(modes.iter().all(ModeInfo::saves_automatically));
+            assert!(modes.iter().all(|mode| mode.value <= 0xFF));
+        }
+
+        assert_eq!(asr.len() + v1.len() + v2.len(), 8 + 16 + 14);
+        assert_eq!(
+            names(&asr),
+            [
+                "Off",
+                "Static",
+                "Breathing",
+                "Strobe",
+                "Spectrum Cycle",
+                "Random",
+                "Music",
+                "Wave"
+            ]
+        );
+        assert_eq!(
+            names(&v1),
+            [
+                "Off",
+                "Static",
+                "Breathing",
+                "Strobe",
+                "Spectrum Cycle",
+                "Random",
+                "Music",
+                "Wave",
+                "Spring",
+                "Stack",
+                "Cram",
+                "Scan",
+                "Neon",
+                "Water",
+                "Rainbow",
+                "ARGB Header Config"
+            ]
+        );
+        assert_eq!(
+            names(&v2),
+            [
+                "Off",
+                "Static",
+                "Breathing",
+                "Strobe",
+                "Spectrum Cycle",
+                "Random",
+                "Wave",
+                "Spring",
+                "Stack",
+                "Cram",
+                "Scan",
+                "Neon",
+                "Water",
+                "Rainbow"
+            ]
+        );
+
+        // Values and ranges
+        let wave = &asr[mode_index(&asr, "Wave")];
+        assert_eq!(wave.value, 0x18);
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (5, 0, 3)
+        );
+        assert_eq!(wave.defaults.color_mode, ColorMode::None);
+
+        let strobe = &v1[mode_index(&v1, "Strobe")];
+        assert_eq!(strobe.value, 0x13);
+        assert_eq!(
+            (strobe.speed_min, strobe.speed_max, strobe.defaults.speed),
+            (0xA0, 0x05, 0x14)
+        );
+        assert_eq!(strobe.defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(v1[mode_index(&v1, "Stack")].value, 0x1B);
+        assert_eq!(v1[mode_index(&v1, "Rainbow")].value, 0x20);
+        // Polychrome v1 "Music" has neither speed nor colours
+        let music = &v1[mode_index(&v1, "Music")];
+        assert_eq!(music.value, 0x17);
+        assert_eq!(music.flags, ModeFlags::AUTOMATIC_SAVE);
+
+        let rainbow = &v2[mode_index(&v2, "Rainbow")];
+        assert_eq!(rainbow.value, 0x1E);
+        assert_eq!(
+            (rainbow.speed_min, rainbow.speed_max, rainbow.defaults.speed),
+            (0x12, 0x02, 0x08)
+        );
+        assert_eq!(v2[mode_index(&v2, "Wave")].value, 0x17);
+        assert_eq!(v2[mode_index(&v2, "Spectrum Cycle")].defaults.speed, 0x50);
+        assert!(v2[mode_index(&v2, "Static")].has(ModeFlags::PER_LED_COLOR));
+        assert!(!v2[mode_index(&v2, "Spring")].has(ModeFlags::PER_LED_COLOR));
+    }
+
+    #[test]
+    fn argb_header_config_mode_describes_the_header() {
+        let modes = mode_list(Family::PolychromeV1, &[1, 0, 0, 0, 0, 30]);
+        let config = &modes[mode_index(&modes, "ARGB Header Config")];
+
+        assert_eq!(config.value, 0x35);
+        assert_eq!(
+            config.flags,
+            ModeFlags::SPEED | ModeFlags::DIRECTION_LR | ModeFlags::AUTOMATIC_SAVE
+        );
+        assert_eq!(
+            (config.speed_min, config.speed_max, config.defaults.speed),
+            (1, 100, 30)
+        );
+        assert_eq!(config.defaults.direction, Direction::Left);
+        assert_eq!(config.defaults.color_mode, ColorMode::None);
+
+        // A header size outside 1..=100 is brought into the range
+        for (reported, shown) in [(0, 1), (200, 100)] {
+            let modes = mode_list(Family::PolychromeV1, &[1, 0, 0, 0, 0, reported]);
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.last().unwrap().defaults.speed, shown);
+        }
+    }
+
+    #[test]
+    fn asr_led_modes_send_the_openrgb_bytes() {
+        let color = Rgb::new(1, 2, 3);
+        let sent = |mode: u8, speed: u8| {
+            let mut fake = Fake::default();
+            write_asr_led_mode(&mut fake, mode, speed, color).unwrap();
+            fake.writes()
+        };
+
+        // Breathing, Strobe, Spectrum Cycle: R, G, B, speed
+        assert_eq!(
+            sent(0x12, 4),
+            [
+                (0x30, vec![0x12]),
+                (0x31, vec![0]),
+                (0x12, vec![1, 2, 3, 4])
+            ]
+        );
+        assert_eq!(sent(0x14, 0)[2], (0x14, vec![1, 2, 3, 0]));
+        // Random and Wave: the speed only
+        assert_eq!(
+            sent(0x15, 5),
+            [(0x30, vec![0x15]), (0x31, vec![0]), (0x15, vec![5])]
+        );
+        assert_eq!(sent(0x18, 2)[2], (0x18, vec![2]));
+        // Static and Music: R, G, B
+        assert_eq!(sent(0x17, 0)[2], (0x17, vec![1, 2, 3]));
+        assert_eq!(sent(0x11, 0)[2], (0x11, vec![1, 2, 3]));
+        // Off: the mode register and nothing else
+        assert_eq!(sent(0x10, 0), [(0x30, vec![0x10])]);
+
+        // Static is the colour path of `set_colors`
+        let mut fake = Fake::default();
+        write_asr_led_mode(&mut fake, MODE_STATIC, 0, color).unwrap();
+        assert_eq!(fake.writes(), sent(0x11, 0));
+    }
+
+    #[test]
+    fn polychrome_v1_modes_send_the_openrgb_bytes() {
+        let colors = [Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)];
+        let sent = |mode: u8, speed: u8| {
+            let mut fake = Fake::default();
+            write_polychrome_v1_mode(&mut fake, &[0, 5], mode, speed, &colors).unwrap();
+            fake.writes()
+        };
+
+        // Spectrum Cycle (R, G, B, speed), zone by zone
+        assert_eq!(
+            sent(0x14, 0x20),
+            [
+                (0x32, vec![0]),
+                (0x31, vec![0]),
+                (0x30, vec![0x14]),
+                (0x31, vec![0]),
+                (0x14, vec![10, 20, 30, 0x20]),
+                (0x32, vec![0]),
+                (0x31, vec![5]),
+                (0x30, vec![0x14]),
+                (0x31, vec![5]),
+                (0x14, vec![40, 50, 60, 0x20]),
+            ]
+        );
+        // Header effects take R, G, B, speed; Rainbow, Wave and Random only the speed
+        assert_eq!(sent(0x1F, 9)[4], (0x1F, vec![10, 20, 30, 9]));
+        assert_eq!(sent(0x20, 7)[4], (0x20, vec![7]));
+        assert_eq!(sent(0x18, 2)[4], (0x18, vec![2]));
+        assert_eq!(sent(0x15, 0x28)[4], (0x15, vec![0x28]));
+        // Music: R, G, B
+        assert_eq!(sent(0x17, 0)[4], (0x17, vec![10, 20, 30]));
+        // Off: the three selecting writes of each zone
+        assert_eq!(
+            sent(0x10, 0),
+            [
+                (0x32, vec![0]),
+                (0x31, vec![0]),
+                (0x30, vec![0x10]),
+                (0x32, vec![0]),
+                (0x31, vec![5]),
+                (0x30, vec![0x10]),
+            ]
+        );
+
+        // Static is the colour path of `set_colors`
+        let mut fake = Fake::default();
+        write_polychrome_v1_mode(&mut fake, &[0, 5], MODE_STATIC, 0, &colors).unwrap();
+        assert_eq!(fake.writes(), sent(0x11, 0));
+    }
+
+    #[test]
+    fn polychrome_v2_modes_send_the_openrgb_bytes() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let sent = |mode: u8, speed: u8| {
+            let mut fake = Fake::default();
+            write_polychrome_v2_mode(&mut fake, &[0, 0x19], mode, speed, &colors).unwrap();
+            assert!(fake.writes().iter().all(|(_, bytes)| !bytes.is_empty()));
+            fake.writes()
+        };
+
+        // Breathing: mode, speed to the mode register, then every LED
+        assert_eq!(
+            sent(0x12, 0x06),
+            [
+                (0x30, vec![0x12]),
+                (0x12, vec![0x06]),
+                (0x31, vec![0]),
+                (0x34, vec![1, 2, 3]),
+                (0x31, vec![0x19]),
+                (0x34, vec![4, 5, 6]),
+            ]
+        );
+        // Effects that bring their own colours write no LEDs
+        assert_eq!(sent(0x14, 0x50), [(0x30, vec![0x14]), (0x14, vec![0x50])]);
+        assert_eq!(sent(0x1E, 0x08), [(0x30, vec![0x1E]), (0x1E, vec![0x08])]);
+        assert_eq!(sent(0x10, 0), [(0x30, vec![0x10])]);
+        // Wave and Neon: speed, then the LEDs
+        assert_eq!(sent(0x17, 3)[..2], [(0x30, vec![0x17]), (0x17, vec![3])]);
+        assert_eq!(sent(0x1C, 0x11).len(), 6);
+
+        // Static is the colour path of `set_colors`
+        let mut fake = Fake::default();
+        write_polychrome_v2_mode(&mut fake, &[0, 0x19], MODE_STATIC, 0, &colors).unwrap();
+        assert_eq!(fake.writes(), sent(0x11, 0));
+    }
+
+    #[test]
+    fn modes_never_write_the_zone_size_or_order_registers() {
+        // Only "ARGB Header Config" does that
+        for family in [Family::AsrLed, Family::PolychromeV1, Family::PolychromeV2] {
+            for mode in mode_list(family, &[1; 6]) {
+                if mode.name == V1_ARGB_CONFIG_NAME {
+                    continue;
+                }
+
+                let value = mode.value as u8;
+                let mut fake = Fake::default();
+                write_asr_led_mode(&mut fake, value, 1, Rgb::WHITE).unwrap();
+                write_polychrome_v1_mode(&mut fake, &[0, 5], value, 1, &[Rgb::WHITE; 2]).unwrap();
+                write_polychrome_v2_mode(&mut fake, &[0, 1], value, 1, &[Rgb::WHITE; 2]).unwrap();
+
+                assert!(fake
+                    .writes()
+                    .iter()
+                    .all(|(register, _)| register != &0x33 && register != &0x35));
+            }
+        }
+    }
+
+    #[test]
+    fn argb_header_config_writes_the_order_and_the_size() {
+        let mut counts = [1, 0, 0, 0, 0, 30];
+        let mut fake = Fake::with(&[]);
+        fake.echo = true;
+
+        write_argb_config(&mut fake, &mut counts, true, 60).unwrap();
+        assert_eq!(
+            fake.writes(),
+            [(0x35, vec![1]), (0x33, vec![1, 0, 0, 0, 0, 60])]
+        );
+        assert_eq!(counts[ZONE_ADDRESSABLE], 60);
+
+        // RGB order, and a controller that keeps the old size is reported
+        let mut counts = [1, 0, 0, 0, 0, 30];
+        let mut fake = Fake::with(&[(0x33, &[1, 0, 0, 0, 0, 30])]);
+        assert!(write_argb_config(&mut fake, &mut counts, false, 60).is_err());
+        assert_eq!(fake.writes()[0], (0x35, vec![0]));
+        assert_eq!(counts[ZONE_ADDRESSABLE], 30);
+    }
+
+    #[test]
+    fn argb_header_config_updates_the_zone_and_the_mode_list() {
+        let mut board = offline_board(Family::PolychromeV1, [1, 0, 0, 0, 0, 30]);
+        let header = board.info.zones.len() - 1;
+        let config = mode_index(&board.modes, V1_ARGB_CONFIG_NAME);
+
+        assert_eq!(board.info.zones[header].led_count, 30);
+        assert_eq!(board.modes[config].defaults.speed, 30);
+
+        let mut fake = Fake::with(&[]);
+        fake.echo = true;
+        apply_argb_config(
+            &mut fake,
+            &mut board.layout,
+            &mut board.info,
+            &mut board.modes,
+            true,
+            60,
+        )
+        .unwrap();
+
+        // The controller got the order and the size table ...
+        assert_eq!(
+            fake.writes(),
+            [(0x35, vec![1]), (0x33, vec![1, 0, 0, 0, 0, 60])]
+        );
+        // ... and the device reports the new size like after resize_zone
+        assert_eq!(board.info.zones[header].led_count, 60);
+        assert_eq!(board.info.led_count(), 61);
+        assert_eq!(board.modes()[config].defaults.speed, 60);
+        assert_eq!(
+            board.modes().len(),
+            mode_list(Family::PolychromeV1, &[1, 0, 0, 0, 0, 60]).len()
+        );
+
+        // The mode keeps what the firmware stores: boot leaves it alone
+        assert!(board.modes()[config].saves_automatically());
+
+        // A controller that keeps the old size leaves everything as it was
+        let mut board = offline_board(Family::PolychromeV1, [1, 0, 0, 0, 0, 30]);
+        let mut fake = Fake::with(&[(0x33, &[1, 0, 0, 0, 0, 30])]);
+        assert!(apply_argb_config(
+            &mut fake,
+            &mut board.layout,
+            &mut board.info,
+            &mut board.modes,
+            false,
+            60
+        )
+        .is_err());
+        assert_eq!(board.info.zones[header].led_count, 30);
+        assert_eq!(board.modes[config].defaults.speed, 30);
+    }
+
+    #[test]
+    fn resizing_the_header_updates_the_mode_list_too() {
+        let mut board = offline_board(Family::PolychromeV1, [1, 0, 0, 0, 0, 30]);
+        let config = mode_index(&board.modes, V1_ARGB_CONFIG_NAME);
+
+        if let Layout::V1 { counts, .. } = &mut board.layout {
+            counts[ZONE_ADDRESSABLE] = 12;
+        }
+        sync_addressable_size(&board.layout, &mut board.info, &mut board.modes);
+
+        assert_eq!(board.info.zones[1].led_count, 12);
+        assert_eq!(board.modes[config].defaults.speed, 12);
+
+        // Other families have no such mode or zone and stay as they are
+        let mut v2 = offline_board(Family::PolychromeV2, [1, 0, 0, 0, 0, 30]);
+        let before = (v2.info.clone(), v2.modes.clone());
+        sync_addressable_size(&v2.layout, &mut v2.info, &mut v2.modes);
+        assert_eq!((v2.info, v2.modes), before);
+    }
+
+    #[test]
+    fn argb_header_config_is_automatic_save_like_every_mode() {
+        let modes = mode_list(Family::PolychromeV1, &[1, 0, 0, 0, 0, 30]);
+
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+    }
+
+    /// The board is not built with a usable bus in tests, so this runs what
+    /// `set_mode` and `set_colors` run, `write_effect` on one port. The
+    /// controller keeps no host-side state: the colour path selects the
+    /// Static mode (register 0x30 = 0x11) itself.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        for (family, counts) in [
+            (Family::AsrLed, [0; ZONE_COUNT]),
+            (Family::PolychromeV1, [1, 0, 0, 0, 0, 3]),
+            (Family::PolychromeV2, [1, 0, 0, 0, 0, 3]),
+        ] {
+            let board = offline_board(family, counts);
+            let colors = vec![Rgb::new(1, 2, 3); board.info.led_count()];
+
+            let mut fresh = Fake::default();
+            write_effect(
+                &mut fresh,
+                &board.layout,
+                &board.info,
+                MODE_STATIC,
+                0,
+                &colors,
+            )
+            .unwrap();
+            assert!(fresh.writes().contains(&(REG_MODE, vec![MODE_STATIC])));
+
+            for mode in board
+                .modes
+                .iter()
+                .filter(|mode| mode.value as u8 != MODE_STATIC)
+            {
+                if mode.name == V1_ARGB_CONFIG_NAME {
+                    continue;
+                }
+
+                let mut fake = Fake::default();
+                write_effect(
+                    &mut fake,
+                    &board.layout,
+                    &board.info,
+                    mode.value as u8,
+                    mode.defaults.speed as u8,
+                    &colors,
+                )
+                .unwrap();
+                let before = fake.ops.len();
+
+                write_effect(
+                    &mut fake,
+                    &board.layout,
+                    &board.info,
+                    MODE_STATIC,
+                    0,
+                    &colors,
+                )
+                .unwrap();
+                assert_eq!(
+                    fake.ops[before..],
+                    fresh.ops[..],
+                    "{family:?} after {}",
+                    mode.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effects_use_the_first_led_of_each_polychrome_v1_zone() {
+        let (layout, zones) = layout_for(Family::PolychromeV1, &[1, 0, 0, 0, 0, 3]);
+        let info = DeviceInfo {
+            id: "smbus:test:0x6a".into(),
+            name: "ASRock Test".into(),
+            vendor: VENDOR.into(),
+            kind: DeviceKind::Motherboard,
+            location: String::new(),
+            driver: "asrock_smbus".into(),
+            zones,
+        };
+        let colors = [
+            Rgb::new(1, 1, 1),
+            Rgb::new(2, 2, 2),
+            Rgb::new(3, 3, 3),
+            Rgb::new(4, 4, 4),
+        ];
+        let mut fake = Fake::default();
+        write_effect(&mut fake, &layout, &info, 0x12, 2, &colors).unwrap();
+
+        assert_eq!(fake.writes()[4], (0x12, vec![1, 1, 1, 2]));
+        assert_eq!(fake.writes()[9], (0x12, vec![2, 2, 2, 2]));
+        assert_eq!(fake.writes().len(), 10);
+    }
+
+    #[test]
+    fn set_mode_checks_its_arguments_before_touching_the_bus() {
+        let mut v1 = offline_board(Family::PolychromeV1, [1, 0, 0, 0, 0, 30]);
+        let modes = v1.modes();
+        assert_eq!(modes.len(), 16);
+
+        let settings = modes[1].defaults.clone();
+        assert!(v1.set_mode(16, &settings, &[Rgb::WHITE; 31]).is_err());
+        // Colours are one per LED (here 1 + 30)
+        assert!(v1.set_mode(1, &settings, &[Rgb::WHITE]).is_err());
+
+        let mut asr = offline_board(Family::AsrLed, [0; 6]);
+        assert_eq!(asr.modes().len(), 8);
+        assert!(asr.set_mode(1, &settings, &[]).is_err());
     }
 }

@@ -21,6 +21,20 @@
 //! colour, and the fixed bytes 16, 22, 29, 30), followed by the apply
 //! command. After the first packet only bytes 0-14 are sent. Nothing is
 //! saved to the module.
+//!
+//! # Lighting modes
+//!
+//! The three modes of OpenRGB's `RGBController_RGBFusion2DRAM`: "Direct"
+//! (per-LED colours, brightness 0-100, initially 100), "Off" and "Static"
+//! (one mode colour, brightness 0-100, initially 100). `set_mode` ports
+//! `DeviceUpdateMode`, which is OpenRGB's `DeviceUpdateLEDs`: "Direct" sends
+//! one packet per LED like [`Device::set_colors`], but with the brightness
+//! of the mode; "Off" and "Static" send one packet for the whole module
+//! (enable mask 0x3F, the mode value, the brightness, the colour, black for
+//! "Off") followed by the apply command. The fixed direct-mode bytes
+//! 16, 22, 29 and 30 stay in the packet buffer, as in OpenRGB, and
+//! switching to a non-direct mode makes the next direct packet a full one
+//! again. The module has no speed or direction. Nothing is saved.
 
 use std::io;
 
@@ -29,6 +43,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Adapter, Bus, SharedBus};
 
@@ -59,8 +74,28 @@ const IDX_BLUE: usize = 0x0C;
 const IDX_GREEN: usize = 0x0D;
 const IDX_RED: usize = 0x0E;
 
+const MODE_OFF: u32 = 0x00;
+const MODE_STATIC: u32 = 0x01;
 const MODE_PULSE: u8 = 0x02;
+/// OpenRGB's value of the dummy "Direct" mode, implemented with pulse.
+const MODE_DIRECT: u32 = 0xFF;
 const BRIGHTNESS: u8 = 100;
+const BRIGHTNESS_MAX: u32 = 100;
+/// Enable mask of all six LEDs.
+const ALL_LEDS: u8 = 0x3F;
+
+/// The modes of OpenRGB's `RGBController_RGBFusion2DRAM`, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX),
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Static", MODE_STATIC)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX),
+    ]
+}
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(GigabyteFusion2Dram)]
@@ -150,7 +185,7 @@ impl Packet {
 
     /// Fills in the packet for one LED in OpenRGB's "direct" mode and
     /// returns how many leading bytes have to be sent.
-    fn direct_led(&mut self, led: usize, color: Rgb) -> usize {
+    fn direct_led(&mut self, led: usize, color: Rgb, brightness: u8) -> usize {
         self.data[IDX_LED_ENABLE_MASK] = 1 << led;
 
         // Fixed bytes of OpenRGB's direct mode "hack"
@@ -169,23 +204,56 @@ impl Packet {
         self.direct_initialized = true;
 
         self.data[IDX_MODE] = MODE_PULSE;
-        self.data[IDX_BRIGHTNESS] = BRIGHTNESS;
+        self.data[IDX_BRIGHTNESS] = brightness;
         self.data[IDX_RED] = color.r;
         self.data[IDX_GREEN] = color.g;
         self.data[IDX_BLUE] = color.b;
 
         length
     }
+
+    /// Fills in the packet of every other mode (all LEDs at once) and
+    /// returns the number of bytes to send, always the whole packet.
+    fn all_leds(&mut self, mode: u8, brightness: u8, color: Rgb) -> usize {
+        self.data[IDX_LED_ENABLE_MASK] = ALL_LEDS;
+
+        // The next direct packet has to carry its fixed bytes again
+        self.direct_initialized = false;
+
+        self.data[IDX_MODE] = mode;
+        self.data[IDX_BRIGHTNESS] = brightness;
+        self.data[IDX_RED] = color.r;
+        self.data[IDX_GREEN] = color.g;
+        self.data[IDX_BLUE] = color.b;
+
+        PACKET_LENGTH
+    }
 }
 
-fn send_led(
+/// OpenRGB's direct mode for one LED, at `brightness` (0-100).
+fn send_led_with_brightness(
     bus: &mut impl Port,
     address: u8,
     packet: &mut Packet,
     led: usize,
     color: Rgb,
+    brightness: u8,
 ) -> io::Result<()> {
-    let length = packet.direct_led(led, color);
+    let length = packet.direct_led(led, color, brightness);
+    bus.write_block_data(address, LED_START_ADDRESS, &packet.data[..length])?;
+    bus.write_byte_data(address, APPLY_ADDRESS, ACTION_APPLY)
+}
+
+/// A mode that covers all LEDs with one packet ("Off", "Static").
+fn send_all_leds(
+    bus: &mut impl Port,
+    address: u8,
+    packet: &mut Packet,
+    mode: u8,
+    brightness: u8,
+    color: Rgb,
+) -> io::Result<()> {
+    let length = packet.all_leds(mode, brightness, color);
     bus.write_block_data(address, LED_START_ADDRESS, &packet.data[..length])?;
     bus.write_byte_data(address, APPLY_ADDRESS, ACTION_APPLY)
 }
@@ -205,8 +273,47 @@ impl Device for GigabyteFusion2DramDevice {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_colors(&mut *bus, colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{NAME} has no mode {index}")))?;
+        let shared = self.bus.clone();
+        let mut bus = smbus::lock(&shared);
+        self.write_mode(&mut *bus, &mode, settings, colors)
+    }
+}
+
+impl GigabyteFusion2DramDevice {
+    /// The colour path of `set_colors`: one direct-mode packet per LED. The
+    /// first one is a full packet whenever no direct packet has been sent
+    /// since the last other mode, so the controller leaves that mode.
+    fn write_colors(&mut self, bus: &mut impl Port, colors: &[Rgb]) -> Result<(), Error> {
+        self.write_leds(bus, colors, BRIGHTNESS)
+    }
+
+    /// OpenRGB's direct mode, one packet per LED, at `brightness`.
+    fn write_leds(
+        &mut self,
+        bus: &mut impl Port,
+        colors: &[Rgb],
+        brightness: u8,
+    ) -> Result<(), Error> {
         let address = self.address;
-        let mut bus = smbus::lock(&self.bus);
 
         for led in 0..LED_COUNT {
             let color = colors
@@ -215,11 +322,40 @@ impl Device for GigabyteFusion2DramDevice {
                 .copied()
                 .unwrap_or(Rgb::BLACK);
 
-            send_led(&mut *bus, address, &mut self.packet, led, color)
+            send_led_with_brightness(bus, address, &mut self.packet, led, color, brightness)
                 .map_err(|err| Error::io(format!("writing LED {led} to 0x{address:02x}"), err))?;
         }
 
         Ok(())
+    }
+
+    /// `DeviceUpdateMode` for `mode`.
+    fn write_mode(
+        &mut self,
+        bus: &mut impl Port,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let address = self.address;
+        let brightness =
+            u8::try_from(settings.brightness.min(BRIGHTNESS_MAX)).unwrap_or(BRIGHTNESS);
+
+        if mode.value == MODE_DIRECT {
+            return self.write_leds(bus, colors, brightness);
+        }
+
+        // "Off" has no colour, which OpenRGB sends as black
+        let color = match settings.color_mode {
+            ColorMode::ModeSpecific => settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+            _ => Rgb::BLACK,
+        };
+        // "Off" and "Static" values are 0 and 1
+        let value = u8::try_from(mode.value).unwrap_or(0);
+
+        // This also makes the next direct packet a full one again
+        send_all_leds(bus, address, &mut self.packet, value, brightness, color)
+            .map_err(|err| Error::io(format!("setting the mode on 0x{address:02x}"), err))
     }
 }
 
@@ -322,6 +458,7 @@ impl Driver for GigabyteFusion2Dram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use crate::openrgb;
 
     /// Simulated bus: answers the identification registers when asked to
@@ -415,12 +552,13 @@ mod tests {
         let mut sim = Sim::module();
         let mut packet = Packet::new();
 
-        send_led(
+        send_led_with_brightness(
             &mut sim,
             ADDRESS,
             &mut packet,
             2,
             Rgb::new(0x11, 0x22, 0x33),
+            BRIGHTNESS,
         )
         .unwrap();
 
@@ -443,13 +581,167 @@ mod tests {
         let mut sim = Sim::module();
         let mut packet = Packet::new();
 
-        send_led(&mut sim, ADDRESS, &mut packet, 0, Rgb::new(1, 2, 3)).unwrap();
-        send_led(&mut sim, ADDRESS, &mut packet, 5, Rgb::new(4, 5, 6)).unwrap();
+        let send = |sim: &mut Sim, packet: &mut Packet, led, color| {
+            send_led_with_brightness(sim, ADDRESS, packet, led, color, BRIGHTNESS).unwrap();
+        };
+
+        send(&mut sim, &mut packet, 0, Rgb::new(1, 2, 3));
+        send(&mut sim, &mut packet, 5, Rgb::new(4, 5, 6));
 
         assert_eq!(sim.blocks[1].1.len(), 15);
         assert_eq!(sim.blocks[1].1[0], 1 << 5);
         assert_eq!(&sim.blocks[1].1[12..15], [6, 5, 4]);
         assert_eq!(sim.bytes, [(0x28, 0x0F), (0x28, 0x0F)]);
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names, ["Direct", "Off", "Static"]);
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0xFF, 0x00, 0x01]
+        );
+
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].flags, ModeFlags::NONE);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::None);
+        assert_eq!(
+            modes[2].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((modes[2].colors_min, modes[2].colors_max), (1, 1));
+        assert_eq!(modes[2].defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!((modes[2].brightness_min, modes[2].brightness_max), (0, 100));
+        assert_eq!(modes[2].defaults.brightness, 100);
+    }
+
+    #[test]
+    fn static_mode_sends_one_packet_for_all_leds() {
+        let mut sim = Sim::module();
+        let mut packet = Packet::new();
+
+        send_all_leds(
+            &mut sim,
+            ADDRESS,
+            &mut packet,
+            1,
+            40,
+            Rgb::new(0x11, 0x22, 0x33),
+        )
+        .unwrap();
+
+        assert_eq!(sim.blocks.len(), 1);
+        let (command, data) = &sim.blocks[0];
+        assert_eq!(*command, 0x20);
+        assert_eq!(data.len(), 32);
+        assert_eq!(data[0], 0x3F);
+        assert_eq!(data[9], 1);
+        assert_eq!(data[10], 40);
+        assert_eq!((data[12], data[13], data[14]), (0x33, 0x22, 0x11));
+        assert_eq!(data.iter().filter(|&&byte| byte != 0).count(), 6);
+        assert_eq!(sim.bytes, [(0x28, 0x0F)]);
+    }
+
+    #[test]
+    fn off_mode_is_black_with_the_mode_value_zero() {
+        let mut sim = Sim::module();
+        let mut packet = Packet::new();
+        send_all_leds(&mut sim, ADDRESS, &mut packet, 0, 0, Rgb::BLACK).unwrap();
+
+        let data = &sim.blocks[0].1;
+        assert_eq!(data[0], 0x3F);
+        assert!(data[1..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn direct_mode_uses_the_mode_brightness_and_restarts_after_other_modes() {
+        let mut sim = Sim::module();
+        let mut packet = Packet::new();
+
+        send_led_with_brightness(&mut sim, ADDRESS, &mut packet, 1, Rgb::new(1, 2, 3), 55).unwrap();
+        assert_eq!(sim.blocks[0].1.len(), 32);
+        assert_eq!(sim.blocks[0].1[10], 55);
+        assert_eq!(sim.blocks[0].1[9], 2);
+
+        // The fixed direct bytes stay in the buffer when another mode runs
+        send_all_leds(&mut sim, ADDRESS, &mut packet, 1, 100, Rgb::WHITE).unwrap();
+        let data = &sim.blocks[1].1;
+        assert_eq!((data[16], data[22], data[29], data[30]), (1, 2, 1, 1));
+
+        // and the next direct packet is a full one again
+        send_led_with_brightness(&mut sim, ADDRESS, &mut packet, 0, Rgb::BLACK, 100).unwrap();
+        assert_eq!(sim.blocks[2].1.len(), 32);
+        send_led_with_brightness(&mut sim, ADDRESS, &mut packet, 1, Rgb::BLACK, 100).unwrap();
+        assert_eq!(sim.blocks[3].1.len(), 15);
+    }
+
+    fn test_device() -> GigabyteFusion2DramDevice {
+        GigabyteFusion2DramDevice {
+            info: DeviceInfo {
+                id: "test".into(),
+                name: NAME.into(),
+                vendor: "Gigabyte".into(),
+                kind: DeviceKind::Dram,
+                location: String::new(),
+                driver: "gigabyte_fusion2_dram".into(),
+                zones: vec![ZoneInfo::fixed("DRAM", LED_COUNT)],
+            },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(
+                Bus::open(std::path::Path::new("/dev/null"), false)
+                    .expect("/dev/null opens for reading and writing"),
+            )),
+            address: ADDRESS,
+            packet: Packet::new(),
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3); LED_COUNT];
+
+        let mut fresh = Sim::module();
+        test_device().write_colors(&mut fresh, &colors).unwrap();
+        assert_eq!(fresh.blocks.len(), LED_COUNT);
+        assert_eq!(fresh.blocks[0].1.len(), 32);
+
+        let modes = mode_list();
+
+        for index in [1, 2] {
+            let mode = &modes[index];
+            let settings = mode.settings(&crate::mode::ModeChoice::new(mode.name.clone()));
+            let mut device = test_device();
+
+            // Direct colours first, so the fixed bytes are in the buffer
+            device.write_colors(&mut Sim::module(), &colors).unwrap();
+            device
+                .write_mode(&mut Sim::module(), mode, &settings, &colors)
+                .unwrap();
+
+            // The next colours restart with a full direct packet: the same
+            // traffic as on a fresh instance
+            let mut after = Sim::module();
+            device.write_colors(&mut after, &colors).unwrap();
+            assert_eq!(after.blocks, fresh.blocks, "{}", mode.name);
+            assert_eq!(after.bytes, fresh.bytes, "{}", mode.name);
+        }
+
+        // "Direct" with its own brightness is the colour path
+        let mode = &modes[0];
+        let settings = mode.settings(&crate::mode::ModeChoice::new("Direct"));
+        let mut sim = Sim::module();
+        test_device()
+            .write_mode(&mut sim, mode, &settings, &colors)
+            .unwrap();
+        assert_eq!(sim.blocks, fresh.blocks);
     }
 
     #[test]

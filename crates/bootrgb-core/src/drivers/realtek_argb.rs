@@ -53,6 +53,24 @@
 //!
 //! Skipped: the keepalive/rescan thread and `device_reboot` (both only
 //! belong to the flash resize path).
+//!
+//! # Modes
+//!
+//! The 17 modes of `RGBController_RealtekARGB::SetupModes` (Direct, Static,
+//! Blink, Breathing, Spectrum, Scroll, Rainbow Scroll, Running Water,
+//! Sliding, Wide Sliding, Rainbow Sliding, Rainbow Fade Sliding, Newton
+//! Cradle, Meteor, ZigZag, Starry Night, Stack), all with a brightness of
+//! 0-255. Their initial brightness is the one the device reported for group 0
+//! during detection (`argbctl_hdr` byte 43), and the effect colours start
+//! black as in OpenRGB. An effect is `set_argb_effect` for every zone with
+//! LEDs: the colours, the effect id, the cycle time (speed 1-100 mapped to
+//! 10000-200 ms), ramp and stable time 0, the sub command (1 with the
+//! "right" direction or random colours), then the header with the
+//! brightness, the group block and the hand-over to the firmware. All of it
+//! goes to the controller's RAM; nothing is saved. Direct is the colour
+//! path of [`Device::set_colors`] at the mode's brightness (OpenRGB has no
+//! automatic-save flag on any mode). OpenRGB's `DeviceUpdateMode` sends
+//! nothing for Direct either; the colours follow.
 
 use std::io;
 
@@ -61,6 +79,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VID: u16 = 0x0BDA;
@@ -124,13 +143,35 @@ const CONFIG_CUSTOM_AT: usize = 70;
 const CTL_FW: u8 = 0;
 const CTL_APP: u8 = 1;
 
+const EFFECT_NULL: u16 = 0;
 const EFFECT_ALWAYS_ON: u16 = 1;
+const EFFECT_BLINK: u16 = 2;
+const EFFECT_BREATH: u16 = 3;
+const EFFECT_SPECTRUM: u16 = 4;
+const EFFECT_SCROLL: u16 = 5;
+const EFFECT_RAINBOW_SCROLL: u16 = 6;
+const EFFECT_RUNNING_WATER: u16 = 7;
+const EFFECT_SLIDING: u16 = 8;
+const EFFECT_NEWTON_CRADLE: u16 = 9;
+const EFFECT_METEOR: u16 = 10;
+const EFFECT_RAINBOW_SLIDING: u16 = 11;
+const EFFECT_RAINBOW_FADE_SLIDING: u16 = 12;
+const EFFECT_WIDE_SLIDING: u16 = 13;
+const EFFECT_ZIGZAG: u16 = 16;
+const EFFECT_STARRY_NIGHT: u16 = 17;
+const EFFECT_STACK: u16 = 18;
+
+const SPEED_MIN: u32 = 1;
+const SPEED_NORMAL: u32 = 50;
+const SPEED_MAX: u32 = 100;
+const CYCLE_MIN_MS: u32 = 200;
+const CYCLE_MAX_MS: u32 = 10000;
 
 /// Header: LED count of group `n` at `32 + 2n`, brightness at `42 + 2n`
 /// (little-endian u16, the brightness in the high byte).
 const HEADER_COUNT_AT: usize = 32;
 const HEADER_BRIGHTNESS_AT: usize = 42;
-const FULL_BRIGHTNESS: u16 = 0xFF00;
+const FULL_BRIGHTNESS_BYTE: u8 = 0xFF;
 
 /// Product-name flag value that makes the name "<manufacturer><IC uuid>".
 const CUSTOM_NAME_MANUFACTURER_UUID: u8 = 1;
@@ -372,6 +413,53 @@ fn direct_payload(colors: &[Rgb]) -> Vec<u8> {
     data
 }
 
+/// The modes of `RGBController_RealtekARGB::SetupModes`, in OpenRGB's order,
+/// all with `brightness` as the initial brightness.
+fn mode_list(brightness: u8) -> Vec<ModeInfo> {
+    let brightness = u32::from(brightness);
+    let black = Rgb::BLACK;
+    let base = |name: &str, effect: u16| {
+        ModeInfo::new(name, u32::from(effect)).with_brightness(0, 255, brightness)
+    };
+    let timed =
+        |name: &str, effect: u16| base(name, effect).with_speed(SPEED_MIN, SPEED_MAX, SPEED_NORMAL);
+    let direction = |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Left);
+
+    vec![
+        ModeInfo::new("Direct", u32::from(EFFECT_NULL))
+            .with_per_led_colors()
+            .with_brightness(0, 255, brightness),
+        base("Static", EFFECT_ALWAYS_ON).with_mode_colors(1, 1, &[black]),
+        timed("Blink", EFFECT_BLINK).with_mode_colors(1, 2, &[black; 2]),
+        timed("Breathing", EFFECT_BREATH).with_mode_colors(1, 2, &[black; 2]),
+        timed("Spectrum", EFFECT_SPECTRUM),
+        timed("Scroll", EFFECT_SCROLL).with_mode_colors(1, 2, &[black; 2]),
+        timed("Rainbow Scroll", EFFECT_RAINBOW_SCROLL),
+        timed("Running Water", EFFECT_RUNNING_WATER).with_mode_colors(1, 2, &[black; 2]),
+        direction(timed("Sliding", EFFECT_SLIDING).with_mode_colors(1, 2, &[black; 2])),
+        direction(timed("Wide Sliding", EFFECT_WIDE_SLIDING).with_mode_colors(1, 2, &[black; 2])),
+        direction(timed("Rainbow Sliding", EFFECT_RAINBOW_SLIDING)),
+        timed("Rainbow Fade Sliding", EFFECT_RAINBOW_FADE_SLIDING),
+        timed("Newton Cradle", EFFECT_NEWTON_CRADLE).with_mode_colors(1, 2, &[black; 2]),
+        timed("Meteor", EFFECT_METEOR).with_mode_colors(1, 2, &[black; 2]),
+        timed("ZigZag", EFFECT_ZIGZAG)
+            .with_mode_colors(1, 2, &[black; 2])
+            .with_random_colors(),
+        timed("Starry Night", EFFECT_STARRY_NIGHT)
+            .with_mode_colors(1, 1, &[black])
+            .with_random_colors(),
+        base("Stack", EFFECT_STACK).with_mode_colors(1, 2, &[black; 2]),
+    ]
+}
+
+/// `MathUtils::IntInterpolate(10000, 200, 0, 100, speed)`: the effect's
+/// cycle time in milliseconds.
+fn cycle_ms(speed: u32) -> u16 {
+    let fraction = f64::from(speed) / f64::from(SPEED_MAX);
+    let cycle = f64::from(CYCLE_MAX_MS) * (1.0 - fraction) + f64::from(CYCLE_MIN_MS) * fraction;
+    cycle.round() as u16
+}
+
 fn led_count(header: &[u8; HEADER_LEN], group: usize) -> usize {
     let at = HEADER_COUNT_AT + group * 2;
     usize::from(u16::from_le_bytes([header[at], header[at + 1]]))
@@ -387,6 +475,9 @@ struct RealtekDevice {
     /// Group of each zone.
     groups: Vec<usize>,
     firmware: String,
+    /// Brightness (high byte) of group 0 as detected: the modes' initial
+    /// brightness.
+    detected_brightness: u8,
 }
 
 impl RealtekDevice {
@@ -466,12 +557,15 @@ impl RealtekDevice {
             brightness: [0xFFFF; GROUPS],
             groups,
             firmware,
+            detected_brightness: header[HEADER_BRIGHTNESS_AT + 1],
         }))
     }
 
-    fn set_brightness(&mut self, group: usize, value: u16) -> Result<(), Error> {
+    /// Writes the control header with `brightness` for `group` (RAM only).
+    fn set_brightness(&mut self, group: usize, brightness: u8) -> Result<(), Error> {
         let at = HEADER_BRIGHTNESS_AT + group * 2;
-        self.header[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        self.header[at..at + 2].copy_from_slice(&(u16::from(brightness) << 8).to_le_bytes());
+        self.brightness[group] = u16::from(brightness);
         self.link.write_header(&self.header)
     }
 
@@ -485,29 +579,45 @@ impl RealtekDevice {
     }
 
     /// Per-LED colours under host control (`set_argb_direct`).
-    fn show_direct(&mut self, group: usize, colors: &[Rgb]) -> Result<(), Error> {
+    fn show_direct(&mut self, group: usize, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         self.take_control(group, CTL_APP)?;
 
-        if self.brightness[group] != 0xFF {
-            self.brightness[group] = 0xFF;
-            self.set_brightness(group, FULL_BRIGHTNESS)?;
+        if self.brightness[group] != u16::from(brightness) {
+            self.set_brightness(group, brightness)?;
         }
 
         self.link.write_direct(group, colors)
     }
 
     /// The firmware's "Always on" effect (`set_argb_effect`).
-    fn show_static(&mut self, group: usize, color: Rgb) -> Result<(), Error> {
+    fn show_static(&mut self, group: usize, color: Rgb, brightness: u8) -> Result<(), Error> {
+        let effect = Effect {
+            id: EFFECT_ALWAYS_ON,
+            cycle: 0,
+            sub_command: 0,
+            brightness,
+        };
+        self.show_effect(group, &effect, &[color])
+    }
+
+    /// `set_argb_effect`: the effect block in RAM (primary and secondary
+    /// colour only when given), the header with the brightness, the group
+    /// block, then the hand-over to the firmware.
+    fn show_effect(&mut self, group: usize, effect: &Effect, colors: &[Rgb]) -> Result<(), Error> {
         let block = &mut self.blocks[group];
 
-        block[0..2].copy_from_slice(&EFFECT_ALWAYS_ON.to_le_bytes());
-        // Cycle, ramp and stable time are 0 for "Always on"
-        block[2..8].fill(0);
-        block[8..12].copy_from_slice(&[color.r, color.g, color.b, 0]);
-        // Sub command: no direction, no random colour
-        block[16..20].fill(0);
+        for (index, color) in colors.iter().take(2).enumerate() {
+            let at = 8 + index * 4;
+            block[at..at + 4].copy_from_slice(&[color.r, color.g, color.b, 0]);
+        }
 
-        self.set_brightness(group, FULL_BRIGHTNESS)?;
+        block[0..2].copy_from_slice(&effect.id.to_le_bytes());
+        block[2..4].copy_from_slice(&effect.cycle.to_le_bytes());
+        // Ramp and stable time are 0
+        block[4..8].fill(0);
+        block[16..20].copy_from_slice(&effect.sub_command.to_le_bytes());
+
+        self.set_brightness(group, effect.brightness)?;
         let block = self.blocks[group];
         self.link.write_group(group, &block)?;
 
@@ -516,14 +626,10 @@ impl RealtekDevice {
         self.control[group] = CTL_FW;
         Ok(())
     }
-}
 
-impl Device for RealtekDevice {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
-
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+    /// Shows the colours of every zone with LEDs: the firmware's Static
+    /// effect for a uniform zone, the Direct path otherwise.
+    fn show_colors(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         let mut start = 0;
 
         for zone in 0..self.groups.len() {
@@ -538,9 +644,87 @@ impl Device for RealtekDevice {
             };
 
             if part.iter().all(|color| *color == first) {
-                self.show_static(group, first)?;
+                self.show_static(group, first, brightness)?;
             } else {
-                self.show_direct(group, part)?;
+                self.show_direct(group, part, brightness)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// What `set_argb_effect` writes besides the colours.
+struct Effect {
+    id: u16,
+    /// Cycle time in milliseconds.
+    cycle: u16,
+    /// 1 with the "right" direction or random colours.
+    sub_command: u32,
+    brightness: u8,
+}
+
+impl Device for RealtekDevice {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.show_colors(colors, FULL_BRIGHTNESS_BYTE)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.detected_brightness)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list(self.detected_brightness)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("Realtek ARGB: no mode {index}")))?;
+
+        if mode.value == u32::from(EFFECT_NULL) {
+            return self.show_colors(colors, settings.brightness.min(255) as u8);
+        }
+
+        let brightness = if mode.has_brightness() {
+            settings.brightness.min(255) as u8
+        } else {
+            FULL_BRIGHTNESS_BYTE
+        };
+        let speed = if mode.has_speed() {
+            settings.speed
+        } else {
+            SPEED_NORMAL
+        };
+        let right = mode.has(ModeFlags::DIRECTION_LR) && settings.direction == Direction::Right;
+        let random = mode.has(ModeFlags::RANDOM_COLOR) && settings.color_mode == ColorMode::Random;
+        let id = mode.value as u16;
+        let effect = Effect {
+            id,
+            cycle: if id == EFFECT_ALWAYS_ON || id == EFFECT_STACK {
+                0
+            } else {
+                cycle_ms(speed)
+            },
+            sub_command: u32::from(right || random),
+            brightness,
+        };
+        // Per-LED colour modes do not exist besides Direct; "none" sends no
+        // colours and keeps the ones in the block
+        let mode_colors: &[Rgb] = match settings.color_mode {
+            ColorMode::None => &[],
+            _ => &settings.colors,
+        };
+
+        for zone in 0..self.groups.len() {
+            if self.info.zones[zone].led_count > 0 {
+                self.show_effect(self.groups[zone], &effect, mode_colors)?;
             }
         }
 
@@ -645,6 +829,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -740,6 +925,8 @@ mod tests {
         // Groups 0 and 2 hold 12 and 30 LEDs
         header[32..34].copy_from_slice(&12u16.to_le_bytes());
         header[36..38].copy_from_slice(&30u16.to_le_bytes());
+        // Group 0 brightness 0xC8
+        header[42..44].copy_from_slice(&0xC800u16.to_le_bytes());
         let mut blocks = [[0u8; GROUP_LEN]; GROUPS];
         blocks[0][12..16].copy_from_slice(&[9, 9, 9, 9]);
         let mut custom = [0u8; CUSTOM_LEN];
@@ -926,6 +1113,370 @@ mod tests {
         assert_eq!(report[0], 0x59);
         assert_eq!(&report[1..4], &[2, 3, 1]);
         assert_eq!(&report[15..18], &[250, 251, 252]);
+    }
+
+    fn mode_index(device: &RealtekDevice, name: &str) -> usize {
+        crate::mode::find_mode(&device.modes(), name).unwrap()
+    }
+
+    fn settings_for(device: &RealtekDevice, choice: ModeChoice) -> (usize, ModeSettings) {
+        let index = mode_index(device, &choice.name);
+        (index, device.modes()[index].settings(&choice))
+    }
+
+    /// The (command, data report) pairs sent since the last clear.
+    fn writes(sent: &Sent) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let sent = sent.lock().unwrap();
+        let mut pairs = Vec::new();
+
+        for (index, report) in sent.iter().enumerate() {
+            if report[0] == 0x56 {
+                pairs.push((report.clone(), sent[index + 1].clone()));
+            }
+        }
+
+        pairs
+    }
+
+    #[test]
+    fn modes_follow_openrgb() {
+        let (fake, _) = fake(1, 0b101, 0);
+        let device = probe(fake).unwrap();
+        let modes = device.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 17);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Static",
+                "Blink",
+                "Breathing",
+                "Spectrum",
+                "Scroll",
+                "Rainbow Scroll",
+                "Running Water",
+                "Sliding",
+                "Wide Sliding",
+                "Rainbow Sliding",
+                "Rainbow Fade Sliding",
+                "Newton Cradle",
+                "Meteor",
+                "ZigZag",
+                "Starry Night",
+                "Stack",
+            ]
+        );
+        // Effect ids; 14 and 15 are the dot matrix effects OpenRGB leaves out
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(
+            values,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 11, 12, 9, 10, 16, 17, 18]
+        );
+
+        // The detected brightness of group 0 is the initial one everywhere
+        assert!(modes.iter().all(|mode| mode.defaults.brightness == 0xC8
+            && (mode.brightness_min, mode.brightness_max) == (0, 255)));
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+
+        let direct = &modes[0];
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert!(!direct.has_speed());
+
+        let blink = &modes[2];
+        assert_eq!(
+            (blink.speed_min, blink.speed_max, blink.defaults.speed),
+            (1, 100, 50)
+        );
+        assert_eq!((blink.colors_min, blink.colors_max), (1, 2));
+        assert_eq!(blink.defaults.colors, vec![Rgb::BLACK; 2]);
+        assert_eq!(blink.defaults.color_mode, ColorMode::ModeSpecific);
+
+        assert!(modes[4].color_modes() == [ColorMode::None]);
+        assert!(!modes[16].has_speed());
+        assert_eq!(modes[15].colors_max, 1);
+        assert!(modes[14].color_modes().contains(&ColorMode::Random));
+        assert!(modes[8].directions() == [Direction::Left, Direction::Right]);
+        assert!(modes[10].directions() == [Direction::Left, Direction::Right]);
+        assert!(modes[1].directions().is_empty());
+
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn cycle_time_follows_the_speed() {
+        assert_eq!(cycle_ms(1), 9902);
+        assert_eq!(cycle_ms(50), 5100);
+        assert_eq!(cycle_ms(100), 200);
+    }
+
+    #[test]
+    fn blink_sends_the_effect_with_speed_and_colors() {
+        let (fake, sent) = fake(1, 0b101, 0);
+        let mut device = probe(fake).unwrap();
+        sent.lock().unwrap().clear();
+
+        let (index, settings) = settings_for(
+            &device,
+            ModeChoice {
+                name: "Blink".into(),
+                speed: Some(100),
+                brightness: Some(0x40),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::default()
+            },
+        );
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let pairs = writes(&sent);
+        // Per group: header (brightness), group block, control
+        assert_eq!(pairs.len(), 6);
+
+        let (header_cmd, header) = &pairs[0];
+        assert_eq!(header_cmd[CMD_OPCODE..CMD_OPCODE + 2], [0x4C, 0x02]);
+        assert_eq!(&header[42..44], &[0x00, 0x40]);
+
+        let (block_cmd, block) = &pairs[1];
+        assert_eq!(block_cmd[0x17..0x1B], 80u32.to_le_bytes());
+        // Effect id 2 rides in the command block, the cycle is 200 ms
+        assert_eq!(block_cmd[4], 2);
+        assert_eq!(&block[2..4], &200u16.to_le_bytes());
+        assert_eq!(&block[4..8], &[0; 4]);
+        assert_eq!(&block[8..16], &[1, 2, 3, 0, 4, 5, 6, 0]);
+        assert_eq!(&block[16..20], &[0; 4]);
+
+        let (control, _) = &pairs[2];
+        assert_eq!(control[CMD_OPCODE..CMD_OPCODE + 4], [0x4C, 0x01, CTL_FW, 0]);
+
+        // The second zone is group 2
+        assert_eq!(pairs[4].0[0x17..0x1B], (80u32 + 192).to_le_bytes());
+        assert_eq!(pairs[5].0[CMD_OPCODE + 3], 2);
+    }
+
+    #[test]
+    fn direction_and_random_set_the_sub_command() {
+        let (fake, sent) = fake(1, 0b1, 0);
+        let mut device = probe(fake).unwrap();
+
+        let (index, right) = settings_for(
+            &device,
+            ModeChoice {
+                direction: Some(Direction::Right),
+                ..ModeChoice::new("Sliding")
+            },
+        );
+        sent.lock().unwrap().clear();
+        device.set_mode(index, &right, &[]).unwrap();
+        let pairs = writes(&sent);
+        // The sub command is the int at 16 of the group block; the report's
+        // first byte is its id
+        assert_eq!(&pairs[1].1[16..20], &[1, 0, 0, 0]);
+        // The brightness is the detected one, the speed the normal one
+        assert_eq!(&pairs[0].1[42..44], &[0x00, 0xC8]);
+        assert_eq!(&pairs[1].1[2..4], &5100u16.to_le_bytes());
+
+        let (index, left) = settings_for(&device, ModeChoice::new("Sliding"));
+        sent.lock().unwrap().clear();
+        device.set_mode(index, &left, &[]).unwrap();
+        assert_eq!(&writes(&sent)[1].1[16..20], &[0; 4]);
+
+        let (index, random) = settings_for(
+            &device,
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::new("ZigZag")
+            },
+        );
+        sent.lock().unwrap().clear();
+        device.set_mode(index, &random, &[]).unwrap();
+        let pairs = writes(&sent);
+        assert_eq!(pairs[1].0[4], 16);
+        assert_eq!(&pairs[1].1[16..20], &[1, 0, 0, 0]);
+
+        // A mode colour choice keeps the colours
+        let (index, mode_colors) = settings_for(&device, ModeChoice::new("ZigZag"));
+        sent.lock().unwrap().clear();
+        device.set_mode(index, &mode_colors, &[]).unwrap();
+        assert_eq!(&writes(&sent)[1].1[16..20], &[0; 4]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let mut mixed = vec![Rgb::new(1, 2, 3); 12];
+        mixed[5] = Rgb::new(250, 251, 252);
+        let uniform = vec![Rgb::new(1, 2, 3); 12];
+
+        // The first colours of a fresh device (all effect modes below end
+        // with the same traffic, apart from the brightness header that the
+        // device may already hold)
+        let (fresh_fake, fresh_sent) = fake(1, 0b1, 0);
+        let mut fresh = probe(fresh_fake).unwrap();
+        fresh_sent.lock().unwrap().clear();
+        fresh.set_colors(&uniform).unwrap();
+        let fresh_uniform = writes(&fresh_sent);
+
+        for name in ["Static", "Blink", "Spectrum", "Stack"] {
+            let (mock, sent) = fake(1, 0b1, 0);
+            let mut device = probe(mock).unwrap();
+            let (index, settings) = settings_for(&device, ModeChoice::new(name));
+            device.set_mode(index, &settings, &uniform).unwrap();
+
+            // Per-LED colours: the group is taken from the firmware's effect
+            // again (control state "application"), then the colours follow
+            sent.lock().unwrap().clear();
+            device.set_colors(&mixed).unwrap();
+            let pairs = writes(&sent);
+            assert_eq!(
+                pairs[0].0[CMD_OPCODE..CMD_OPCODE + 4],
+                [OP_SET_ARGB, SUB_CONTROL, CTL_APP, 0],
+                "{name}"
+            );
+            let direct = pairs.last().unwrap();
+            assert_eq!(
+                direct.0[CMD_OPCODE..CMD_OPCODE + 2],
+                [OP_SET_ARGB, SUB_DIRECT]
+            );
+            assert_eq!(&direct.1[15..18], &[250, 251, 252], "{name}");
+            // and at full brightness, like on a fresh device
+            assert_eq!(device.brightness[0], 0xFF, "{name}");
+            assert_eq!(&device.header[42..44], &[0x00, 0xFF], "{name}");
+            assert_eq!(device.control[0], CTL_APP, "{name}");
+
+            // One colour: the firmware's static effect, written in full
+            let (mock, sent) = fake(1, 0b1, 0);
+            let mut device = probe(mock).unwrap();
+            device.set_mode(index, &settings, &uniform).unwrap();
+            sent.lock().unwrap().clear();
+            device.set_colors(&uniform).unwrap();
+            let pairs = writes(&sent);
+            assert_eq!(pairs.len(), fresh_uniform.len(), "{name}");
+            for (pair, expected) in pairs.iter().zip(&fresh_uniform) {
+                assert_eq!(pair.0, expected.0, "{name}");
+            }
+            // block: static effect, no cycle, the colour, no sub command
+            let block = &pairs[1].1;
+            assert_eq!(&block[1..4], &[0, 0, 0], "{name}");
+            assert_eq!(&block[8..12], &[1, 2, 3, 0], "{name}");
+            assert_eq!(&block[16..20], &[0; 4], "{name}");
+            assert_eq!(pairs[1].0[4], 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn colorless_effects_keep_the_block_colors() {
+        let (fake, sent) = fake(1, 0b1, 0);
+        let mut device = probe(fake).unwrap();
+        sent.lock().unwrap().clear();
+
+        let (index, settings) = settings_for(&device, ModeChoice::new("Spectrum"));
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let pairs = writes(&sent);
+        assert_eq!(pairs[1].0[4], 4);
+        // The 9, 9, 9, 9 secondary colour of the fake group survives
+        assert_eq!(&pairs[1].1[12..16], &[9, 9, 9, 9]);
+        assert_eq!(&pairs[1].1[8..12], &[0; 4]);
+    }
+
+    #[test]
+    fn static_and_stack_have_no_cycle() {
+        let (fake, sent) = fake(1, 0b1, 0);
+        let mut device = probe(fake).unwrap();
+
+        for (name, id) in [("Static", 1), ("Stack", 18)] {
+            let (index, settings) = settings_for(
+                &device,
+                ModeChoice {
+                    colors: Some(vec![Rgb::new(7, 8, 9)]),
+                    ..ModeChoice::new(name)
+                },
+            );
+            sent.lock().unwrap().clear();
+            device.set_mode(index, &settings, &[]).unwrap();
+
+            let pairs = writes(&sent);
+            assert_eq!(pairs[1].0[4], id, "{name}");
+            assert_eq!(&pairs[1].1[2..4], &[0, 0], "{name}");
+            assert_eq!(&pairs[1].1[8..12], &[7, 8, 9, 0], "{name}");
+        }
+    }
+
+    #[test]
+    fn empty_zones_get_no_effect() {
+        let (fake, sent) = fake(1, 0b101, 0);
+        let mut device = probe(fake).unwrap();
+        device.info.zones[0].led_count = 0;
+        sent.lock().unwrap().clear();
+
+        let (index, settings) = settings_for(&device, ModeChoice::new("Spectrum"));
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let pairs = writes(&sent);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[2].0[CMD_OPCODE + 3], 2);
+    }
+
+    #[test]
+    fn direct_mode_follows_set_colors_at_its_brightness() {
+        let (fake, sent) = fake(1, 0b1, 0);
+        let mut device = probe(fake).unwrap();
+        let mut colors = vec![Rgb::new(1, 2, 3); 12];
+        colors[5] = Rgb::new(250, 251, 252);
+
+        let (index, settings) = settings_for(
+            &device,
+            ModeChoice {
+                brightness: Some(0x80),
+                ..ModeChoice::new("Direct")
+            },
+        );
+        sent.lock().unwrap().clear();
+        device.set_mode(index, &settings, &colors).unwrap();
+
+        let pairs = writes(&sent);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(
+            pairs[0].0[CMD_OPCODE..CMD_OPCODE + 4],
+            [0x4C, 0x01, CTL_APP, 0]
+        );
+        assert_eq!(&pairs[1].1[42..44], &[0x00, 0x80]);
+        assert_eq!(pairs[2].0[CMD_OPCODE..CMD_OPCODE + 4], [0x4C, 0x03, 6, 0]);
+
+        // A uniform colour shows the firmware's Static effect
+        sent.lock().unwrap().clear();
+        device
+            .set_mode(index, &settings, &[Rgb::new(9, 8, 7); 12])
+            .unwrap();
+        let pairs = writes(&sent);
+        assert_eq!(pairs[1].0[4], 1);
+        assert_eq!(&pairs[0].1[42..44], &[0x00, 0x80]);
+        assert_eq!(&pairs[1].1[8..12], &[9, 8, 7, 0]);
+
+        assert!(device.set_mode(17, &settings, &colors).is_err());
+    }
+
+    #[test]
+    fn no_mode_path_writes_flash() {
+        // Flash reads/writes use opcodes 0x92, 0x10 and 0x11; effects must
+        // only use 0x4C (RAM)
+        let (fake, sent) = fake(1, 0b101, 0);
+        let mut device = probe(fake).unwrap();
+        sent.lock().unwrap().clear();
+
+        for index in 0..device.modes().len() {
+            let mode = device.modes()[index].clone();
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            device
+                .set_mode(index, &settings, &[Rgb::new(1, 2, 3); 42])
+                .unwrap();
+        }
+
+        for report in sent.lock().unwrap().iter().filter(|r| r[0] == 0x56) {
+            assert_eq!(report[CMD_OPCODE], OP_SET_ARGB);
+        }
     }
 
     #[test]

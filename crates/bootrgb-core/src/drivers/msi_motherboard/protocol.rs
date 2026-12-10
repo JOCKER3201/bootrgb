@@ -31,9 +31,32 @@ pub const ZONE_JARGB_2: u8 = 26;
 pub const ZONE_JARGB_3: u8 = 27;
 
 // OpenRGB `MSI_MODE` values that are used here.
-const MODE_STATIC: u8 = 1;
-const MODE_DOUBLE_FLASHING: u8 = 4;
-const MODE_LIGHTNING: u8 = 5;
+pub const MODE_STATIC: u8 = 1;
+pub const MODE_BREATHING: u8 = 2;
+pub const MODE_FLASHING: u8 = 3;
+pub const MODE_DOUBLE_FLASHING: u8 = 4;
+pub const MODE_LIGHTNING: u8 = 5;
+pub const MODE_METEOR: u8 = 7;
+pub const MODE_WATER_DROP: u8 = 8;
+pub const MODE_COLOR_RING: u8 = 15;
+pub const MODE_PLANETARY: u8 = 16;
+pub const MODE_DOUBLE_METEOR: u8 = 17;
+pub const MODE_ENERGY: u8 = 18;
+pub const MODE_BLINK: u8 = 19;
+pub const MODE_CLOCK: u8 = 20;
+pub const MODE_COLOR_PULSE: u8 = 21;
+pub const MODE_COLOR_SHIFT: u8 = 22;
+pub const MODE_COLOR_WAVE: u8 = 23;
+pub const MODE_MARQUEE: u8 = 24;
+pub const MODE_RAINBOW_WAVE: u8 = 26;
+pub const MODE_VISOR: u8 = 27;
+pub const MODE_RAINBOW_FLASHING: u8 = 29;
+pub const MODE_RAINBOW_DOUBLE_FLASHING: u8 = 30;
+pub const MODE_COLOR_RING_DOUBLE_FLASHING: u8 = 35;
+pub const MODE_STACK: u8 = 36;
+pub const MODE_FIRE: u8 = 38;
+/// OpenRGB's "Direct" placeholder (`MSI_MODE_DIRECT_DUMMY`), never sent.
+pub const MODE_DIRECT_DUMMY: u8 = 100;
 /// Effect byte that switches a zone to per-LED data (`MSI_DIRECT_MODE`).
 const MODE_DIRECT: u8 = 0x25;
 
@@ -124,9 +147,51 @@ fn speed_brightness(speed: u8, brightness: u8) -> u8 {
     ((brightness << BRIGHTNESS_SHIFT) & BRIGHTNESS_MASK) | (speed & SPEED_MASK)
 }
 
-/// Static effect at full brightness with a custom colour, what OpenRGB's
-/// "Static" (185, 112) and "Direct" (162) modes set.
-const STATIC_SPEED: u8 = 0;
+/// The parameters of OpenRGB's `SetMode(zone, mode, speed, brightness,
+/// rainbow_color)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Effect {
+    /// `MSI_MODE`.
+    pub mode: u8,
+    /// `MSI_SPEED` (0-2).
+    pub speed: u8,
+    /// `MSI_BRIGHTNESS` (0-10).
+    pub brightness: u8,
+    /// Random colours: the custom colour flag is cleared.
+    pub random: bool,
+}
+
+impl Effect {
+    /// Static effect at full brightness with a custom colour, what OpenRGB's
+    /// "Static" (185, 112) and "Direct" (162) modes set by default.
+    pub const STATIC: Effect = Effect {
+        mode: MODE_STATIC,
+        speed: 0,
+        brightness: BRIGHTNESS_100,
+        random: false,
+    };
+
+    fn speed_brightness(self) -> u8 {
+        speed_brightness(self.speed, self.brightness)
+    }
+
+    /// `effect`, the speed/brightness byte, the custom colour flag and
+    /// `padding` of one zone slot.
+    fn apply(self, packet: &mut [u8], offset: usize, padding: u8) {
+        packet[offset + EFFECT] = self.mode;
+        packet[offset + SPEED_BRIGHTNESS] = self.speed_brightness();
+        self.apply_custom_color(packet, offset);
+        packet[offset + PADDING] = padding;
+    }
+
+    fn apply_custom_color(self, packet: &mut [u8], offset: usize) {
+        if self.random {
+            packet[offset + COLOR_FLAGS] &= !FLAG_CUSTOM_COLOR;
+        } else {
+            packet[offset + COLOR_FLAGS] |= FLAG_CUSTOM_COLOR;
+        }
+    }
+}
 
 /// Calls `apply(zone type, led index, colour)` in `DeviceUpdateLEDs()`
 /// order.
@@ -198,35 +263,83 @@ pub fn direct_packet_112(zones: &[(u8, &[Rgb])]) -> Vec<u8> {
     packet
 }
 
-/// `SetMode(zone, STATIC, speed 0, brightness 100%, custom colour)` and
-/// `SetZoneColor(zone, colour, colour)` of the 112/162-byte controllers.
-fn legacy_static(packet: &mut [u8], offset_of: fn(u8) -> Option<usize>, zone: u8, color: Rgb) {
+/// `SetMode()` of the 112/162-byte controllers: a zone up to onboard LED
+/// 0 takes the effect itself (synchronised above double flashing), an
+/// onboard LED `i` also (only up to double flashing) the slot of `i + 1`.
+fn legacy_set_mode(
+    packet: &mut [u8],
+    offset_of: fn(u8) -> Option<usize>,
+    zone: u8,
+    effect: Effect,
+) {
     let Some(offset) = offset_of(zone) else {
         return;
     };
-    let flags = speed_brightness(STATIC_SPEED, BRIGHTNESS_100);
 
     if zone <= ZONE_ON_BOARD_LED_0 {
-        packet[offset + EFFECT] = MODE_STATIC;
-        packet[offset + SPEED_BRIGHTNESS] = flags;
-        packet[offset + COLOR_FLAGS] |= FLAG_CUSTOM_COLOR;
-        packet[offset + PADDING] = 0;
-        // MODE_STATIC <= MSI_MODE_DOUBLE_FLASHING: no sync
-        const { assert!(MODE_STATIC <= MODE_DOUBLE_FLASHING) };
-        packet[offset + SPEED_BRIGHTNESS] &= !FLAG_SYNC_JRGB;
-        packet[offset + COLOR_FLAGS] &= !FLAG_SYNC_ONBOARD;
+        effect.apply(packet, offset, 0);
+
+        if effect.mode > MODE_DOUBLE_FLASHING {
+            packet[offset + SPEED_BRIGHTNESS] |= FLAG_SYNC_JRGB;
+            packet[offset + COLOR_FLAGS] |= FLAG_SYNC_ONBOARD;
+        } else {
+            packet[offset + SPEED_BRIGHTNESS] &= !FLAG_SYNC_JRGB;
+            packet[offset + COLOR_FLAGS] &= !FLAG_SYNC_ONBOARD;
+        }
+    }
+
+    if zone >= ZONE_ON_BOARD_LED_0 && effect.mode <= MODE_DOUBLE_FLASHING {
+        if let Some(next) = offset_of(zone + 1) {
+            effect.apply(packet, next, 0);
+        }
+    }
+}
+
+/// `SetZoneColor(zone, colour, colour)` of the 112/162-byte controllers.
+fn legacy_set_zone_color(
+    packet: &mut [u8],
+    offset_of: fn(u8) -> Option<usize>,
+    zone: u8,
+    color: Rgb,
+) {
+    let Some(offset) = offset_of(zone) else {
+        return;
+    };
+
+    if zone <= ZONE_ON_BOARD_LED_0 {
         set_colors(packet, offset, color);
     }
 
     if zone >= ZONE_ON_BOARD_LED_0 {
         if let Some(next) = offset_of(zone + 1) {
-            packet[next + EFFECT] = MODE_STATIC;
-            packet[next + SPEED_BRIGHTNESS] = flags;
-            packet[next + COLOR_FLAGS] |= FLAG_CUSTOM_COLOR;
-            packet[next + PADDING] = 0;
             set_colors(packet, next, color);
         }
     }
+}
+
+/// The packet `DeviceUpdateLEDs()` of the 112/162-byte controllers sends
+/// outside direct mode: the controller's settings (`size` bytes) with the
+/// onboard zone made sync master (`colorFlags = 0x81`, set once by
+/// OpenRGB's constructor; `SetMode()` only changes its bits 0 and 7) and
+/// the save flag cleared, then `SetMode()` and `SetZoneColor()` for every
+/// LED (LED `i` of a zone is zone type + `i`).
+pub fn legacy_mode_packet(
+    settings: &[u8],
+    size: usize,
+    offset_of: fn(u8) -> Option<usize>,
+    zones: &[(u8, &[Rgb])],
+    effect: Effect,
+) -> Vec<u8> {
+    let mut packet = settings_packet(settings, size);
+    packet[41 + COLOR_FLAGS] = FLAG_CUSTOM_COLOR | FLAG_SYNC_ONBOARD;
+
+    for_each_led(zones, |zone, led, color| {
+        let value = zone + led as u8;
+        legacy_set_mode(&mut packet, offset_of, value, effect);
+        legacy_set_zone_color(&mut packet, offset_of, value, color);
+    });
+
+    packet
 }
 
 /// The 162-byte packet OpenRGB's "Direct" mode (a static effect) sends:
@@ -235,14 +348,7 @@ fn legacy_static(packet: &mut [u8], offset_of: fn(u8) -> Option<usize>, zone: u8
 /// LED set to a static colour. Onboard LED `i` lands in slot `i + 1` (LED 0
 /// also in slot 0).
 pub fn static_packet_162(settings: &[u8], zones: &[(u8, &[Rgb])]) -> Vec<u8> {
-    let mut packet = settings_packet(settings, SIZE_162);
-    packet[41 + COLOR_FLAGS] = FLAG_CUSTOM_COLOR | FLAG_SYNC_ONBOARD;
-
-    for_each_led(zones, |zone, led, color| {
-        legacy_static(&mut packet, zone_offset_162, zone + led as u8, color);
-    });
-
-    packet
+    legacy_mode_packet(settings, SIZE_162, zone_offset_162, zones, Effect::STATIC)
 }
 
 /// A settings buffer read from the controller, trimmed or padded to the
@@ -571,71 +677,101 @@ impl Layout185 {
     /// OpenRGB "Static" mode for boards without a usable direct mode: the
     /// settings with every zone's first LED as a static colour.
     pub fn static_packet(&self, settings: &[u8], zones: &[(u8, &[Rgb])]) -> Vec<u8> {
+        self.mode_packet(settings, zones, Effect::STATIC)
+    }
+
+    /// The packet `DeviceUpdateLEDs()` sends outside direct mode: the
+    /// settings (save flag cleared) with `SetMode()` and `SetZoneColor()`
+    /// for the first LED of every zone that has LEDs.
+    pub fn mode_packet(&self, settings: &[u8], zones: &[(u8, &[Rgb])], effect: Effect) -> Vec<u8> {
         let mut packet = settings_packet(settings, SIZE_185);
 
         for &(zone, colors) in zones {
             if let Some(&color) = colors.first() {
-                self.set_static(&mut packet, zone, color);
+                self.set_mode(&mut packet, zone, effect);
+                self.set_zone_color(&mut packet, zone, color);
             }
         }
 
         packet
     }
 
-    /// `SetMode(zone, STATIC, 0, 100%, custom)` + `SetZoneColor()`.
-    fn set_static(&self, packet: &mut [u8], zone: u8, color: Rgb) {
+    /// Zone-based boards ignore zones above onboard LED 0 in `SetMode()`
+    /// and `SetZoneColor()`.
+    fn ignores(&self, zone: u8) -> bool {
+        self.board.direct == DirectMode::ZoneBased && zone > ZONE_ON_BOARD_LED_0
+    }
+
+    fn is_header(zone: u8) -> bool {
+        matches!(
+            zone,
+            ZONE_J_RGB_1 | ZONE_J_RGB_2 | ZONE_J_PIPE_1 | ZONE_J_PIPE_2
+        )
+    }
+
+    /// The onboard LED slots after onboard LED 0.
+    fn onboard_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.board.onboard_leds)
+            .filter_map(|index| self.zone_offset(ZONE_ON_BOARD_LED_1 + index as u8))
+    }
+
+    /// `SetMode()`.
+    fn set_mode(&self, packet: &mut [u8], zone: u8, effect: Effect) {
+        if self.ignores(zone) {
+            return;
+        }
+
         let Some(offset) = self.zone_offset(zone) else {
             return;
         };
-        let flags = speed_brightness(STATIC_SPEED, BRIGHTNESS_100);
         let on_board = OFFSET_185_ON_BOARD;
 
-        packet[offset + EFFECT] = MODE_STATIC;
-        packet[offset + SPEED_BRIGHTNESS] = flags;
-        packet[offset + COLOR_FLAGS] |= FLAG_CUSTOM_COLOR;
-        packet[offset + PADDING] = if zone == ZONE_J_RAINBOW_3 { 4 } else { 0 };
+        // J_RAINBOW_3 needs a padding of 4.
+        effect.apply(packet, offset, if zone == ZONE_J_RAINBOW_3 { 4 } else { 0 });
 
-        let header = matches!(
-            zone,
-            ZONE_J_RGB_1 | ZONE_J_RGB_2 | ZONE_J_PIPE_1 | ZONE_J_PIPE_2
-        );
-
-        if self.no_onboards() && header {
+        // Without onboard LEDs the onboard zone follows JRGB and JPIPE.
+        if self.no_onboards() && Self::is_header(zone) {
             packet[on_board + EFFECT] = packet[offset + EFFECT];
             packet[on_board + COLOR_FLAGS] |= FLAG_SYNC_ONBOARD;
             packet[on_board + PADDING] = 0;
         }
 
-        // MODE_STATIC <= MSI_MODE_LIGHTNING: the onboard zone does not sync
-        const { assert!(MODE_STATIC <= MODE_LIGHTNING) };
-        packet[on_board + SPEED_BRIGHTNESS] &= !FLAG_SYNC_JRGB;
-        packet[on_board + COLOR_FLAGS] &= !(FLAG_SYNC_JPIPE1 | FLAG_SYNC_JPIPE2);
-
-        let onboard_slots = |packet: &mut [u8], apply: &dyn Fn(&mut [u8], usize)| {
-            for index in 0..self.board.onboard_leds {
-                if let Some(slot) = self.zone_offset(ZONE_ON_BOARD_LED_1 + index as u8) {
-                    apply(packet, slot);
-                }
-            }
-        };
-
-        if zone == ZONE_ON_BOARD_LED_0 {
-            onboard_slots(packet, &|packet, slot| {
-                packet[slot + EFFECT] = MODE_STATIC;
-                packet[slot + SPEED_BRIGHTNESS] = flags;
-                packet[slot + COLOR_FLAGS] |= FLAG_CUSTOM_COLOR;
-                packet[slot + PADDING] = 0;
-            });
+        // Above lightning the onboard zone syncs JRGB, JPIPE1 and JPIPE2.
+        if effect.mode > MODE_LIGHTNING {
+            packet[on_board + SPEED_BRIGHTNESS] |= FLAG_SYNC_JRGB;
+            packet[on_board + COLOR_FLAGS] |= FLAG_SYNC_JPIPE1 | FLAG_SYNC_JPIPE2;
+        } else {
+            packet[on_board + SPEED_BRIGHTNESS] &= !FLAG_SYNC_JRGB;
+            packet[on_board + COLOR_FLAGS] &= !(FLAG_SYNC_JPIPE1 | FLAG_SYNC_JPIPE2);
         }
+
+        if zone == ZONE_ON_BOARD_LED_0 && effect.mode <= MODE_LIGHTNING {
+            for slot in self.onboard_slots() {
+                effect.apply(packet, slot, 0);
+            }
+        }
+    }
+
+    /// `SetZoneColor(zone, colour, colour)`.
+    fn set_zone_color(&self, packet: &mut [u8], zone: u8, color: Rgb) {
+        if self.ignores(zone) {
+            return;
+        }
+
+        let Some(offset) = self.zone_offset(zone) else {
+            return;
+        };
 
         set_colors(packet, offset, color);
 
-        if self.no_onboards() && header {
-            set_colors(packet, on_board, color);
+        if self.no_onboards() && Self::is_header(zone) {
+            set_colors(packet, OFFSET_185_ON_BOARD, color);
         }
 
         if zone == ZONE_ON_BOARD_LED_0 {
-            onboard_slots(packet, &|packet, slot| set_colors(packet, slot, color));
+            for slot in self.onboard_slots() {
+                set_colors(packet, slot, color);
+            }
         }
     }
 }

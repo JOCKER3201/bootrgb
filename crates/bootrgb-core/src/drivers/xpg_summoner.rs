@@ -14,7 +14,7 @@
 //! [`Device::set_colors`], so detection (and `bootrgb list`) stays
 //! read-only.
 //!
-//! # Protocol (OpenRGB "Direct" mode, the only mode)
+//! # Protocol (OpenRGB "Direct" mode, value 0x01, the only mode)
 //!
 //! All reports are 265 bytes with report id 0x07, followed by a 2 ms pause.
 //!
@@ -41,6 +41,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "xpg_summoner";
@@ -65,6 +66,9 @@ const BYTES_PER_SLOT: usize = 4;
 const BLOCK_SIZE: usize = 256;
 /// The fixed brightness byte OpenRGB writes in front of every colour.
 const BRIGHTNESS: u8 = 0x64;
+
+/// `XPG_SUMMONER_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0x01;
 
 /// Empty cell of [`MATRIX`].
 const NA: u8 = 0xFF;
@@ -308,6 +312,30 @@ impl Device for Summoner {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![direct_mode()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no lighting mode {index}",
+                self.info.name
+            ))),
+        }
+    }
+}
+
+/// OpenRGB's only mode, `Direct` (`XPG_SUMMONER_MODE_DIRECT`; `DeviceUpdateMode` is `DeviceUpdateLEDs`).
+fn direct_mode() -> ModeInfo {
+    ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()
 }
 
 /// OpenRGB's exact match: vendor/product, interface 2, usage 0xFF01:0x0001.
@@ -407,6 +435,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -520,5 +549,34 @@ mod tests {
         node.interface_number = Some(2);
         node.usages[0].page = 0xFF00;
         assert!(!is_summoner(&node));
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_and_sends_what_set_colors_sends() {
+        let colors: Vec<Rgb> = (0..LED_COUNT)
+            .map(|index| Rgb::new(index as u8, 5, 6))
+            .collect();
+        let reference = Recorder::default();
+        summoner(&reference).set_colors(&colors).unwrap();
+
+        let recorder = Recorder::default();
+        let mut keyboard = summoner(&recorder);
+        let modes = keyboard.modes();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0x01);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        keyboard.set_mode(0, &settings, &colors).unwrap();
+
+        assert_eq!(
+            *recorder.reports.lock().unwrap(),
+            *reference.reports.lock().unwrap()
+        );
+        assert!(keyboard.set_mode(1, &settings, &colors).is_err());
     }
 }

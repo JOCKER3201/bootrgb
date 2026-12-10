@@ -30,6 +30,16 @@
 //! Colours: the card is switched to its static mode (0x88 = 1, speed 0,
 //! full brightness 0x63) and then gets the colour with command 0x40. The
 //! "save" command 0xAA is never sent, so nothing is stored in the card.
+//!
+//! # Lighting modes
+//!
+//! The six modes of OpenRGB's `RGBController_RGBFusionGPU` are ported:
+//! Direct (static, with a brightness), Breathing, Flashing, Dual Flashing,
+//! Color Cycle and Spectrum Cycle. `DeviceUpdateMode` sends the mode command
+//! 0x88 with the mode value, speed and brightness; `DeviceUpdateLEDs` then
+//! sends the colour command 0x40, except for the two modes without colours
+//! (writing the colour register could interrupt a hardware colour cycle).
+//! `MODE_FLAG_MANUAL_SAVE` and `DeviceSaveMode` (command 0xAA) are not ported.
 
 use std::io;
 
@@ -38,6 +48,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -49,7 +60,15 @@ const CMD_MODE: u8 = 0x88;
 const CMD_IDENTIFY: u8 = 0xAB;
 
 const MODE_STATIC: u8 = 0x01;
+const MODE_BREATHING: u32 = 0x02;
+const MODE_FLASHING: u32 = 0x04;
+const MODE_DUAL_FLASHING: u32 = 0x08;
+const MODE_COLOR_CYCLE: u32 = 0x10;
+const MODE_SPECTRUM_CYCLE: u32 = 0x11;
 const SPEED_SLOWEST: u8 = 0x00;
+const SPEED_NORMAL: u32 = 0x05;
+const SPEED_FASTEST: u32 = 0x09;
+const BRIGHTNESS_MIN: u32 = 0x00;
 const BRIGHTNESS_MAX: u8 = 0x63;
 
 /// Controllers at this address need four extra zero bytes per command.
@@ -558,6 +577,72 @@ fn write_color(port: &mut dyn Port, address: u8, color: Rgb) -> io::Result<()> {
     send_command(port, address, CMD_COLOR, [color.r, color.g, color.b])
 }
 
+/// The modes OpenRGB's `RGBController_RGBFusionGPU` constructor pushes. The
+/// `MODE_FLAG_MANUAL_SAVE` on all of them is not ported.
+fn fusion_gpu_modes() -> Vec<ModeInfo> {
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(
+            BRIGHTNESS_MIN,
+            u32::from(BRIGHTNESS_MAX),
+            u32::from(BRIGHTNESS_MAX),
+        )
+    };
+    let speed =
+        |mode: ModeInfo| mode.with_speed(u32::from(SPEED_SLOWEST), SPEED_FASTEST, SPEED_NORMAL);
+
+    vec![
+        brightness(ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors()),
+        brightness(speed(
+            ModeInfo::new("Breathing", MODE_BREATHING).with_per_led_colors(),
+        )),
+        brightness(speed(
+            ModeInfo::new("Flashing", MODE_FLASHING).with_per_led_colors(),
+        )),
+        brightness(speed(
+            ModeInfo::new("Dual Flashing", MODE_DUAL_FLASHING).with_per_led_colors(),
+        )),
+        brightness(speed(ModeInfo::new("Color Cycle", MODE_COLOR_CYCLE))),
+        brightness(speed(ModeInfo::new("Spectrum Cycle", MODE_SPECTRUM_CYCLE))),
+    ]
+}
+
+/// OpenRGB `DeviceUpdateMode` (`SetMode`: value, speed, brightness) and, for
+/// modes with colours, `DeviceUpdateLEDs` (`SetColor`). The save command is
+/// never sent.
+fn write_mode(
+    port: &mut dyn Port,
+    address: u8,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    let color = match (settings.color_mode, colors) {
+        (ColorMode::PerLed, [color]) => Some(*color),
+        (ColorMode::PerLed, _) => {
+            return Err(io::Error::other("the card takes exactly one colour"));
+        }
+        _ => None,
+    };
+    // The ranges are checked by the caller and all fit a byte
+    let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+
+    send_command(
+        port,
+        address,
+        CMD_MODE,
+        [
+            byte(mode.value),
+            byte(settings.speed),
+            byte(settings.brightness),
+        ],
+    )?;
+
+    match color {
+        Some(color) => send_command(port, address, CMD_COLOR, [color.r, color.g, color.b]),
+        None => Ok(()),
+    }
+}
+
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(GigabyteFusionGpu)]
 }
@@ -721,11 +806,41 @@ impl Device for FusionGpu {
         write_color(&mut port, self.address, *color)
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        fusion_gpu_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = fusion_gpu_modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: self.address,
+        };
+
+        write_mode(&mut port, self.address, mode, settings, colors).map_err(|err| {
+            Error::io(
+                format!("setting the {} mode of {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -827,6 +942,145 @@ mod tests {
         );
     }
 
+    fn mode_bytes(
+        address: u8,
+        name: &str,
+        change: impl FnOnce(&mut ModeSettings),
+        colors: &[Rgb],
+    ) -> Vec<u8> {
+        let modes = fusion_gpu_modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut settings = modes[index].defaults.clone();
+        change(&mut settings);
+
+        let mut port = fake(&[]);
+        write_mode(&mut port, address, &modes[index], &settings, colors).unwrap();
+        port.sent
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = fusion_gpu_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let values: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("Direct", 0x01),
+                ("Breathing", 0x02),
+                ("Flashing", 0x04),
+                ("Dual Flashing", 0x08),
+                ("Color Cycle", 0x10),
+                ("Spectrum Cycle", 0x11),
+            ]
+        );
+
+        let direct = &modes[0];
+        assert!(!direct.has_speed() && direct.has_brightness());
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(direct.defaults.brightness, 0x63);
+
+        let breathing = &modes[1];
+        assert_eq!(
+            (
+                breathing.speed_min,
+                breathing.speed_max,
+                breathing.defaults.speed
+            ),
+            (0, 9, 5)
+        );
+
+        assert!(modes[4..]
+            .iter()
+            .all(|mode| mode.defaults.color_mode == ColorMode::None));
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn direct_mode_equals_the_colour_write_at_full_brightness() {
+        assert_eq!(
+            mode_bytes(0x47, "Direct", |_| {}, &[Rgb::new(255, 0, 128)]),
+            vec![0x88, 0x01, 0x00, 0x63, 0x40, 255, 0, 128]
+        );
+    }
+
+    #[test]
+    fn effects_send_speed_brightness_and_the_colour() {
+        assert_eq!(
+            mode_bytes(
+                0x47,
+                "Breathing",
+                |settings| {
+                    settings.speed = 9;
+                    settings.brightness = 0x20;
+                },
+                &[Rgb::new(1, 2, 3)]
+            ),
+            vec![0x88, 0x02, 0x09, 0x20, 0x40, 1, 2, 3]
+        );
+        assert_eq!(
+            mode_bytes(0x47, "Dual Flashing", |_| {}, &[Rgb::new(4, 5, 6)]),
+            vec![0x88, 0x08, 0x05, 0x63, 0x40, 4, 5, 6]
+        );
+        assert_eq!(
+            mode_bytes(0x47, "Flashing", |_| {}, &[Rgb::WHITE])[..4],
+            [0x88, 0x04, 0x05, 0x63]
+        );
+    }
+
+    #[test]
+    fn colourless_modes_leave_the_colour_register_alone() {
+        assert_eq!(
+            mode_bytes(0x47, "Color Cycle", |_| {}, &[Rgb::WHITE]),
+            vec![0x88, 0x10, 0x05, 0x63]
+        );
+        assert_eq!(
+            mode_bytes(
+                0x47,
+                "Spectrum Cycle",
+                |settings| settings.speed = 0,
+                &[Rgb::WHITE]
+            ),
+            vec![0x88, 0x11, 0x00, 0x63]
+        );
+    }
+
+    #[test]
+    fn mode_commands_are_padded_at_0x62_and_never_save() {
+        let sent = mode_bytes(0x62, "Breathing", |_| {}, &[Rgb::new(1, 2, 3)]);
+        assert_eq!(
+            sent,
+            vec![
+                0x88, 0x02, 0x05, 0x63, 0, 0, 0, 0, // mode
+                0x40, 1, 2, 3, 0, 0, 0, 0, // colour
+            ]
+        );
+
+        for name in [
+            "Direct",
+            "Breathing",
+            "Flashing",
+            "Dual Flashing",
+            "Color Cycle",
+        ] {
+            assert!(!mode_bytes(0x47, name, |_| {}, &[Rgb::WHITE]).contains(&0xAA));
+        }
+    }
+
+    #[test]
+    fn colour_modes_reject_a_wrong_colour_count() {
+        let modes = fusion_gpu_modes();
+        let mut port = fake(&[]);
+        let settings = modes[1].defaults.clone();
+
+        assert!(write_mode(&mut port, 0x47, &modes[1], &settings, &[]).is_err());
+        assert!(port.sent.is_empty());
+    }
+
     #[test]
     fn colour_commands_are_unpadded_elsewhere_and_never_save() {
         let mut port = fake(&[]);
@@ -888,5 +1142,33 @@ mod tests {
         // The result depends on the adapters of the machine running the
         // test, but a unique card always resolves
         assert_eq!(config.map(|c| c.colors), Some(vec![Rgb::new(255, 0, 0)]));
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // `FusionGpu` holds a real SMBus handle; set_mode runs `write_mode`
+        // and set_colors runs `write_color`, which is stateless and starts
+        // with the static mode command at full brightness.
+        let color = Rgb::new(9, 8, 7);
+        let mut fresh = fake(&[]);
+        write_color(&mut fresh, 0x47, color).unwrap();
+
+        for name in [
+            "Breathing",
+            "Flashing",
+            "Dual Flashing",
+            "Color Cycle",
+            "Spectrum Cycle",
+        ] {
+            let mut port = fake(&[]);
+            let modes = fusion_gpu_modes();
+            let mode = &modes[find_mode(&modes, name).unwrap()];
+            write_mode(&mut port, 0x47, mode, &mode.defaults, &[color]).unwrap();
+            let before = port.sent.len();
+            write_color(&mut port, 0x47, color).unwrap();
+
+            assert_eq!(port.sent[before..], fresh.sent[..], "{name}");
+        }
+        assert_eq!(fresh.sent[..4], [0x88, 0x01, 0x00, 0x63]);
     }
 }

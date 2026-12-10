@@ -48,6 +48,15 @@
 //!   ported.
 //! * The firmware version OpenRGB parses from the first answer is not kept.
 //! * Nothing is saved to the cooler (OpenRGB has no save for it either).
+//!
+//! # Modes
+//!
+//! OpenRGB lists exactly one mode, `Direct` (value 0, per-LED colours), and
+//! its `DeviceUpdateMode()` is empty: choosing the mode sends nothing and
+//! the colours go out through `DeviceUpdateLEDs()`. [`Device::set_mode`]
+//! therefore does what [`Device::set_colors`] does. The cooler's own
+//! "hardware lights" effect (the packets OpenRGB's destructor sends) is not
+//! a mode in OpenRGB and is not ported. There are no zone modes.
 
 use std::collections::HashSet;
 use std::io;
@@ -59,6 +68,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "corsair_hydro_platinum";
@@ -74,6 +84,9 @@ const MAGIC_LEN: usize = 61;
 const CPU_BLOCK_LEDS: usize = 16;
 const FAN_ZONE_MAX: usize = 32;
 const LEDS_PER_PACKET: usize = 20;
+
+/// OpenRGB's `Direct` mode value.
+const MODE_DIRECT: u32 = 0;
 
 const COMMAND_MAGIC: [u8; 3] = [0b001, 0b010, 0b011];
 const COMMAND_LIGHTING: [u8; 3] = [0b100, 0b101, 0b110];
@@ -298,6 +311,26 @@ impl<P: Port> Device for HydroDevice<P> {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() is empty, DeviceUpdateLEDs() sends the colours
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -584,6 +617,41 @@ mod tests {
         let mut elite = self::device(0x0C35);
         assert_eq!(elite.info().zones.len(), 1);
         assert!(elite.resize_zone(1, 8).is_err());
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        use crate::mode::{check_modes, ColorMode, ModeFlags};
+
+        for product_id in [0x0C18, 0x0C35] {
+            let device = device(product_id);
+            let modes = device.modes();
+
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0);
+            assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+            assert!(device.zone_modes(0).is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_what_set_colors_sends() {
+        let colors: Vec<Rgb> = (0..16u8).map(|i| Rgb::new(i, 2 * i, 3 * i)).collect();
+
+        let mut by_mode = device(0x0C18);
+        let settings = by_mode.modes()[0].settings(&Default::default());
+        by_mode.set_mode(0, &settings, &colors).unwrap();
+
+        let mut by_colors = device(0x0C18);
+        by_colors.set_colors(&colors).unwrap();
+
+        assert_eq!(by_mode.port.writes, by_colors.port.writes);
+        assert_eq!(by_mode.port.writes.len(), 4);
+        assert!(by_mode.set_mode(1, &settings, &colors).is_err());
+        assert!(by_mode.set_zone_mode(0, 0, &settings, &colors).is_err());
     }
 
     #[test]

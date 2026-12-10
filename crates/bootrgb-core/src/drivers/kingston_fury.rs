@@ -42,6 +42,23 @@
 //! through this device is the same. Each write is retried up to five times.
 //! Nothing is saved in the modules.
 //!
+//! Lighting modes, as OpenRGB's `RGBController_KingstonFuryDRAM`: the 19
+//! modes Direct, Static, Rainbow, Spectrum, Rhythm, Breath, Dynamic, Slide,
+//! Slither, Teleport, Wind, Comet, Rain, Firework, Voltage, Flame, Twilight,
+//! Fury and Prism. OpenRGB's "Countdown" is compiled out there (`FURY_SYNC`
+//! is never defined) and so left out here. `set_mode` follows
+//! `DeviceUpdateMode` and `DeviceUpdateLEDs`: when the mode byte changes
+//! (compared on the low byte only, so Rainbow and Spectrum count as one),
+//! the preamble (begin, index 0, apply) comes first; then begin, the mode
+//! register, the mode's fixed parameters, the colours (per-LED colours or
+//! mode colours with the background colour of the modes that have one), the
+//! direction, the speed registers, the brightness register, the module count
+//! and apply. "Direct" does what `set_colors` does, so it keeps the
+//! brightness of 100 and ignores the brightness setting. Breath with
+//! per-LED colours uses mode byte 0x13. Modules count as synchronised up to
+//! four; the Slither and Teleport direction table needs at most eight
+//! modules, as in OpenRGB.
+//!
 //! Differences from OpenRGB: brightness is 100 (OpenRGB's default for the
 //! Direct mode is 80), so a colour appears as specified, and failed writes
 //! make `set_colors` return an error instead of being logged only.
@@ -56,6 +73,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::smbus::{self, Bus, SharedBus};
 use crate::spd::{self, SpdSlot};
@@ -72,8 +90,31 @@ const REG_MODEL: u8 = 0x06;
 const REG_APPLY: u8 = 0x08;
 const REG_MODE: u8 = 0x09;
 const REG_INDEX: u8 = 0x0B;
+const REG_DIRECTION: u8 = 0x0C;
+const REG_DELAY: u8 = 0x0D;
+const REG_SPEED: u8 = 0x0E;
+const REG_DYNAMIC_HOLD_A: u8 = 0x12;
+const REG_DYNAMIC_HOLD_B: u8 = 0x13;
+const REG_DYNAMIC_FADE_A: u8 = 0x14;
+const REG_DYNAMIC_FADE_B: u8 = 0x15;
+const REG_BREATH_MIN_TO_MID: u8 = 0x16;
+const REG_BREATH_MID_TO_MAX: u8 = 0x17;
+const REG_BREATH_MAX_TO_MID: u8 = 0x18;
+const REG_BREATH_MID_TO_MIN: u8 = 0x19;
+const REG_BREATH_MIN_HOLD: u8 = 0x1A;
+const REG_BREATH_MAX_BRIGHTNESS: u8 = 0x1B;
+const REG_BREATH_MID_BRIGHTNESS: u8 = 0x1C;
+const REG_BREATH_MIN_BRIGHTNESS: u8 = 0x1D;
 const REG_BRIGHTNESS: u8 = 0x20;
+const REG_BG_RED: u8 = 0x23;
+const REG_BG_GREEN: u8 = 0x24;
+const REG_BG_BLUE: u8 = 0x25;
+const REG_LENGTH: u8 = 0x26;
 const REG_NUM_SLOTS: u8 = 0x27;
+const REG_NUM_COLORS: u8 = 0x30;
+const REG_MODE_BASE_RED: u8 = 0x31;
+const REG_MODE_BASE_GREEN: u8 = 0x32;
+const REG_MODE_BASE_BLUE: u8 = 0x33;
 const REG_BASE_RED: u8 = 0x50;
 const REG_BASE_GREEN: u8 = 0x51;
 const REG_BASE_BLUE: u8 = 0x52;
@@ -82,6 +123,58 @@ const BEGIN_TRANSFER: u8 = 0x53;
 const END_TRANSFER: u8 = 0x44;
 
 const MODE_DIRECT: u8 = 0x10;
+
+const DIR_BOTTOM_TO_TOP: u8 = 0x01;
+const DIR_TOP_TO_BOTTOM: u8 = 0x02;
+
+/// OpenRGB's mode values (`FURY_MODE_*`). The upper byte tells modes apart
+/// that write the same mode register value; the lowest byte is what the
+/// module gets.
+const FURY_MODE_STATIC: u32 = 0x000;
+const FURY_MODE_RAINBOW: u32 = 0x001;
+const FURY_MODE_SPECTRUM: u32 = 0x101;
+const FURY_MODE_RHYTHM: u32 = 0x002;
+const FURY_MODE_BREATH: u32 = 0x003;
+const FURY_MODE_DYNAMIC: u32 = 0x004;
+const FURY_MODE_SLIDE: u32 = 0x005;
+const FURY_MODE_SLITHER: u32 = 0x105;
+const FURY_MODE_TELEPORT: u32 = 0x205;
+const FURY_MODE_WIND: u32 = 0x305;
+const FURY_MODE_COMET: u32 = 0x006;
+const FURY_MODE_RAIN: u32 = 0x106;
+const FURY_MODE_FIREWORK: u32 = 0x206;
+const FURY_MODE_VOLTAGE: u32 = 0x007;
+const FURY_MODE_FLAME: u32 = 0x009;
+const FURY_MODE_TWILIGHT: u32 = 0x00A;
+const FURY_MODE_FURY: u32 = 0x00B;
+const FURY_MODE_DIRECT: u32 = 0x010;
+const FURY_MODE_PRISM: u32 = 0x011;
+/// Mode byte of Breath with per-LED colours.
+const MODE_BREATH_DIRECT: u8 = 0x13;
+
+/// The most mode colours a module takes (`FURY_MAX_MODE_COLORS`).
+const MAX_MODE_COLORS: usize = 10;
+
+/// Colours every mode starts with (OpenRGB `default_colors`).
+const DEFAULT_COLORS: [Rgb; MAX_MODE_COLORS] = [
+    Rgb::new(0xFF, 0x00, 0x00),
+    Rgb::new(0x00, 0xFF, 0x00),
+    Rgb::new(0xFF, 0x64, 0x00),
+    Rgb::new(0x00, 0x00, 0xFF),
+    Rgb::new(0xEF, 0xEF, 0x00),
+    Rgb::new(0x80, 0x00, 0x80),
+    Rgb::new(0x00, 0x6D, 0x77),
+    Rgb::new(0xFF, 0xC8, 0x00),
+    Rgb::new(0xFF, 0x55, 0xFF),
+    Rgb::new(0x3C, 0x7D, 0xFF),
+];
+
+/// Initial background colour of the modes with one (`FURY_DEFAULT_BG_COLOR`).
+const DEFAULT_BG_COLOR: Rgb = Rgb::new(16, 16, 16);
+
+/// Brightness range and initial value of every mode.
+const BRIGHTNESS_MAX: u32 = 100;
+const BRIGHTNESS_DEFAULT: u32 = 80;
 
 /// Brightness register value in direct mode (0-100).
 const BRIGHTNESS: u8 = 100;
@@ -321,6 +414,119 @@ fn find_fury_slots<T: Transport + ?Sized>(
     found
 }
 
+/// The modes of OpenRGB's `RGBController_KingstonFuryDRAM`, in its order.
+fn mode_list() -> Vec<ModeInfo> {
+    // `speed` is (slowest, fastest, initial); the scales are inverted
+    let base = |name: &str, value: u32| {
+        ModeInfo::new(name, value).with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_DEFAULT)
+    };
+    let speed = |mode: ModeInfo, slowest: u32, fastest: u32, initial: u32| {
+        mode.with_speed(slowest, fastest, initial)
+    };
+    let up_down = |mode: ModeInfo, direction: Direction| {
+        mode.with_directions(ModeFlags::DIRECTION_UD, direction)
+    };
+    // ten colours, the background colour as the last one
+    let with_background = |mode: ModeInfo| {
+        let mut colors = DEFAULT_COLORS.to_vec();
+        colors.push(DEFAULT_BG_COLOR);
+        mode.with_mode_colors(2, MAX_MODE_COLORS + 1, &colors)
+    };
+    let with_colors = |mode: ModeInfo| mode.with_mode_colors(1, MAX_MODE_COLORS, &DEFAULT_COLORS);
+
+    vec![
+        base("Direct", FURY_MODE_DIRECT).with_per_led_colors(),
+        base("Static", FURY_MODE_STATIC).with_mode_colors(1, 1, &DEFAULT_COLORS[..1]),
+        up_down(
+            speed(base("Rainbow", FURY_MODE_RAINBOW), 60, 0, 25),
+            Direction::Up,
+        ),
+        up_down(
+            speed(base("Spectrum", FURY_MODE_SPECTRUM), 60, 0, 25),
+            Direction::Up,
+        ),
+        speed(with_background(base("Rhythm", FURY_MODE_RHYTHM)), 10, 0, 0),
+        speed(
+            with_colors(base("Breath", FURY_MODE_BREATH)).with_per_led_colors(),
+            10,
+            1,
+            5,
+        ),
+        speed(
+            with_colors(base("Dynamic", FURY_MODE_DYNAMIC)),
+            1000,
+            100,
+            300,
+        ),
+        up_down(
+            speed(with_background(base("Slide", FURY_MODE_SLIDE)), 255, 0, 8),
+            Direction::Up,
+        ),
+        speed(
+            with_background(base("Slither", FURY_MODE_SLITHER)),
+            255,
+            0,
+            40,
+        ),
+        speed(
+            with_background(base("Teleport", FURY_MODE_TELEPORT)),
+            255,
+            0,
+            8,
+        ),
+        up_down(
+            speed(with_background(base("Wind", FURY_MODE_WIND)), 255, 0, 8),
+            Direction::Up,
+        ),
+        up_down(
+            speed(with_colors(base("Comet", FURY_MODE_COMET)), 255, 0, 25),
+            Direction::Up,
+        ),
+        up_down(
+            speed(with_colors(base("Rain", FURY_MODE_RAIN)), 28, 8, 25),
+            Direction::Down,
+        ),
+        up_down(
+            speed(
+                with_colors(base("Firework", FURY_MODE_FIREWORK)),
+                83,
+                33,
+                33,
+            ),
+            Direction::Up,
+        ),
+        up_down(
+            speed(
+                with_background(base("Voltage", FURY_MODE_VOLTAGE)),
+                18,
+                5,
+                16,
+            ),
+            Direction::Up,
+        ),
+        up_down(
+            speed(base("Flame", FURY_MODE_FLAME), 64, 40, 64),
+            Direction::Up,
+        ),
+        speed(base("Twilight", FURY_MODE_TWILIGHT), 255, 0, 64),
+        up_down(
+            speed(with_background(base("Fury", FURY_MODE_FURY)), 255, 0, 76),
+            Direction::Up,
+        ),
+        speed(base("Prism", FURY_MODE_PRISM), 60, 0, 40),
+    ]
+}
+
+/// The value written to the mode register (`GetRealModeValue`). Only the
+/// low byte reaches the module.
+fn real_mode_value(mode: &ModeInfo, color_mode: ColorMode) -> u8 {
+    if mode.value == FURY_MODE_BREATH && color_mode != ColorMode::ModeSpecific {
+        MODE_BREATH_DIRECT
+    } else {
+        mode.value as u8
+    }
+}
+
 /// The modules of one device, with OpenRGB's register cache.
 struct Controller {
     family: Family,
@@ -522,6 +728,262 @@ impl Controller {
     }
 }
 
+impl Controller {
+    /// `SetRegister` with a vector of values, which OpenRGB only writes when
+    /// it holds a value for every module.
+    fn set_register_values<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        register: u8,
+        values: &[u8],
+    ) -> usize {
+        if values.len() < self.slots.len() {
+            return 0;
+        }
+
+        self.set_register(transport, register, values)
+    }
+
+    /// `SetModeColors`: the colour count and the colours, nothing when
+    /// there are none or too many.
+    fn set_mode_colors<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        colors: &[Rgb],
+    ) -> usize {
+        if colors.is_empty() || colors.len() > MAX_MODE_COLORS {
+            return 0;
+        }
+
+        let mut failed = self.set_register_all(transport, REG_NUM_COLORS, colors.len() as u8);
+
+        for (index, color) in colors.iter().enumerate() {
+            let offset = (index * 3) as u8;
+
+            failed += self.set_register_all(transport, REG_MODE_BASE_RED + offset, color.r);
+            failed += self.set_register_all(transport, REG_MODE_BASE_GREEN + offset, color.g);
+            failed += self.set_register_all(transport, REG_MODE_BASE_BLUE + offset, color.b);
+        }
+
+        failed
+    }
+
+    /// Writes the fixed parameters of a mode ([`fixed_parameters`]).
+    fn set_fixed_parameters<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        value: u32,
+    ) -> usize {
+        let mut failed = 0;
+
+        for parameter in fixed_parameters(value) {
+            failed += match parameter {
+                Parameter::All(register, value) => {
+                    self.set_register_all(transport, register, value)
+                }
+                Parameter::AlternatingDirections => {
+                    self.set_register_values(transport, REG_DIRECTION, &ALT_DIRECTIONS)
+                }
+            };
+        }
+
+        failed
+    }
+
+    /// The speed registers of a mode with a speed.
+    fn set_speed<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        value: u32,
+        speed: u32,
+    ) -> usize {
+        let mut failed = 0;
+
+        match value {
+            FURY_MODE_DYNAMIC => {
+                failed += self.set_register_all(transport, REG_SPEED, 0);
+                // time spent holding a colour
+                failed += self.set_register_all(transport, REG_DYNAMIC_HOLD_A, (speed >> 8) as u8);
+                failed += self.set_register_all(transport, REG_DYNAMIC_HOLD_B, 1);
+                // time spent fading to the next colour
+                failed +=
+                    self.set_register_all(transport, REG_DYNAMIC_FADE_A, ((speed * 5) >> 8) as u8);
+                failed += self.set_register_all(transport, REG_DYNAMIC_FADE_B, 1);
+            }
+            FURY_MODE_BREATH => {
+                failed += self.set_register_all(transport, REG_SPEED, 0);
+                // the times Kingston's software uses to fade between two
+                // brightness levels
+                failed +=
+                    self.set_register_all(transport, REG_BREATH_MIN_TO_MID, (speed * 3) as u8);
+                failed += self.set_register_all(transport, REG_BREATH_MID_TO_MAX, speed as u8);
+                failed += self.set_register_all(transport, REG_BREATH_MAX_TO_MID, speed as u8);
+                failed +=
+                    self.set_register_all(transport, REG_BREATH_MID_TO_MIN, (speed * 3) as u8);
+                failed += self.set_register_all(transport, REG_BREATH_MIN_HOLD, 1);
+                failed += self.set_register_all(transport, REG_BREATH_MAX_BRIGHTNESS, 100);
+                failed += self.set_register_all(transport, REG_BREATH_MID_BRIGHTNESS, 64);
+                failed += self.set_register_all(transport, REG_BREATH_MIN_BRIGHTNESS, 0);
+            }
+            FURY_MODE_RAIN | FURY_MODE_FIREWORK => {
+                // per-module offsets taken from Kingston's software
+                let offsets: [u32; 4] = if value == FURY_MODE_RAIN {
+                    [11, 0, 15, 9]
+                } else {
+                    [15, 0, 19, 4]
+                };
+                let speeds: Vec<u8> = (0..self.slots.len())
+                    .map(|slot| (speed + offsets[slot % 4]) as u8)
+                    .collect();
+
+                failed += self.set_register(transport, REG_SPEED, &speeds);
+            }
+            _ => failed += self.set_register_all(transport, REG_SPEED, speed as u8),
+        }
+
+        failed
+    }
+
+    /// `DeviceUpdateMode` + `DeviceUpdateLEDs` of a mode other than Direct.
+    /// `colors` are the per-LED colours. Returns the failed writes.
+    fn update_mode<T: Transport + ?Sized>(
+        &mut self,
+        transport: &mut T,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> usize {
+        let real = real_mode_value(mode, settings.color_mode);
+        let mut failed = 0;
+
+        // The preamble is only needed when the mode byte changes
+        if real != self.mode(transport) {
+            failed += self.send_preamble(transport);
+        }
+
+        failed += self.send_transfer(transport, true);
+        failed += self.set_register_all(transport, REG_MODE, real);
+        failed += self.set_fixed_parameters(transport, mode.value);
+
+        match settings.color_mode {
+            ColorMode::PerLed => failed += self.set_led_colors(transport, colors),
+            ColorMode::ModeSpecific => {
+                if has_background(mode.value) {
+                    if let Some((background, mode_colors)) = settings.colors.split_last() {
+                        failed += self.set_mode_colors(transport, mode_colors);
+                        failed += self.set_register_all(transport, REG_BG_RED, background.r);
+                        failed += self.set_register_all(transport, REG_BG_GREEN, background.g);
+                        failed += self.set_register_all(transport, REG_BG_BLUE, background.b);
+                    }
+                } else {
+                    failed += self.set_mode_colors(transport, &settings.colors);
+                }
+            }
+            ColorMode::None | ColorMode::Random => {}
+        }
+
+        if mode.flags.contains(ModeFlags::DIRECTION_UD) {
+            let direction = if settings.direction == Direction::Up {
+                DIR_BOTTOM_TO_TOP
+            } else {
+                DIR_TOP_TO_BOTTOM
+            };
+
+            failed += self.set_register_all(transport, REG_DIRECTION, direction);
+        }
+
+        if mode.has_speed() {
+            failed += self.set_speed(transport, mode.value, settings.speed);
+        }
+
+        failed += self.set_register_all(transport, REG_BRIGHTNESS, settings.brightness as u8);
+
+        let slot_count = u8::try_from(self.slots.len().min(MAX_SYNC_SLOTS)).unwrap_or(0);
+        failed += self.set_register_all(transport, REG_NUM_SLOTS, slot_count);
+
+        failed + self.send_transfer(transport, false)
+    }
+}
+
+/// One register write of a mode's fixed parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parameter {
+    /// The same value on every module.
+    All(u8, u8),
+    /// The direction register, a value per module ([`ALT_DIRECTIONS`]).
+    AlternatingDirections,
+}
+
+/// The parameters OpenRGB fixes for a mode in `DeviceUpdateLEDs`, in
+/// order: first those it always sets, then those it keeps at Kingston's
+/// defaults.
+fn fixed_parameters(value: u32) -> Vec<Parameter> {
+    use Parameter::{All, AlternatingDirections};
+
+    let mut parameters = match value {
+        FURY_MODE_STATIC => vec![
+            All(REG_DIRECTION, DIR_BOTTOM_TO_TOP),
+            All(REG_DELAY, 0),
+            All(REG_SPEED, 0),
+        ],
+        FURY_MODE_RAINBOW | FURY_MODE_VOLTAGE | FURY_MODE_FLAME | FURY_MODE_TWILIGHT
+        | FURY_MODE_FURY => vec![All(REG_DELAY, 0)],
+        FURY_MODE_RHYTHM => vec![All(REG_DIRECTION, DIR_BOTTOM_TO_TOP)],
+        FURY_MODE_BREATH | FURY_MODE_DYNAMIC => {
+            vec![All(REG_DIRECTION, DIR_BOTTOM_TO_TOP), All(REG_DELAY, 0)]
+        }
+        FURY_MODE_SLITHER => vec![All(REG_DELAY, 12), AlternatingDirections],
+        FURY_MODE_TELEPORT => vec![All(REG_DELAY, 0), AlternatingDirections],
+        FURY_MODE_RAIN => vec![All(REG_DELAY, 0), All(REG_LENGTH, 3)],
+        FURY_MODE_FIREWORK => vec![All(REG_DELAY, 0), All(REG_LENGTH, 7)],
+        _ => Vec::new(),
+    };
+
+    // Parameters Kingston's software lets the user change, kept at their
+    // defaults like in OpenRGB
+    parameters.extend(match value {
+        FURY_MODE_RHYTHM => vec![All(REG_DELAY, 3)],
+        FURY_MODE_SLIDE => vec![All(REG_DELAY, 3), All(REG_LENGTH, 4)],
+        FURY_MODE_SLITHER => vec![All(REG_LENGTH, 12)],
+        FURY_MODE_TELEPORT => vec![All(REG_LENGTH, 3)],
+        FURY_MODE_WIND => vec![All(REG_DELAY, 0), All(REG_LENGTH, 12)],
+        FURY_MODE_COMET => vec![All(REG_DELAY, 0), All(REG_LENGTH, 7)],
+        FURY_MODE_PRISM => vec![All(REG_DELAY, 2)],
+        FURY_MODE_SPECTRUM => vec![All(REG_DELAY, 4)],
+        _ => Vec::new(),
+    });
+
+    parameters
+}
+
+/// The directions of the Slither and Teleport modes, a value per module
+/// (`FURY_ALT_DIRECTIONS`).
+const ALT_DIRECTIONS: [u8; 8] = [
+    DIR_BOTTOM_TO_TOP,
+    DIR_TOP_TO_BOTTOM,
+    DIR_BOTTOM_TO_TOP,
+    DIR_TOP_TO_BOTTOM,
+    DIR_BOTTOM_TO_TOP,
+    DIR_TOP_TO_BOTTOM,
+    DIR_BOTTOM_TO_TOP,
+    DIR_TOP_TO_BOTTOM,
+];
+
+/// Whether the last of the mode colours is a background colour that goes
+/// to its own registers.
+fn has_background(value: u32) -> bool {
+    matches!(
+        value,
+        FURY_MODE_RHYTHM
+            | FURY_MODE_SLIDE
+            | FURY_MODE_SLITHER
+            | FURY_MODE_TELEPORT
+            | FURY_MODE_WIND
+            | FURY_MODE_VOLTAGE
+            | FURY_MODE_FURY
+    )
+}
+
 struct KingstonFury;
 
 struct KingstonFuryDevice {
@@ -547,20 +1009,65 @@ impl Device for KingstonFuryDevice {
 
         let mut bus = smbus::lock(&self.bus);
         let failed = self.controller.show(&mut *bus, colors);
+        drop(bus);
 
-        if failed == 0 {
-            Ok(())
-        } else {
-            // Forget what was written, the module state is unknown now
-            for cache in &mut self.controller.cache {
-                cache.clear();
-            }
+        self.finish(failed)
+    }
 
-            Err(Error::protocol(format!(
-                "{failed} register writes to the {} were not acknowledged",
-                self.info.name
-            )))
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+
+        if mode.value == FURY_MODE_DIRECT {
+            return self.set_colors(colors);
         }
+
+        let led_count = self.controller.led_count();
+
+        if settings.color_mode == ColorMode::PerLed && colors.len() != led_count {
+            return Err(Error::protocol(format!(
+                "expected {led_count} colours, got {}",
+                colors.len()
+            )));
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let failed = self
+            .controller
+            .update_mode(&mut *bus, &mode, settings, colors);
+        drop(bus);
+
+        self.finish(failed)
+    }
+}
+
+impl KingstonFuryDevice {
+    /// Turns the number of failed writes into the result of an update.
+    fn finish(&mut self, failed: usize) -> Result<(), Error> {
+        if failed == 0 {
+            return Ok(());
+        }
+
+        // Forget what was written, the module state is unknown now
+        for cache in &mut self.controller.cache {
+            cache.clear();
+        }
+
+        Err(Error::protocol(format!(
+            "{failed} register writes to the {} were not acknowledged",
+            self.info.name
+        )))
     }
 }
 
@@ -691,6 +1198,7 @@ impl Driver for KingstonFury {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::collections::HashSet;
 
@@ -1076,5 +1584,513 @@ mod tests {
             vec![Rgb::new(255, 0, 0), Rgb::new(0, 255, 0)]
         );
         assert_eq!(devices[1].id, "smbus:i801:0x59");
+    }
+
+    /// A controller over `modules` DDR4 modules that reports `current` in
+    /// its mode register, and the mock bus for it.
+    fn controller_in_mode(modules: u8, current: u8) -> (Controller, Mock) {
+        let controller = Controller::new(Family::Ddr4, (0..modules).collect());
+        let mut mock = Mock::default();
+        mock.registers
+            .insert((0x58, REG_MODE), u16::from(current) << 8);
+
+        (controller, mock)
+    }
+
+    /// Runs `name` with `choice` on a fresh controller and returns the
+    /// writes (address, register, value) of module `address`.
+    fn run_mode(
+        modules: u8,
+        current: u8,
+        choice: ModeChoice,
+        colors: &[Rgb],
+    ) -> (Vec<(u8, u8, u8)>, usize) {
+        let modes = mode_list();
+        let mode = &modes[find_mode(&modes, &choice.name).unwrap()];
+        let settings = mode.settings(&choice);
+        let (mut controller, mut mock) = controller_in_mode(modules, current);
+        let failed = controller.update_mode(&mut mock, mode, &settings, colors);
+
+        (mock.writes, failed)
+    }
+
+    fn of_module(writes: &[(u8, u8, u8)], address: u8) -> Vec<(u8, u8)> {
+        writes
+            .iter()
+            .filter(|write| write.0 == address)
+            .map(|write| (write.1, write.2))
+            .collect()
+    }
+
+    #[test]
+    fn the_mode_list_follows_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct", "Static", "Rainbow", "Spectrum", "Rhythm", "Breath", "Dynamic", "Slide",
+                "Slither", "Teleport", "Wind", "Comet", "Rain", "Firework", "Voltage", "Flame",
+                "Twilight", "Fury", "Prism"
+            ]
+        );
+        assert_eq!(modes[3].value, 0x101);
+        assert_eq!(modes[9].value, 0x205);
+        assert_eq!(modes[18].value, 0x11);
+
+        // every mode has brightness 0..=100, initially 80
+        assert!(modes.iter().all(|mode| {
+            mode.has(ModeFlags::BRIGHTNESS)
+                && (
+                    mode.brightness_min,
+                    mode.brightness_max,
+                    mode.defaults.brightness,
+                ) == (0, 100, 80)
+        }));
+
+        // Direct: per-LED colours; Static: one colour of its own
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.colors, vec![Rgb::new(255, 0, 0)]);
+        assert_eq!((modes[1].colors_min, modes[1].colors_max), (1, 1));
+
+        // Rainbow: inverted speed scale, up/down, no colours
+        let rainbow = &modes[2];
+        assert_eq!(
+            (rainbow.speed_min, rainbow.speed_max, rainbow.defaults.speed),
+            (60, 0, 25)
+        );
+        assert_eq!(rainbow.directions(), vec![Direction::Up, Direction::Down]);
+        assert_eq!(rainbow.defaults.direction, Direction::Up);
+        assert_eq!(rainbow.defaults.color_mode, ColorMode::None);
+
+        // Rhythm: 2..=11 colours, the last one the background
+        let rhythm = &modes[4];
+        assert_eq!((rhythm.colors_min, rhythm.colors_max), (2, 11));
+        assert_eq!(rhythm.defaults.colors.len(), 11);
+        assert_eq!(rhythm.defaults.colors[10], Rgb::new(16, 16, 16));
+        assert_eq!(rhythm.defaults.speed, 0);
+
+        // Breath: own colours or per-LED, own colours first
+        let breath = &modes[5];
+        assert_eq!(
+            breath.color_modes(),
+            vec![ColorMode::PerLed, ColorMode::ModeSpecific]
+        );
+        assert_eq!(breath.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!((breath.speed_min, breath.speed_max), (10, 1));
+
+        // Rain runs down by default
+        assert_eq!(modes[12].defaults.direction, Direction::Down);
+        assert_eq!((modes[12].speed_min, modes[12].speed_max), (28, 8));
+        // Dynamic has the long timer range
+        assert_eq!((modes[6].speed_min, modes[6].speed_max), (1000, 100));
+        // no mode is stored by the firmware itself
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn static_mode_sequence() {
+        // the module is in direct mode, so the preamble comes first
+        let (writes, failed) = run_mode(
+            1,
+            0x10,
+            ModeChoice {
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                brightness: Some(55),
+                ..ModeChoice::new("Static")
+            },
+            &[],
+        );
+
+        assert_eq!(failed, 0);
+        assert_eq!(
+            of_module(&writes, 0x58),
+            vec![
+                // preamble
+                (0x08, 0x53),
+                (0x0B, 0),
+                (0x08, 0x44),
+                // begin, mode, fixed parameters
+                (0x08, 0x53),
+                (0x09, 0x00),
+                (0x0C, 1),
+                (0x0D, 0),
+                (0x0E, 0),
+                // one mode colour
+                (0x30, 1),
+                (0x31, 1),
+                (0x32, 2),
+                (0x33, 3),
+                // brightness, module count, apply
+                (0x20, 55),
+                (0x27, 1),
+                (0x08, 0x44),
+            ]
+        );
+    }
+
+    #[test]
+    fn spectrum_after_rainbow_needs_no_preamble() {
+        // both write mode byte 1; the module already reports it
+        let (writes, failed) = run_mode(1, 0x01, ModeChoice::new("Spectrum"), &[]);
+
+        assert_eq!(failed, 0);
+        assert!(!writes.iter().any(|write| write.1 == REG_INDEX));
+        assert_eq!(
+            of_module(&writes, 0x58),
+            vec![
+                (0x08, 0x53),
+                // the cached mode byte is the same, so it is not written again
+                (0x0D, 4),
+                // direction (up), speed 25
+                (0x0C, 1),
+                (0x0E, 25),
+                (0x20, 80),
+                (0x27, 1),
+                (0x08, 0x44),
+            ]
+        );
+    }
+
+    #[test]
+    fn rhythm_splits_off_the_background_colour() {
+        let (writes, _) = run_mode(
+            1,
+            0x01,
+            ModeChoice {
+                colors: Some(vec![
+                    Rgb::new(10, 11, 12),
+                    Rgb::new(20, 21, 22),
+                    Rgb::new(30, 31, 32),
+                ]),
+                speed: Some(7),
+                ..ModeChoice::new("Rhythm")
+            },
+            &[],
+        );
+
+        assert_eq!(
+            of_module(&writes, 0x58),
+            vec![
+                // preamble
+                (0x08, 0x53),
+                (0x0B, 0),
+                (0x08, 0x44),
+                // begin, mode, direction, the default delay
+                (0x08, 0x53),
+                (0x09, 0x02),
+                (0x0C, 1),
+                (0x0D, 3),
+                // two mode colours
+                (0x30, 2),
+                (0x31, 10),
+                (0x32, 11),
+                (0x33, 12),
+                (0x34, 20),
+                (0x35, 21),
+                (0x36, 22),
+                // the last colour is the background
+                (0x23, 30),
+                (0x24, 31),
+                (0x25, 32),
+                // speed, brightness, module count, apply
+                (0x0E, 7),
+                (0x20, 80),
+                (0x27, 1),
+                (0x08, 0x44),
+            ]
+        );
+    }
+
+    #[test]
+    fn rain_gives_every_module_its_own_speed_and_runs_down() {
+        let (writes, failed) = run_mode(
+            3,
+            0x10,
+            ModeChoice {
+                direction: Some(Direction::Down),
+                speed: Some(20),
+                ..ModeChoice::new("Rain")
+            },
+            &[],
+        );
+
+        assert_eq!(failed, 0);
+
+        for (address, speed) in [(0x58, 31), (0x59, 20), (0x5A, 35)] {
+            let module = of_module(&writes, address);
+
+            assert!(module.contains(&(0x0E, speed)), "{address:#x}: {module:?}");
+            // fixed delay and length, direction top to bottom
+            assert!(module.contains(&(0x26, 3)));
+            assert!(module.contains(&(0x0C, 2)));
+            assert!(module.contains(&(0x27, 3)));
+            // ten mode colours
+            assert!(module.contains(&(0x30, 10)));
+        }
+
+        // Rain sets its direction after the colours and its speed after that
+        let module = of_module(&writes, 0x58);
+        let position = |write: (u8, u8)| module.iter().position(|&item| item == write).unwrap();
+        assert!(position((0x30, 10)) < position((0x0C, 2)));
+        assert!(position((0x0C, 2)) < position((0x0E, 31)));
+    }
+
+    #[test]
+    fn firework_offsets_wrap_after_four_modules() {
+        let (writes, _) = run_mode(5, 0x10, ModeChoice::new("Firework"), &[]);
+
+        // default speed 33, offsets 15, 0, 19, 4 and back to 15
+        let speeds: Vec<u8> = (0..5)
+            .map(|slot| {
+                of_module(&writes, 0x58 + slot)
+                    .iter()
+                    .find(|write| write.0 == 0x0E)
+                    .unwrap()
+                    .1
+            })
+            .collect();
+
+        assert_eq!(speeds, [48, 33, 52, 37, 48]);
+    }
+
+    #[test]
+    fn breath_with_own_colours_programs_the_fade_times() {
+        let (writes, _) = run_mode(
+            1,
+            0x10,
+            ModeChoice {
+                speed: Some(4),
+                colors: Some(vec![Rgb::new(5, 6, 7)]),
+                ..ModeChoice::new("Breath")
+            },
+            &[],
+        );
+
+        let module = of_module(&writes, 0x58);
+
+        assert!(module.contains(&(0x09, 0x03)));
+        for write in [
+            (0x0E, 0),
+            (0x16, 12),
+            (0x17, 4),
+            (0x18, 4),
+            (0x19, 12),
+            (0x1A, 1),
+            (0x1B, 100),
+            (0x1C, 64),
+            (0x1D, 0),
+            (0x30, 1),
+            (0x31, 5),
+        ] {
+            assert!(module.contains(&write), "{write:?} in {module:?}");
+        }
+    }
+
+    #[test]
+    fn breath_with_per_led_colours_uses_the_direct_mode_byte() {
+        let colors: Vec<Rgb> = (0..10).map(|led| Rgb::new(led, 0, 0)).collect();
+        let (writes, failed) = run_mode(
+            1,
+            0x03,
+            ModeChoice {
+                color_mode: Some(ColorMode::PerLed),
+                ..ModeChoice::new("Breath")
+            },
+            &colors,
+        );
+
+        assert_eq!(failed, 0);
+
+        let module = of_module(&writes, 0x58);
+
+        // the module reports Breath (0x03), the per-LED variant is 0x13
+        assert!(module.contains(&(0x0B, 0)));
+        assert!(module.contains(&(0x09, 0x13)));
+        // the per-LED colours: red, blue, green registers from 0x50
+        assert!(module.contains(&(0x50 + 3, 1)));
+        assert!(module.contains(&(0x50 + 27, 9)));
+        // no mode colours
+        assert!(!module.iter().any(|write| write.0 == 0x30));
+    }
+
+    #[test]
+    fn dynamic_splits_its_timers_into_bytes() {
+        let (writes, _) = run_mode(
+            1,
+            0x10,
+            ModeChoice {
+                speed: Some(300),
+                ..ModeChoice::new("Dynamic")
+            },
+            &[],
+        );
+        let module = of_module(&writes, 0x58);
+
+        for write in [(0x0E, 0), (0x12, 1), (0x13, 1), (0x14, 5), (0x15, 1)] {
+            assert!(module.contains(&write), "{write:?} in {module:?}");
+        }
+    }
+
+    #[test]
+    fn slither_alternates_the_direction_per_module() {
+        let (writes, _) = run_mode(3, 0x10, ModeChoice::new("Slither"), &[]);
+
+        for (address, direction) in [(0x58, 1), (0x59, 2), (0x5A, 1)] {
+            let module = of_module(&writes, address);
+
+            assert!(module.contains(&(0x0D, 12)));
+            assert!(module.contains(&(0x0C, direction)), "{module:?}");
+            assert!(module.contains(&(0x26, 12)));
+        }
+    }
+
+    #[test]
+    fn modes_without_colours_or_direction_write_only_their_parameters() {
+        let (writes, _) = run_mode(1, 0x10, ModeChoice::new("Twilight"), &[]);
+
+        assert_eq!(
+            of_module(&writes, 0x58),
+            vec![
+                (0x08, 0x53),
+                (0x0B, 0),
+                (0x08, 0x44),
+                (0x08, 0x53),
+                (0x09, 0x0A),
+                (0x0D, 0),
+                (0x0E, 64),
+                (0x20, 80),
+                (0x27, 1),
+                (0x08, 0x44),
+            ]
+        );
+    }
+
+    /// The direct-mode registers (mode, brightness, module count and LED
+    /// colours) the modules hold after `writes`, last write wins.
+    fn direct_registers(writes: &[(u8, u8, u8)]) -> std::collections::BTreeMap<(u8, u8), u8> {
+        writes
+            .iter()
+            .filter(|(_, register, _)| {
+                matches!(*register, REG_MODE | REG_BRIGHTNESS | REG_NUM_SLOTS)
+                    || (REG_BASE_RED..REG_BASE_RED + 30).contains(register)
+            })
+            .map(|&(address, register, value)| ((address, register), value))
+            .collect()
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // Two DDR4 modules. The register cache must not hide a write the
+        // effect made necessary: the mode register, the brightness and the
+        // module count are changed by every effect, and the update has to
+        // switch back to the direct mode with the preamble.
+        let direct = colors(20);
+
+        // A fresh instance whose module still runs `current`
+        let fresh = |current: u8| {
+            let (mut controller, mut mock) = controller_in_mode(2, current);
+
+            assert_eq!(controller.show(&mut mock, &direct), 0);
+            direct_registers(&mock.writes)
+        };
+
+        for mode in mode_list().iter().skip(1) {
+            let mut settings = mode.defaults.clone();
+            let real = real_mode_value(mode, settings.color_mode);
+
+            // The same instance: the module was in direct mode, the effect
+            // runs, then set_colors
+            let (mut controller, mut mock) = controller_in_mode(2, MODE_DIRECT);
+
+            assert_eq!(
+                controller.update_mode(&mut mock, mode, &settings, &direct),
+                0
+            );
+
+            let effect = mock.writes.len();
+
+            assert_eq!(controller.show(&mut mock, &direct), 0, "{}", mode.name);
+
+            let after = &mock.writes[effect..];
+
+            // The preamble and the switch to the direct mode go to every
+            // module, and the transaction is closed
+            for address in [0x58, 0x59] {
+                assert!(after.contains(&(address, REG_INDEX, 0)), "{}", mode.name);
+                assert!(
+                    after.contains(&(address, REG_MODE, MODE_DIRECT)),
+                    "{}",
+                    mode.name
+                );
+                assert!(
+                    after.contains(&(address, REG_BRIGHTNESS, BRIGHTNESS)),
+                    "{}",
+                    mode.name
+                );
+            }
+
+            assert_eq!(after.last(), Some(&(0x59, REG_APPLY, END_TRANSFER)));
+
+            // The registers end up as after a fresh instance's set_colors
+            // while the module ran the effect
+            assert_eq!(direct_registers(&mock.writes), fresh(real), "{}", mode.name);
+
+            settings.brightness = 30;
+            let (mut again, mut mock) = controller_in_mode(2, MODE_DIRECT);
+
+            again.update_mode(&mut mock, mode, &settings, &direct);
+            mock.writes.clear();
+            again.show(&mut mock, &direct);
+            assert!(
+                mock.writes.contains(&(0x58, REG_BRIGHTNESS, BRIGHTNESS)),
+                "{}",
+                mode.name
+            );
+        }
+    }
+
+    #[test]
+    fn mode_writes_never_leave_the_effect_registers() {
+        // every register a mode touches is in OpenRGB's table
+        let known = |register: u8| {
+            matches!(
+                register,
+                0x08 | 0x09 | 0x0B..=0x0E | 0x12..=0x1D | 0x20 | 0x23..=0x27 | 0x30..=0x4E
+            ) || (0x50..=0x50 + 3 * 12).contains(&register)
+        };
+
+        for mode in mode_list().iter().skip(1) {
+            let settings = mode.defaults.clone();
+            let colors = vec![Rgb::WHITE; 10];
+            let (mut controller, mut mock) = controller_in_mode(1, 0x10);
+
+            assert_eq!(
+                controller.update_mode(&mut mock, mode, &settings, &colors),
+                0
+            );
+            assert!(
+                mock.writes.iter().all(|write| known(write.1)),
+                "{}: {:?}",
+                mode.name,
+                mock.writes
+            );
+        }
+    }
+
+    #[test]
+    fn failed_mode_writes_are_counted() {
+        let modes = mode_list();
+        let mode = &modes[1];
+        let settings = mode.defaults.clone();
+        let mut controller = Controller::new(Family::Ddr4, vec![0]);
+        let mut mock = Mock::default();
+
+        mock.absent.insert(0x58);
+
+        assert!(controller.update_mode(&mut mock, mode, &settings, &[]) > 0);
     }
 }

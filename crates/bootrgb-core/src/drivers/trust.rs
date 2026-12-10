@@ -34,15 +34,29 @@
 //! (OpenRGB marks all its modes `MODE_FLAG_AUTOMATIC_SAVE`), so the colour
 //! shown is also the colour the mouse keeps after power-up. There is no
 //! "save" request to leave out; the Static report is the only way to set a
-//! colour. The effect modes (Breathing, Blink, ColorShift, Off) are not used
-//! because bootrgb only sets plain colours; their codes are kept as
-//! constants.
+//! colour.
+//!
+//! Lighting modes (`Device::modes`, `Device::set_mode`), as OpenRGB's
+//! `RGBController_TrustGXT114` and `RGBController_TrustGXT180`; both send the
+//! same single feature report as `set_colors`, with the mode's values:
+//!
+//! - GXT 114: Static (mode colour, brightness 0x12-0xA2), Breathing and Blink
+//!   (mode colour, speed 0x12-0x62; the report carries the brightness byte
+//!   only in Static, the speed in the others).
+//! - GXT 180: Static (per-LED colour, brightness 0-5), Breathing (per-LED
+//!   colour, speed 0x0A slowest to 0x00 fastest, brightness), ColorShift
+//!   (random colours, speed, brightness) and Off. The report always carries
+//!   the colour of the first LED, except in Off.
+//!
+//! Every mode keeps OpenRGB's `MODE_FLAG_AUTOMATIC_SAVE`: the mouse stores
+//! each report in its own memory, and front ends warn about it.
 
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "trust";
@@ -142,6 +156,120 @@ pub fn gxt180_report(color: Rgb, mode: u8, brightness: u8, speed: u8) -> [u8; GX
     report[14] = speed;
 
     report
+}
+
+/// The mode list of OpenRGB's `RGBController_TrustGXT114` /
+/// `RGBController_TrustGXT180` constructors.
+fn trust_modes(model: Model) -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+
+    match model {
+        Model::Gxt114 => {
+            let speed = (
+                u32::from(GXT114_SPEED_MIN),
+                u32::from(GXT114_SPEED_MAX),
+                u32::from(GXT114_SPEED_MIN),
+            );
+
+            vec![
+                ModeInfo::new("Static", u32::from(GXT114_MODE_STATIC))
+                    .with_mode_colors(1, 1, &[Rgb::BLACK])
+                    .with_brightness(
+                        u32::from(GXT114_BRIGHTNESS_MIN),
+                        u32::from(GXT114_BRIGHTNESS_MAX),
+                        u32::from(GXT114_BRIGHTNESS_MAX),
+                    )
+                    .with_flags(save),
+                ModeInfo::new("Breathing", u32::from(GXT114_MODE_BREATHING))
+                    .with_mode_colors(1, 1, &[Rgb::BLACK])
+                    .with_speed(speed.0, speed.1, speed.2)
+                    .with_flags(save),
+                ModeInfo::new("Blink", u32::from(GXT114_MODE_BLINK))
+                    .with_mode_colors(1, 1, &[Rgb::BLACK])
+                    .with_speed(speed.0, speed.1, speed.2)
+                    .with_flags(save),
+            ]
+        }
+        Model::Gxt180 => {
+            let speed = (
+                u32::from(GXT180_SPEED_SLOWEST),
+                u32::from(GXT180_SPEED_FASTEST),
+                u32::from(GXT180_SPEED_SLOWEST),
+            );
+            let brightness = (
+                u32::from(GXT180_BRIGHTNESS_MIN),
+                u32::from(GXT180_BRIGHTNESS_MAX),
+                u32::from(GXT180_BRIGHTNESS_MAX),
+            );
+
+            vec![
+                ModeInfo::new("Static", u32::from(GXT180_MODE_STATIC))
+                    .with_per_led_colors()
+                    .with_brightness(brightness.0, brightness.1, brightness.2)
+                    .with_flags(save),
+                ModeInfo::new("Breathing", u32::from(GXT180_MODE_BREATHING))
+                    .with_per_led_colors()
+                    .with_speed(speed.0, speed.1, speed.2)
+                    .with_brightness(brightness.0, brightness.1, brightness.2)
+                    .with_flags(save),
+                ModeInfo::new("ColorShift", u32::from(GXT180_MODE_COLORSHIFT))
+                    .with_random_colors()
+                    .with_speed(speed.0, speed.1, speed.2)
+                    .with_brightness(brightness.0, brightness.1, brightness.2)
+                    .with_flags(save),
+                ModeInfo::new("Off", u32::from(GXT180_MODE_OFF)).with_flags(save),
+            ]
+        }
+    }
+}
+
+/// The feature report OpenRGB's `DeviceUpdateMode` sends for `mode`:
+/// the GXT 114 uses the mode's own colour and sends the brightness in Static
+/// and the speed in the other modes; the GXT 180 uses the first LED colour.
+fn mode_report(model: Model, mode: &ModeInfo, settings: &ModeSettings, colors: &[Rgb]) -> Vec<u8> {
+    match model {
+        Model::Gxt114 => {
+            let value = mode.value as u8;
+            let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+            let speed_or_brightness = if value == GXT114_MODE_STATIC {
+                settings.brightness
+            } else {
+                settings.speed
+            };
+
+            gxt114_report(color, value, speed_or_brightness as u8).to_vec()
+        }
+        Model::Gxt180 => {
+            let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+            gxt180_report(
+                color,
+                mode.value as u8,
+                settings.brightness as u8,
+                settings.speed as u8,
+            )
+            .to_vec()
+        }
+    }
+}
+
+/// The feature report `set_colors` sends: the first colour in the Static
+/// mode at full brightness. Every report carries its mode, so it replaces
+/// whatever effect the mouse was running (and, like every report, is kept
+/// by the mouse).
+fn colors_report(model: Model, colors: &[Rgb]) -> Vec<u8> {
+    let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+    match model {
+        Model::Gxt114 => gxt114_report(color, GXT114_MODE_STATIC, GXT114_BRIGHTNESS_MAX).to_vec(),
+        Model::Gxt180 => gxt180_report(
+            color,
+            GXT180_MODE_STATIC,
+            GXT180_BRIGHTNESS_MAX,
+            GXT180_SPEED_FASTEST,
+        )
+        .to_vec(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,23 +431,26 @@ impl Device for TrustMouse {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+        self.send_feature(&colors_report(self.model, colors))
+    }
 
-        match self.model {
-            Model::Gxt114 => {
-                let report = gxt114_report(color, GXT114_MODE_STATIC, GXT114_BRIGHTNESS_MAX);
-                self.send_feature(&report)
-            }
-            Model::Gxt180 => {
-                let report = gxt180_report(
-                    color,
-                    GXT180_MODE_STATIC,
-                    GXT180_BRIGHTNESS_MAX,
-                    GXT180_SPEED_FASTEST,
-                );
-                self.send_feature(&report)
-            }
-        }
+    fn modes(&self) -> Vec<ModeInfo> {
+        trust_modes(self.model)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+        let report = mode_report(self.model, mode, settings, colors);
+
+        self.send_feature(&report)
     }
 }
 
@@ -327,6 +458,7 @@ impl Device for TrustMouse {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, Direction, ModeChoice};
     use std::path::PathBuf;
 
     fn node(product_id: u16, interface: Option<u8>, page: u16, usage: u16) -> HidDeviceInfo {
@@ -445,5 +577,200 @@ mod tests {
         assert_eq!(config.id, "hid:145f:0248:usb-0000:0d:00.0-4");
         assert_eq!(config.colors, vec![Rgb::new(9, 8, 7)]);
         assert!(import_with(&controller, &[]).is_none());
+    }
+
+    fn settings_of(mode: &ModeInfo, choice: ModeChoice) -> ModeSettings {
+        mode.settings(&choice)
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for model in [Model::Gxt114, Model::Gxt180] {
+            assert!(check_modes(&trust_modes(model)).is_empty());
+        }
+    }
+
+    #[test]
+    fn gxt114_modes_follow_openrgb() {
+        let modes = trust_modes(Model::Gxt114);
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(names, ["Static", "Breathing", "Blink"]);
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0x28, 0x22, 0x42]
+        );
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::BRIGHTNESS | ModeFlags::AUTOMATIC_SAVE
+        );
+        assert_eq!(modes[0].defaults.brightness, 0xA2);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(modes[0].defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!((modes[0].colors_min, modes[0].colors_max), (1, 1));
+        assert_eq!(
+            modes[1].flags,
+            ModeFlags::MODE_SPECIFIC_COLOR | ModeFlags::SPEED | ModeFlags::AUTOMATIC_SAVE
+        );
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (0x12, 0x62));
+        assert_eq!(modes[1].defaults.speed, 0x12);
+    }
+
+    #[test]
+    fn gxt114_static_sends_the_mode_colour_and_brightness() {
+        let modes = trust_modes(Model::Gxt114);
+        let settings = settings_of(
+            &modes[0],
+            ModeChoice {
+                brightness: Some(0x40),
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                ..ModeChoice::new("Static")
+            },
+        );
+        let report = mode_report(Model::Gxt114, &modes[0], &settings, &[Rgb::WHITE]);
+
+        assert_eq!(
+            report,
+            gxt114_report(Rgb::new(1, 2, 3), 0x28, 0x40).to_vec()
+        );
+        assert_eq!(report[93], 0x28);
+        assert_eq!(report[96], 0x40);
+        assert_eq!(&report[103..106], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn gxt114_effects_send_the_speed() {
+        let modes = trust_modes(Model::Gxt114);
+
+        for (index, value) in [(1, 0x22), (2, 0x42)] {
+            let settings = settings_of(
+                &modes[index],
+                ModeChoice {
+                    speed: Some(0x50),
+                    colors: Some(vec![Rgb::new(9, 8, 7)]),
+                    ..ModeChoice::new(&modes[index].name)
+                },
+            );
+            let report = mode_report(Model::Gxt114, &modes[index], &settings, &[]);
+
+            assert_eq!(report[93], value);
+            assert_eq!(report[96], 0x50);
+            assert_eq!(&report[103..106], &[9, 8, 7]);
+        }
+    }
+
+    #[test]
+    fn gxt180_modes_follow_openrgb() {
+        let modes = trust_modes(Model::Gxt180);
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(names, ["Static", "Breathing", "ColorShift", "Off"]);
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS | ModeFlags::AUTOMATIC_SAVE
+        );
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (0x0A, 0x00));
+        assert_eq!(modes[1].defaults.speed, 0x0A);
+        assert_eq!(modes[1].defaults.brightness, 5);
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::Random);
+        assert_eq!(modes[3].flags, ModeFlags::AUTOMATIC_SAVE);
+        assert_eq!(modes[3].defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[3].defaults.direction, Direction::Left);
+    }
+
+    #[test]
+    fn gxt180_mode_reports() {
+        let modes = trust_modes(Model::Gxt180);
+        let colors = [Rgb::new(4, 5, 6)];
+
+        // Static: brightness from the settings, speed stays 0
+        let settings = settings_of(
+            &modes[0],
+            ModeChoice {
+                brightness: Some(3),
+                ..ModeChoice::new("Static")
+            },
+        );
+        let report = mode_report(Model::Gxt180, &modes[0], &settings, &colors);
+        assert_eq!(report, gxt180_report(colors[0], 1, 3, 0).to_vec());
+        assert_eq!(&report[8..11], &[4, 5, 6]);
+        assert_eq!(report[13], 3);
+        assert_eq!(report[14], 0);
+
+        // Breathing: speed and brightness
+        let settings = settings_of(
+            &modes[1],
+            ModeChoice {
+                speed: Some(2),
+                brightness: Some(4),
+                ..ModeChoice::new("Breathing")
+            },
+        );
+        let report = mode_report(Model::Gxt180, &modes[1], &settings, &colors);
+        assert_eq!(report[11], 2);
+        assert_eq!(report[13], 4);
+        assert_eq!(report[14], 2);
+
+        // ColorShift keeps the first LED colour in the report
+        let settings = settings_of(&modes[2], ModeChoice::new("ColorShift"));
+        let report = mode_report(Model::Gxt180, &modes[2], &settings, &colors);
+        assert_eq!(report[11], 3);
+        assert_eq!(&report[8..11], &[4, 5, 6]);
+        assert_eq!(report[13], 5);
+        assert_eq!(report[14], 0x0A);
+
+        // Off: no colour, brightness and speed zero
+        let settings = settings_of(&modes[3], ModeChoice::new("Off"));
+        let report = mode_report(Model::Gxt180, &modes[3], &settings, &colors);
+        assert_eq!(report, gxt180_report(colors[0], 4, 0, 0).to_vec());
+        assert_eq!(&report[8..11], &[0, 0, 0]);
+        assert_eq!(report[11], 4);
+        assert_eq!(report[13], 0);
+        assert_eq!(report[14], 0);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        // Every report carries its mode byte, so set_colors (the Static mode
+        // at full brightness) replaces any effect, and Static through
+        // set_mode with its default settings is the same report
+        let color = Rgb::new(4, 5, 6);
+
+        for model in [Model::Gxt114, Model::Gxt180] {
+            let modes = trust_modes(model);
+            let plain = colors_report(model, &[color]);
+            let static_settings = ModeSettings {
+                colors: vec![color],
+                ..modes[0].settings(&ModeChoice::new("Static"))
+            };
+
+            let mode_byte = if model == Model::Gxt114 { 93 } else { 11 };
+
+            assert_eq!(plain[mode_byte], modes[0].value as u8);
+            assert_eq!(
+                mode_report(model, &modes[0], &static_settings, &[color]),
+                plain
+            );
+
+            for mode in modes.iter().skip(1) {
+                let settings = ModeSettings {
+                    colors: vec![color],
+                    ..mode.settings(&ModeChoice::new(&mode.name))
+                };
+                let effect = mode_report(model, mode, &settings, &[color]);
+
+                assert_ne!(effect, plain, "{}", mode.name);
+            }
+        }
+
+        assert_eq!(colors_report(Model::Gxt114, &[]).len(), GXT114_REPORT_SIZE);
+        assert_eq!(colors_report(Model::Gxt180, &[]).len(), GXT180_REPORT_SIZE);
     }
 }

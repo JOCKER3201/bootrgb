@@ -31,8 +31,23 @@
 //! position. Nothing is stored in the laptop.
 //!
 //! Not sent, unlike OpenRGB: the power-state configuration (`5D BD`, see the
-//! module notes in `asus_aura_core.rs`), and no hardware effect or "off"
-//! mode report.
+//! module notes in `asus_aura_core.rs`).
+//!
+//! # Lighting modes
+//!
+//! The fifteen modes of `RGBController_AsusAuraCoreLaptop`, the same for
+//! every model (see [`laptop_modes`]). "Direct" sends the brightness of its
+//! settings, `5D BC 00 ...` and the colours, like the colour path. Every
+//! other mode is `DeviceUpdateMode`: `AsusAuraCoreLaptopController::SetMode`
+//! sends the update report `5D B3 00 <mode> <R1 G1 B1> <speed> <direction>
+//! <random> <R2 G2 B2>`, the apply report `5D B4` and the brightness report
+//! `5D BA C5 C4 <brightness>`. Speed and brightness are sent also for modes
+//! that do not offer them (OpenRGB's initial values: Static still sends the
+//! normal speed, Off sends zero speed and brightness). The direction byte is
+//! OpenRGB's direction number (left 0, right 1, up 2, down 3); the random
+//! byte is `0xFF` for random colours. None of these reports is a save
+//! command. After any mode other than "Direct" at full brightness, the next
+//! [`Device::set_colors`] sends the brightness and `5D BC 00` again.
 
 use std::collections::HashSet;
 use std::io;
@@ -43,6 +58,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDeviceInfo, BUS_USB};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::laptop_devices::{buffer_len, build_zones, find_model, BuiltZone, Model};
@@ -59,9 +75,17 @@ const PACKET_SIZE: usize = 64;
 const REPORT_ID: u8 = 0x5D;
 const CMD_BRIGHTNESS: u8 = 0xBA;
 const CMD_DIRECT: u8 = 0xBC;
+const CMD_UPDATE: u8 = 0xB3;
+const CMD_APPLY: u8 = 0xB4;
 const CMD_LAYOUT: u8 = 0x05;
 
+const BRIGHTNESS_MIN: u32 = 0;
 const BRIGHTNESS_MAX: u8 = 3;
+/// `ASUSAURACORELAPTOP_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0xFF;
+const SPEED_SLOWEST: u32 = 0xE1;
+const SPEED_NORMAL: u32 = 0xEB;
+const SPEED_FASTEST: u32 = 0xF5;
 /// First LED index of the final direct report.
 const KEY_SET: usize = 167;
 const LEDS_PER_PACKET: usize = 16;
@@ -90,6 +114,96 @@ fn brightness_packet(brightness: u8) -> Packet {
     packet[3] = 0xC4;
     packet[4] = brightness;
     packet
+}
+
+/// A mode with brightness, the shape of every laptop mode but Off.
+fn lit(name: &str, value: u32) -> ModeInfo {
+    ModeInfo::new(name, value).with_brightness(
+        BRIGHTNESS_MIN,
+        u32::from(BRIGHTNESS_MAX),
+        u32::from(BRIGHTNESS_MAX),
+    )
+}
+
+/// A mode with the usual speed range.
+fn quick(mode: ModeInfo) -> ModeInfo {
+    mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL)
+}
+
+/// The modes of every Aura Core laptop, in OpenRGB's order. The default
+/// colour of each mode-specific colour is black, like OpenRGB's resized
+/// colour vectors.
+fn laptop_modes() -> Vec<ModeInfo> {
+    let black = [Rgb::BLACK];
+
+    // Static offers no speed but OpenRGB initialises one and sends it
+    let mut static_mode = lit("Static", 0x00).with_mode_colors(1, 1, &black);
+    static_mode.speed_min = SPEED_SLOWEST;
+    static_mode.speed_max = SPEED_FASTEST;
+    static_mode.defaults.speed = SPEED_NORMAL;
+
+    vec![
+        lit("Direct", MODE_DIRECT).with_per_led_colors(),
+        static_mode,
+        quick(lit("Breathing", 0x01))
+            .with_mode_colors(1, 2, &black)
+            .with_random_colors(),
+        quick(lit("Flashing", 0x0A))
+            .with_mode_colors(1, 1, &black)
+            .with_random_colors(),
+        quick(lit("Spectrum Cycle", 0x02)),
+        quick(lit("Rainbow Wave", 0x03)).with_directions(
+            ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD,
+            Direction::Left,
+        ),
+        quick(lit("Starry Night", 0x04))
+            .with_mode_colors(1, 2, &black)
+            .with_random_colors(),
+        quick(lit("Rain", 0x05)),
+        quick(lit("Reactive - Fade", 0x06))
+            .with_mode_colors(1, 1, &black)
+            .with_random_colors(),
+        quick(lit("Reactive - Laser", 0x07))
+            .with_mode_colors(1, 1, &black)
+            .with_random_colors(),
+        quick(lit("Reactive - Ripple", 0x08))
+            .with_mode_colors(1, 1, &black)
+            .with_random_colors(),
+        quick(lit("Comet", 0x0B))
+            .with_mode_colors(1, 1, &black)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        quick(lit("Flash N Dash", 0x0C))
+            .with_mode_colors(1, 1, &black)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+        quick(lit("Keystone", 0x0D)).with_mode_colors(1, 1, &black),
+        ModeInfo::new("Off", 0x00),
+    ]
+}
+
+/// `SendUpdate`: zone 0 with the mode, its first colour, speed, direction,
+/// the random flag and the second colour.
+fn update_packet(
+    mode: u8,
+    speed: u8,
+    direction: u8,
+    random: u8,
+    color1: Rgb,
+    color2: Rgb,
+) -> Packet {
+    let mut packet = blank(CMD_UPDATE);
+    packet[2] = 0;
+    packet[3] = mode;
+    packet[4..7].copy_from_slice(&[color1.r, color1.g, color1.b]);
+    packet[7] = speed;
+    packet[8] = direction;
+    packet[9] = random;
+    packet[10..13].copy_from_slice(&[color2.r, color2.g, color2.b]);
+    packet
+}
+
+/// `SendApply`.
+fn apply_packet() -> Packet {
+    blank(CMD_APPLY)
 }
 
 /// `SendInitDirectMode`.
@@ -248,32 +362,106 @@ impl AuraLaptop {
     }
 }
 
+impl AuraLaptop {
+    /// The colour count check shared by the colour paths.
+    fn check_colors(&self, colors: &[Rgb]) -> Result<(), Error> {
+        if colors.len() == self.info.led_count() {
+            Ok(())
+        } else {
+            Err(Error::config(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.info.led_count(),
+                colors.len()
+            )))
+        }
+    }
+
+    /// Brightness and `5D BC 00`: leaves the effect and starts direct
+    /// control. `started` stays set only while the colour path's brightness
+    /// (the maximum) is the one on the device, so the next `set_colors`
+    /// restores it otherwise.
+    fn start_direct(&mut self, brightness: u8) -> Result<(), Error> {
+        self.started = false;
+        self.send(&brightness_packet(brightness), "setting the brightness")?;
+        self.send(&init_direct_packet(), "starting direct mode")?;
+        self.started = brightness == BRIGHTNESS_MAX;
+        Ok(())
+    }
+
+    fn send_direct(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        let buffer = self.color_buffer(colors);
+
+        for packet in direct_packets(&buffer) {
+            self.send(&packet, "sending colours")?;
+        }
+
+        Ok(())
+    }
+}
+
 impl Device for AuraLaptop {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        if colors.len() != self.info.led_count() {
-            return Err(Error::config(format!(
-                "{} takes {} colours, got {}",
-                self.info.name,
-                self.info.led_count(),
-                colors.len()
-            )));
-        }
-
-        let buffer = self.color_buffer(colors);
+        self.check_colors(colors)?;
 
         if !self.started {
-            self.send(&brightness_packet(BRIGHTNESS_MAX), "setting the brightness")?;
-            self.send(&init_direct_packet(), "starting direct mode")?;
-            self.started = true;
+            self.start_direct(BRIGHTNESS_MAX)?;
         }
 
-        for packet in direct_packets(&buffer) {
-            self.send(&packet, "sending colours")?;
+        self.send_direct(colors)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        laptop_modes()
+    }
+
+    /// `DeviceUpdateMode` (`SetMode`), plus the colours for "Direct".
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = laptop_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.value == MODE_DIRECT {
+            self.check_colors(colors)?;
+            self.start_direct(settings.brightness as u8)?;
+            return self.send_direct(colors);
         }
+
+        // The next colour write has to leave the effect again, also when
+        // this one fails half way
+        self.started = false;
+
+        let random = if settings.color_mode == ColorMode::Random {
+            0xFF
+        } else {
+            0
+        };
+        let color = |at: usize| settings.colors.get(at).copied().unwrap_or(Rgb::BLACK);
+
+        let update = update_packet(
+            mode.value as u8,
+            settings.speed as u8,
+            settings.direction.openrgb_value() as u8,
+            random,
+            color(0),
+            color(1),
+        );
+        self.send(&update, "setting the mode")?;
+        self.send(&apply_packet(), "sending apply")?;
+        self.send(
+            &brightness_packet(settings.brightness as u8),
+            "setting the brightness",
+        )?;
 
         Ok(())
     }
@@ -401,6 +589,7 @@ mod tests {
     use super::super::testing::{laptop_node, FakeIo};
     use super::*;
     use crate::dmi::DmiInfo;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
 
     fn iso_answer() -> Vec<u8> {
@@ -677,5 +866,313 @@ mod tests {
         let mut wrong = controller;
         wrong.location = "HID: /dev/hidraw9".to_string();
         assert!(import_with(&wrong, &nodes).is_none());
+    }
+
+    fn mode_settings(name: &str, choice: ModeChoice) -> (usize, ModeSettings) {
+        let modes = laptop_modes();
+        let index = find_mode(&modes, name).unwrap();
+        (index, modes[index].settings(&choice))
+    }
+
+    fn sent_by_mode(name: &str, choice: ModeChoice) -> Vec<Vec<u8>> {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut device = laptop("G814JV", io);
+        let (index, settings) = mode_settings(name, choice);
+        let colors = vec![Rgb::WHITE; device.info.led_count()];
+
+        device.set_mode(index, &settings, &colors).unwrap();
+        let sent = sent.lock().unwrap().clone();
+        sent
+    }
+
+    #[test]
+    fn mode_list_follows_openrgb() {
+        let modes = laptop_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 15);
+
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Direct", 0xFF),
+                ("Static", 0x00),
+                ("Breathing", 0x01),
+                ("Flashing", 0x0A),
+                ("Spectrum Cycle", 0x02),
+                ("Rainbow Wave", 0x03),
+                ("Starry Night", 0x04),
+                ("Rain", 0x05),
+                ("Reactive - Fade", 0x06),
+                ("Reactive - Laser", 0x07),
+                ("Reactive - Ripple", 0x08),
+                ("Comet", 0x0B),
+                ("Flash N Dash", 0x0C),
+                ("Keystone", 0x0D),
+                ("Off", 0x00),
+            ]
+        );
+
+        let direct = &modes[0];
+        assert_eq!(
+            direct.flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::BRIGHTNESS
+        );
+        assert_eq!(
+            (
+                direct.brightness_min,
+                direct.brightness_max,
+                direct.defaults.brightness
+            ),
+            (0, 3, 3)
+        );
+
+        // Static: no speed flag, but the speed OpenRGB initialises
+        let static_mode = &modes[1];
+        assert!(!static_mode.has_speed());
+        assert_eq!(static_mode.defaults.speed, 0xEB);
+        assert_eq!((static_mode.colors_min, static_mode.colors_max), (1, 1));
+        assert_eq!(static_mode.defaults.color_mode, ColorMode::ModeSpecific);
+
+        let breathing = &modes[2];
+        assert_eq!((breathing.colors_min, breathing.colors_max), (1, 2));
+        assert_eq!(breathing.defaults.colors.len(), 1);
+        assert_eq!(
+            breathing.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(
+            (
+                breathing.speed_min,
+                breathing.speed_max,
+                breathing.defaults.speed
+            ),
+            (0xE1, 0xF5, 0xEB)
+        );
+
+        assert_eq!(
+            modes[5].directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert_eq!(modes[11].directions(), [Direction::Left, Direction::Right]);
+        assert!(modes[13].directions().is_empty());
+        assert_eq!(modes[14].flags, ModeFlags::NONE);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn every_model_has_the_same_modes() {
+        let device = laptop("G533ZM", FakeIo::new());
+        assert_eq!(device.modes(), laptop_modes());
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn static_mode_sends_update_apply_brightness() {
+        let sent = sent_by_mode(
+            "Static",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(1, 2, 3)]),
+                ..ModeChoice::new("Static")
+            },
+        );
+
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|packet| packet.len() == 64));
+        assert_eq!(
+            &sent[0][..13],
+            &[0x5D, 0xB3, 0, 0x00, 1, 2, 3, 0xEB, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&sent[1][..3], &[0x5D, 0xB4, 0]);
+        assert_eq!(&sent[2][..6], &[0x5D, 0xBA, 0xC5, 0xC4, 3, 0]);
+    }
+
+    #[test]
+    fn breathing_carries_speed_brightness_two_colours() {
+        let sent = sent_by_mode(
+            "Breathing",
+            ModeChoice {
+                speed: Some(0xF0),
+                brightness: Some(2),
+                colors: Some(vec![Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]),
+                ..ModeChoice::new("Breathing")
+            },
+        );
+
+        assert_eq!(
+            &sent[0][..13],
+            &[0x5D, 0xB3, 0, 0x01, 10, 20, 30, 0xF0, 0, 0, 40, 50, 60]
+        );
+        assert_eq!(sent[2][4], 2);
+    }
+
+    #[test]
+    fn random_colours_set_the_random_byte() {
+        let sent = sent_by_mode(
+            "Flashing",
+            ModeChoice {
+                color_mode: Some(ColorMode::Random),
+                ..ModeChoice::new("Flashing")
+            },
+        );
+
+        // Default colour (black), normal speed, random flag
+        assert_eq!(
+            &sent[0][..13],
+            &[0x5D, 0xB3, 0, 0x0A, 0, 0, 0, 0xEB, 0, 0xFF, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn rainbow_wave_direction_is_openrgbs_number() {
+        for (direction, byte) in [
+            (Direction::Left, 0),
+            (Direction::Right, 1),
+            (Direction::Up, 2),
+            (Direction::Down, 3),
+        ] {
+            let sent = sent_by_mode(
+                "Rainbow Wave",
+                ModeChoice {
+                    direction: Some(direction),
+                    speed: Some(0xE1),
+                    ..ModeChoice::new("Rainbow Wave")
+                },
+            );
+
+            assert_eq!(
+                &sent[0][..13],
+                &[0x5D, 0xB3, 0, 0x03, 0, 0, 0, 0xE1, byte, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn comet_sends_one_colour_and_a_direction() {
+        let sent = sent_by_mode(
+            "Comet",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                colors: Some(vec![Rgb::new(7, 8, 9)]),
+                ..ModeChoice::new("Comet")
+            },
+        );
+
+        assert_eq!(
+            &sent[0][..13],
+            &[0x5D, 0xB3, 0, 0x0B, 7, 8, 9, 0xEB, 1, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn off_sends_zero_speed_and_brightness() {
+        let sent = sent_by_mode("Off", ModeChoice::new("Off"));
+
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0][2..13].iter().all(|&byte| byte == 0));
+        assert_eq!(&sent[0][..2], &[0x5D, 0xB3]);
+        assert_eq!(&sent[2][..5], &[0x5D, 0xBA, 0xC5, 0xC4, 0]);
+    }
+
+    #[test]
+    fn direct_mode_uses_its_brightness_and_the_colour_path() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut device = laptop("G814JV", io);
+        let colors = vec![Rgb::new(5, 6, 7); device.info.led_count()];
+        let (index, settings) = mode_settings(
+            "Direct",
+            ModeChoice {
+                brightness: Some(1),
+                ..ModeChoice::new("Direct")
+            },
+        );
+
+        device.set_mode(index, &settings, &colors).unwrap();
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 14);
+            assert_eq!(&sent[0][..5], &[0x5D, 0xBA, 0xC5, 0xC4, 1]);
+            assert_eq!(&sent[1][..3], &[0x5D, 0xBC, 0x00]);
+        }
+
+        // The colour path restores the full brightness the mode lowered
+        device.set_colors(&colors).unwrap();
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 28);
+            assert_eq!(&sent[14][..5], &[0x5D, 0xBA, 0xC5, 0xC4, 3]);
+            assert_eq!(&sent[15][..3], &[0x5D, 0xBC, 0x00]);
+        }
+
+        // At full brightness the colour path continues without a second start
+        let (full, settings) = mode_settings("Direct", ModeChoice::new("Direct"));
+        device.set_mode(full, &settings, &colors).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 42);
+        device.set_colors(&colors).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 54);
+
+        assert!(device.set_mode(index, &settings, &colors[1..]).is_err());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let io = FakeIo::new();
+        let reference = io.sent_handle();
+        let mut fresh = laptop("G814JV", io);
+        let colors: Vec<Rgb> = (0..fresh.info.led_count())
+            .map(|led| Rgb::new(led as u8, 1, 2))
+            .collect();
+        fresh.set_colors(&colors).unwrap();
+        let fresh = reference.lock().unwrap().clone();
+
+        for index in 0..laptop_modes().len() {
+            let io = FakeIo::new();
+            let sent = io.sent_handle();
+            let mut device = laptop("G814JV", io);
+            let name = laptop_modes()[index].name.clone();
+            let (_, settings) = mode_settings(&name, ModeChoice::new(&name));
+
+            // Every mode, the direct one with a lowered brightness included
+            let mut settings = settings;
+            if name == "Direct" {
+                settings.brightness = 1;
+            }
+
+            device.set_mode(index, &settings, &colors).unwrap();
+            sent.lock().unwrap().clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(*sent.lock().unwrap(), fresh, "after {name}");
+        }
+    }
+
+    #[test]
+    fn colours_after_an_effect_leave_it_again() {
+        let io = FakeIo::new();
+        let sent = io.sent_handle();
+        let mut device = laptop("G814JV", io);
+        let colors = vec![Rgb::WHITE; device.info.led_count()];
+
+        device.set_colors(&colors).unwrap();
+        let (index, settings) = mode_settings("Rain", ModeChoice::new("Rain"));
+        device.set_mode(index, &settings, &colors).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 14 + 3);
+
+        device.set_colors(&colors).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 17 + 14);
+        assert_eq!(&sent[17][..5], &[0x5D, 0xBA, 0xC5, 0xC4, 3]);
+        assert_eq!(&sent[18][..3], &[0x5D, 0xBC, 0x00]);
+        assert!(device.set_mode(99, &settings, &colors).is_err());
     }
 }

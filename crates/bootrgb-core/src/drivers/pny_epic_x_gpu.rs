@@ -44,6 +44,18 @@
 //! to the zone register, then each LED gets `[0x09, 0xFF, index, 0, r, g,
 //! b]` written to its zone register. Colours are plain R, G, B. Nothing is
 //! saved to the card (OpenRGB marks the controller "no save").
+//!
+//! # Modes
+//!
+//! Seven modes, as OpenRGB's constructor pushes them: Direct (0x09, per-LED
+//! colours), Off (0x00) and the hardware effects Spectrum Cycle (0x03),
+//! Neon (0x04), Infinity (0x07), Streamer (0x08) and Rainbow Wave (0x0A).
+//! The effects have speed, brightness and random colours only (the
+//! Breath, Explosion and Supernova entries are commented out in OpenRGB and
+//! left out here). [`Device::set_mode`] writes `[mode, brightness, speed,
+//! 0, 0, 0, 0]` to the FRONT, ARROW and (large variant) LOGO registers like
+//! `DeviceUpdateMode`; Direct then writes every LED as `set_colors` does.
+//! No mode is stored in the card and there are no zone modes.
 
 use std::io;
 
@@ -52,6 +64,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::NVIDIA_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -70,6 +83,20 @@ const REG_ZONE_LOGO: u8 = 0x0F;
 /// `PNY_GPU_MODE_ARGB_DIRECT`.
 const MODE_DIRECT: u8 = 0x09;
 const BRIGHTNESS_FULL: u8 = 0xFF;
+
+const MODE_OFF: u8 = 0x00;
+const MODE_CYCLE: u8 = 0x03;
+const MODE_NEON: u8 = 0x04;
+const MODE_INFINITY: u8 = 0x07;
+const MODE_STREAMER: u8 = 0x08;
+const MODE_WAVE: u8 = 0x0A;
+
+/// Speed range of Spectrum Cycle (slowest, fastest) and the initial speed
+/// every effect starts with.
+const CYCLE_SPEED_SLOWEST: u32 = 0x0F;
+const EFFECT_SPEED_SLOWEST: u32 = 0x5F;
+const EFFECT_SPEED_FASTEST: u32 = 0x00;
+const EFFECT_SPEED_DEFAULT: u32 = 0x09;
 
 const SIDE_LOGO_LEDS: usize = 4;
 /// The side logo LEDs follow the 20 front LEDs in the FRONT register zone.
@@ -215,6 +242,47 @@ fn zone_mode_packet(mode: u8, speed: u8, brightness: u8, subcommand: u8, color: 
 /// OpenRGB `SetLEDDirect`.
 fn led_packet(index: u8, mode: u8, color: Rgb) -> [u8; 7] {
     [mode, 0xFF, index, 0x00, color.r, color.g, color.b]
+}
+
+/// The modes of every card: OpenRGB's constructor list.
+fn mode_list() -> Vec<ModeInfo> {
+    let effect = |name: &str, value: u8, slowest: u32| {
+        ModeInfo::new(name, u32::from(value))
+            .with_speed(slowest, EFFECT_SPEED_FASTEST, EFFECT_SPEED_DEFAULT)
+            .with_brightness(0, 0xFF, 0xFF)
+            .with_random_colors()
+    };
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+        ModeInfo::new("Off", u32::from(MODE_OFF)),
+        effect("Spectrum Cycle", MODE_CYCLE, CYCLE_SPEED_SLOWEST),
+        effect("Neon", MODE_NEON, EFFECT_SPEED_SLOWEST),
+        effect("Infinity", MODE_INFINITY, EFFECT_SPEED_SLOWEST),
+        effect("Streamer", MODE_STREAMER, EFFECT_SPEED_SLOWEST),
+        effect("Rainbow Wave", MODE_WAVE, EFFECT_SPEED_SLOWEST),
+    ]
+}
+
+/// OpenRGB `DeviceUpdateMode` for a mode without colours of its own: the
+/// same zone-mode packet to every register zone.
+fn write_mode(
+    port: &mut dyn Port,
+    large: bool,
+    mode: u8,
+    speed: u8,
+    brightness: u8,
+) -> io::Result<()> {
+    let packet = zone_mode_packet(mode, speed, brightness, 0, Rgb::BLACK);
+    let mut first_error: Option<io::Error> = None;
+
+    for register in mode_registers(large) {
+        if let Err(err) = port.write_block(register, &packet) {
+            first_error.get_or_insert(err);
+        }
+    }
+
+    first_error.map_or(Ok(()), Err)
 }
 
 /// The one register access the driver needs, so the write sequence can be
@@ -396,11 +464,44 @@ impl Device for PnyGpu {
         write_direct(&mut port, self.large, colors)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        if mode.value == u32::from(MODE_DIRECT) {
+            return self.set_colors(colors);
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort { bus: &mut bus };
+
+        write_mode(
+            &mut port,
+            self.large,
+            mode.value as u8,
+            settings.speed as u8,
+            settings.brightness as u8,
+        )
+        .map_err(|err| Error::io(format!("setting the mode of {}", self.info.name), err))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -528,6 +629,94 @@ mod tests {
 
         assert!(write_direct(&mut port, false, &colors).is_err());
         assert_eq!(port.writes.len(), 43);
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Off",
+                "Spectrum Cycle",
+                "Neon",
+                "Infinity",
+                "Streamer",
+                "Rainbow Wave"
+            ]
+        );
+
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x09, 0x00, 0x03, 0x04, 0x07, 0x08, 0x0A]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::None);
+
+        let cycle = &modes[2];
+        assert_eq!((cycle.speed_min, cycle.speed_max), (0x0F, 0x00));
+        assert_eq!(cycle.defaults.speed, 0x09);
+        assert_eq!((cycle.brightness_min, cycle.brightness_max), (0, 0xFF));
+        assert_eq!(cycle.defaults.brightness, 0xFF);
+        assert_eq!(cycle.defaults.color_mode, ColorMode::Random);
+        assert_eq!(modes[3].speed_min, 0x5F);
+    }
+
+    #[test]
+    fn effect_mode_writes_one_packet_per_register() {
+        let mut port = Recorder::default();
+        write_mode(&mut port, true, MODE_NEON, 0x20, 0x80).unwrap();
+        assert_eq!(
+            port.writes,
+            [
+                (0x04, vec![0x04, 0x80, 0x20, 0, 0, 0, 0]),
+                (0x02, vec![0x04, 0x80, 0x20, 0, 0, 0, 0]),
+                (0x0F, vec![0x04, 0x80, 0x20, 0, 0, 0, 0]),
+            ]
+        );
+
+        let mut small = Recorder::default();
+        write_mode(&mut small, false, MODE_OFF, 0, 0).unwrap();
+        assert_eq!(small.writes.len(), 2);
+        assert_eq!(small.writes[0], (0x04, vec![0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        for large in [false, true] {
+            let colors = vec![Rgb::new(1, 2, 3); layout(large).iter().map(|s| s.leds).sum()];
+
+            let mut fresh = Recorder::default();
+            write_direct(&mut fresh, large, &colors).unwrap();
+
+            // The card keeps no state in the driver: `set_colors` always puts
+            // every zone register back into direct mode before the LEDs
+            let registers = mode_registers(large);
+            for (write, register) in fresh.writes.iter().zip(&registers) {
+                assert_eq!(write.0, *register);
+                assert_eq!(write.1, [MODE_DIRECT, BRIGHTNESS_FULL, 0, 0, 0, 0, 0]);
+            }
+
+            for mode in mode_list().iter().filter(|mode| mode.value != 0x09) {
+                let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+                let mut port = Recorder::default();
+                write_mode(
+                    &mut port,
+                    large,
+                    mode.value as u8,
+                    settings.speed as u8,
+                    settings.brightness as u8,
+                )
+                .unwrap();
+                assert_eq!(port.writes.len(), registers.len(), "{}", mode.name);
+
+                let mut after = Recorder::default();
+                write_direct(&mut after, large, &colors).unwrap();
+                assert_eq!(after.writes, fresh.writes, "{}", mode.name);
+            }
+        }
     }
 
     #[test]

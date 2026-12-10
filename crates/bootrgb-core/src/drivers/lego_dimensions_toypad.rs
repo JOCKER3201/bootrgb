@@ -18,7 +18,13 @@
 //! Direct mode: report id 0, 0x55, length 6, command 0xC0, 0x02, pad
 //! number (1 centre, 2 left, 3 right), R, G, B and the 8-bit sum of
 //! bytes 1 to 8 as checksum. The flash (0xC3) and fade (0xC2) effects of
-//! OpenRGB are not used. Nothing is stored in the base.
+//! OpenRGB are not used by `set_colors`. Nothing is stored in the base.
+//!
+//! Modes (OpenRGB `RGBController_LegoDimensionsToypadBase`): Direct (the
+//! frames above), Flash (command 0xC3) and Fade (command 0xC2), each with
+//! one colour and a speed from 0 to 255 (initially 127). OpenRGB sends the
+//! effect frame to pad 0, which addresses all three pads, with 10 pulses.
+//! The activation frame goes out first, as for colours.
 
 use std::io;
 
@@ -27,6 +33,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x0E6F;
@@ -40,6 +47,14 @@ const REPORT_ID: u8 = 0x55;
 
 const ACTIVATE_COMMAND: u8 = 0xB0;
 const DIRECT_COMMAND: u8 = 0xC0;
+const FLASH_COMMAND: u8 = 0xC3;
+const FADE_COMMAND: u8 = 0xC2;
+
+/// OpenRGB's speed range.
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0xFF;
+/// Pulses an effect frame asks for.
+const PULSES: u8 = 10;
 
 /// "(c) LEGO 2014", the key the base wants for activation.
 const ACTIVATION_KEY: &[u8; 13] = b"(c) LEGO 2014";
@@ -73,6 +88,58 @@ fn direct_packet(pad: u8, color: Rgb) -> [u8; PACKET_LENGTH] {
     packet[8] = color.b;
     packet[9] = checksum(&packet[1..9]);
     packet
+}
+
+/// OpenRGB `SetMode`: a Flash or Fade frame for `pad` (0 = all pads).
+/// Other commands give a frame without parameters, as OpenRGB's does.
+fn effect_packet(command: u8, pad: u8, speed: u8, color: Rgb) -> [u8; PACKET_LENGTH] {
+    let mut packet = [0u8; PACKET_LENGTH];
+    packet[1] = REPORT_ID;
+    packet[3] = command;
+    packet[5] = pad;
+
+    match command {
+        FLASH_COMMAND => {
+            packet[2] = 0x09; // command length
+            packet[4] = 0x1F; // constant value
+            packet[6] = speed; // light on length
+            packet[7] = speed; // light off length
+            packet[8] = PULSES;
+            packet[9] = color.r;
+            packet[10] = color.g;
+            packet[11] = color.b;
+            packet[12] = checksum(&packet[1..12]);
+        }
+        FADE_COMMAND => {
+            packet[2] = 0x08; // command length
+            packet[4] = 0x0F; // constant value
+            packet[6] = speed; // light on length
+            packet[7] = PULSES;
+            packet[8] = color.r;
+            packet[9] = color.g;
+            packet[10] = color.b;
+            packet[11] = checksum(&packet[1..11]);
+        }
+        _ => {}
+    }
+
+    packet
+}
+
+/// The mode list of `RGBController_LegoDimensionsToypadBase`.
+fn toypad_modes() -> Vec<ModeInfo> {
+    let effect = |name: &str, command: u8| {
+        ModeInfo::new(name, command as u32)
+            .with_speed(SPEED_MIN, SPEED_MAX, SPEED_MAX / 2)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+    };
+
+    vec![
+        // OpenRGB leaves the value at 0
+        ModeInfo::new("Direct", 0).with_per_led_colors(),
+        effect("Flash", FLASH_COMMAND),
+        effect("Fade", FADE_COMMAND),
+    ]
 }
 
 fn checksum(bytes: &[u8]) -> u8 {
@@ -206,6 +273,43 @@ impl<S: Sink + Send> Device for Toypad<S> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        toypad_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = toypad_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{NAME} has no mode {index}")))?;
+
+        if settings.color_mode != ColorMode::ModeSpecific {
+            // Direct: DeviceUpdateMode() sends nothing, the colours follow
+            return self.set_colors(colors);
+        }
+
+        let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+        let packet = effect_packet(
+            mode.value as u8,
+            0,
+            settings.speed.min(SPEED_MAX) as u8,
+            color,
+        );
+        let context = |err| Error::io(format!("{NAME}: cannot write a packet"), err);
+
+        if !self.active {
+            self.sink.write(&activate_packet()).map_err(context)?;
+            self.active = true;
+        }
+
+        self.sink.write(&packet).map_err(context)
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +389,119 @@ mod tests {
         assert_eq!(&writes[3][5..9], [3, 7, 8, 9]);
         assert_eq!(writes[4][3], DIRECT_COMMAND);
         assert!(writes.iter().all(|packet| packet.len() == 32));
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let mut fresh = toypad();
+        fresh.set_colors(&colors).unwrap();
+
+        let direct: Vec<Vec<u8>> = (0..3)
+            .map(|pad| direct_packet(pad + 1, colors[usize::from(pad)]).to_vec())
+            .collect();
+        // A fresh instance activates the base first, then sets every pad
+        assert_eq!(fresh.sink.0[0], activate_packet().to_vec());
+        assert_eq!(fresh.sink.0[1..], direct[..]);
+
+        for name in ["Flash", "Fade"] {
+            let mut toypad = toypad();
+            let modes = toypad.modes();
+            let index = crate::mode::find_mode(&modes, name).unwrap();
+            let settings = modes[index].defaults.clone();
+
+            toypad.set_mode(index, &settings, &[Rgb::WHITE; 3]).unwrap();
+            // The effect frame goes to pad 0, all pads, after the activation
+            assert_eq!(toypad.sink.0.len(), 2, "{name}");
+            assert_eq!(toypad.sink.0[1][5], 0, "{name}");
+
+            // The base is active already; the Direct frames of the three
+            // pads replace the effect
+            toypad.sink.0.clear();
+            toypad.set_colors(&colors).unwrap();
+            assert_eq!(toypad.sink.0, direct, "after {name}");
+        }
+    }
+
+    #[test]
+    fn lists_direct_flash_and_fade() {
+        let modes = toypad_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(listed, [("Direct", 0), ("Flash", 0xC3), ("Fade", 0xC2)]);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            (
+                modes[1].speed_min,
+                modes[1].speed_max,
+                modes[1].defaults.speed
+            ),
+            (0, 255, 127)
+        );
+        assert_eq!((modes[2].colors_min, modes[2].colors_max), (1, 1));
+    }
+
+    #[test]
+    fn flash_and_fade_frames_match_openrgb() {
+        let flash = effect_packet(FLASH_COMMAND, 0, 0x20, Rgb::new(1, 2, 3));
+        assert_eq!(
+            &flash[..13],
+            [0x00, 0x55, 0x09, 0xC3, 0x1F, 0x00, 0x20, 0x20, 10, 1, 2, 3, 0x90]
+        );
+        assert!(flash[13..].iter().all(|&byte| byte == 0));
+
+        let fade = effect_packet(FADE_COMMAND, 0, 0x30, Rgb::new(4, 5, 6));
+        assert_eq!(
+            &fade[..12],
+            [0x00, 0x55, 0x08, 0xC2, 0x0F, 0x00, 0x30, 10, 4, 5, 6, 0x77]
+        );
+        assert!(fade[12..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn effects_activate_the_base_then_send_one_frame() {
+        let mut toypad = toypad();
+        let modes = toypad_modes();
+        let mut settings = modes[1].defaults.clone();
+        settings.speed = 0x20;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        toypad.set_mode(1, &settings, &[Rgb::WHITE; 3]).unwrap();
+
+        let mut settings = modes[2].defaults.clone();
+        settings.speed = 0x30;
+        settings.colors = vec![Rgb::new(4, 5, 6)];
+        toypad.set_mode(2, &settings, &[Rgb::WHITE; 3]).unwrap();
+
+        let writes = &toypad.sink.0;
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0][3], ACTIVATE_COMMAND);
+        assert_eq!(
+            writes[1],
+            effect_packet(FLASH_COMMAND, 0, 0x20, Rgb::new(1, 2, 3))
+        );
+        assert_eq!(
+            writes[2],
+            effect_packet(FADE_COMMAND, 0, 0x30, Rgb::new(4, 5, 6))
+        );
+    }
+
+    #[test]
+    fn direct_mode_sets_the_pads() {
+        let mut toypad = toypad();
+        let modes = toypad_modes();
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        toypad.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        let writes = &toypad.sink.0;
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[1], direct_packet(1, colors[0]));
+        assert_eq!(writes[3], direct_packet(3, colors[2]));
+        assert!(toypad.set_mode(3, &modes[0].defaults, &colors).is_err());
     }
 
     #[test]

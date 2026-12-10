@@ -4,7 +4,7 @@
 //! Ported from OpenRGB's `AlienwareController` (GPL-2.0-or-later,
 //! https://gitlab.com/CalcProgrammer1/OpenRGB): the report protocol, the
 //! platform tables (zone counts, zone names and hardware zone ids) and the
-//! Static mode.
+//! lighting modes.
 //!
 //! Detection (OpenRGB `REGISTER_HID_DETECTOR`, any interface and usage of
 //! the two product ids): the hidraw node is opened and two status queries
@@ -24,6 +24,21 @@
 //! commands that save an animation to the controller (finish and save,
 //! default and startup animation, remove, erase flash) are never sent.
 //!
+//! Lighting modes (OpenRGB `RGBController_Alienware`): Static, Flashing,
+//! Morph, Spectrum Cycle, Rainbow Wave and Breathing, in OpenRGB's order.
+//! OpenRGB has no Direct mode for this controller, so Static is the colour
+//! path. [`Device::set_mode`] ports `DeviceUpdateMode` followed by
+//! `AlienwareController::UpdateController`: the same one-off animation in
+//! the non-saved slot as above, with the actions OpenRGB builds for the mode
+//! (Spectrum Cycle, Rainbow Wave and Breathing are chains of Morph actions;
+//! at most three actions fit in one report), then the dim level, which is
+//! the mode's brightness (0 is full, 100 the dimmest). OpenRGB's
+//! `MODE_FLAG_MANUAL_SAVE` on these modes is dropped: its save path (finish
+//! and save, default and startup animation) is never ported. OpenRGB's
+//! `RGBColor` stores red in the low byte, and so do the literals of its
+//! Morph defaults and rainbow table; they are decoded the same way here, so
+//! the bytes on the wire are OpenRGB's.
+//!
 //! OpenRGB pauses 60 ms after every report. It also intends to wait one
 //! second after "finish and play", but compares the wrong byte of the
 //! packet, so in practice it waits 60 ms there as well; this port does the
@@ -40,6 +55,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x187C;
@@ -71,8 +87,8 @@ const ANIM_FINISH_PLAY: u16 = 0x0003;
 /// The non-saved animation slot.
 const ANIM_SLOT_KEYBOARD: u16 = 0xFFFF;
 
-/// The "colour" action: a fixed colour.
-const MODE_COLOR: u8 = 0x00;
+/// The "colour" action: a fixed colour. Also the value of the Static mode.
+const MODE_COLOR: u32 = 0x00;
 /// Duration and tempo of the colour action (OpenRGB: 2000 ms from AWCC
 /// traces, `ALIENWARE_TEMPO_MAX`).
 const COLOR_DURATION: u16 = 0x07D0;
@@ -80,6 +96,40 @@ const TEMPO_MAX: u16 = 0x00FA;
 
 /// Dim percentage: 0 is full brightness.
 const DIM_NONE: u8 = 0;
+
+// OpenRGB `ALIENWARE_MODE_*`: the action codes and the mode values
+const MODE_PULSE: u32 = 0x01;
+const MODE_MORPH: u32 = 0x02;
+const MODE_SPECTRUM: u32 = 0x03;
+const MODE_RAINBOW: u32 = 0x04;
+const MODE_BREATHING: u32 = 0x05;
+
+/// Tempo of the Spectrum Cycle and Rainbow Wave modes
+/// (`ALIENWARE_TEMPO_SPECTRUM`) and their action period
+/// (`ALIENWARE_DURATION_SPECTRUM`).
+const TEMPO_SPECTRUM: u32 = 0x000F;
+const DURATION_SPECTRUM: u16 = 0x01AC;
+
+/// Most actions that fit in one report.
+const MAX_ACTIONS_PER_REPORT: usize = 3;
+
+/// OpenRGB `RGBColor` literals (red in the low byte): the Morph defaults and
+/// the rainbow table.
+const MORPH_DEFAULTS: [u32; 2] = [0x0000FF, 0xFF0000];
+const RAINBOW_COLORS: [[u32; 7]; 4] = [
+    [
+        0xFF0000, 0xFFA500, 0xFFFF00, 0x008000, 0x00BFFF, 0x0000FF, 0x800080,
+    ],
+    [
+        0x800080, 0xFF0000, 0xFFA500, 0xFFFF00, 0x008000, 0x00BFFF, 0x0000FF,
+    ],
+    [
+        0x0000FF, 0x800080, 0xFF0000, 0xFFA500, 0xFFFF00, 0x008000, 0x00BFFF,
+    ],
+    [
+        0x00BFFF, 0x0000FF, 0x800080, 0xFF0000, 0xFFA500, 0xFFFF00, 0x008000,
+    ],
+];
 
 const REPORT_DELAY: Duration = Duration::from_millis(60);
 
@@ -294,16 +344,51 @@ fn dim_requests(percent: u8, zones: &[u8]) -> Vec<Report> {
     zone_list_requests(COMMAND_DIM, percent, zones)
 }
 
+/// One entry of an `ADD_ACTION` report (OpenRGB `ModeAction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Action {
+    mode: u8,
+    duration: u16,
+    tempo: u16,
+    color: Rgb,
+}
+
 /// OpenRGB `ModeAction` with one colour action.
+fn color_action(color: Rgb) -> Action {
+    Action {
+        mode: MODE_COLOR as u8,
+        duration: COLOR_DURATION,
+        tempo: TEMPO_MAX,
+        color,
+    }
+}
+
+/// OpenRGB `MultiModeAction`: reports of up to three actions, eight bytes
+/// each from byte 3 on.
+fn action_requests(actions: &[Action]) -> Vec<Report> {
+    actions
+        .chunks(MAX_ACTIONS_PER_REPORT)
+        .map(|chunk| {
+            let mut request = empty_report(COMMAND_ADD_ACTION);
+
+            for (index, action) in chunk.iter().enumerate() {
+                let at = 3 + 8 * index;
+                request[at] = action.mode;
+                request[at + 1..at + 3].copy_from_slice(&action.duration.to_be_bytes());
+                request[at + 3..at + 5].copy_from_slice(&action.tempo.to_be_bytes());
+                request[at + 5] = action.color.r;
+                request[at + 6] = action.color.g;
+                request[at + 7] = action.color.b;
+            }
+
+            request
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn color_action_request(color: Rgb) -> Report {
-    let mut request = empty_report(COMMAND_ADD_ACTION);
-    request[3] = MODE_COLOR;
-    request[4..6].copy_from_slice(&COLOR_DURATION.to_be_bytes());
-    request[6..8].copy_from_slice(&TEMPO_MAX.to_be_bytes());
-    request[8] = color.r;
-    request[9] = color.g;
-    request[10] = color.b;
-    request
+    action_requests(&[color_action(color)])[0]
 }
 
 /// Sends requests that the controller must accept.
@@ -322,18 +407,24 @@ fn send_accepted(link: &mut dyn Link, requests: &[Report], what: &str) -> Result
     Ok(())
 }
 
-/// The Static mode of OpenRGB's `UpdateMode` followed by `UpdateDim`: one
-/// colour per zone, in zone order, then full brightness for every zone.
-fn write_zones(link: &mut dyn Link, hardware_ids: &[u8], colors: &[Rgb]) -> Result<(), Error> {
+/// OpenRGB `UpdateMode` followed by `UpdateDim`: a new animation in the
+/// non-saved slot, per zone (in zone order) "select zone" and the zone's
+/// actions, "finish and play", then the dim level for every zone.
+fn write_animation(
+    link: &mut dyn Link,
+    hardware_ids: &[u8],
+    zone_actions: &[Vec<Action>],
+    dim: u8,
+) -> Result<(), Error> {
     let io_error = |err| Error::io("sending the animation command", err);
 
     if !user_animation(link, ANIM_NEW, ANIM_SLOT_KEYBOARD, 0).map_err(io_error)? {
         return Err(Error::protocol("the controller refused a new animation"));
     }
 
-    for (&hardware_id, &color) in hardware_ids.iter().zip(colors) {
+    for (&hardware_id, actions) in hardware_ids.iter().zip(zone_actions) {
         send_accepted(link, &select_zone_requests(&[hardware_id]), "select zone")?;
-        send_accepted(link, &[color_action_request(color)], "colour action")?;
+        send_accepted(link, &action_requests(actions), "colour action")?;
     }
 
     if !user_animation(link, ANIM_FINISH_PLAY, ANIM_SLOT_KEYBOARD, 0).map_err(io_error)? {
@@ -342,7 +433,161 @@ fn write_zones(link: &mut dyn Link, hardware_ids: &[u8], colors: &[Rgb]) -> Resu
         ));
     }
 
-    send_accepted(link, &dim_requests(DIM_NONE, hardware_ids), "dim")
+    send_accepted(link, &dim_requests(dim, hardware_ids), "dim")
+}
+
+/// The Static mode at full brightness: one colour per zone, in zone order.
+fn write_zones(link: &mut dyn Link, hardware_ids: &[u8], colors: &[Rgb]) -> Result<(), Error> {
+    let zone_actions: Vec<Vec<Action>> = colors
+        .iter()
+        .map(|&color| vec![color_action(color)])
+        .collect();
+
+    write_animation(link, hardware_ids, &zone_actions, DIM_NONE)
+}
+
+/// An OpenRGB `RGBColor` literal as the colour it sends (red is the low
+/// byte).
+const fn openrgb_color(value: u32) -> Rgb {
+    Rgb::new(value as u8, (value >> 8) as u8, (value >> 16) as u8)
+}
+
+/// The mode list of `AlienwareController` with `zone_count` zones
+/// (OpenRGB `RGBController_Alienware`, without its `MODE_FLAG_MANUAL_SAVE`).
+fn mode_list(zone_count: usize) -> Vec<ModeInfo> {
+    let tempo_slowest = u32::from(TEMPO_MAX);
+    let morph_defaults = MORPH_DEFAULTS.map(openrgb_color);
+
+    vec![
+        ModeInfo::new("Static", MODE_COLOR)
+            .with_per_led_colors()
+            .with_brightness(100, 0, 0),
+        ModeInfo::new("Flashing", MODE_PULSE)
+            .with_speed(tempo_slowest, 50, 150)
+            .with_per_led_colors()
+            .with_brightness(100, 0, 0),
+        ModeInfo::new("Morph", MODE_MORPH)
+            .with_speed(tempo_slowest, 20, 100)
+            .with_mode_colors(2, 2 * zone_count, &morph_defaults)
+            .with_brightness(100, 0, 0),
+        ModeInfo::new("Spectrum Cycle", MODE_SPECTRUM)
+            .with_speed(tempo_slowest, TEMPO_SPECTRUM, 40)
+            .with_brightness(100, 0, 0),
+        ModeInfo::new("Rainbow Wave", MODE_RAINBOW)
+            .with_speed(tempo_slowest, TEMPO_SPECTRUM, 40)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right)
+            .with_brightness(100, 0, 0),
+        ModeInfo::new("Breathing", MODE_BREATHING)
+            .with_speed(tempo_slowest, 50, 150)
+            .with_per_led_colors()
+            .with_brightness(100, 0, 0),
+    ]
+}
+
+/// The period of the timed modes: ten times the tempo, at least `floor`
+/// (`std::max<uint16_t>(floor, (uint16_t)(speed * 10))`).
+fn period(speed: u32, floor: u16) -> u16 {
+    floor.max(speed.wrapping_mul(10) as u16)
+}
+
+/// The actions OpenRGB's `DeviceUpdateMode` and `UpdateMode` build for one
+/// zone: `color` is the zone's per-LED colour.
+fn zone_actions(
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    zone: usize,
+    color: Rgb,
+) -> Result<Vec<Action>, Error> {
+    let tempo = settings.speed as u16;
+    let morph = |period: u16, color: Rgb| Action {
+        mode: MODE_MORPH as u8,
+        duration: period,
+        tempo,
+        color,
+    };
+
+    Ok(match mode.value {
+        MODE_COLOR => vec![color_action(color)],
+        MODE_PULSE => vec![Action {
+            mode: MODE_PULSE as u8,
+            duration: period(settings.speed, 500),
+            tempo,
+            color,
+        }],
+        MODE_MORPH => {
+            let defaults = MORPH_DEFAULTS.map(openrgb_color);
+            let own = &settings.colors;
+            let mut first = own.first().copied().unwrap_or(defaults[0]);
+            let mut second = own.get(1).copied().unwrap_or(defaults[1]);
+
+            if own.len() >= (zone + 1) * 2 {
+                first = own[zone * 2];
+                second = own[zone * 2 + 1];
+            }
+
+            let period = period(settings.speed, 400);
+            vec![morph(period, first), morph(period, second)]
+        }
+        MODE_SPECTRUM => RAINBOW_COLORS[0]
+            .iter()
+            .map(|&value| morph(DURATION_SPECTRUM, openrgb_color(value)))
+            .collect(),
+        MODE_RAINBOW => {
+            let row = if settings.direction == Direction::Left {
+                4 - 1 - (zone % 4)
+            } else {
+                zone % 4
+            };
+
+            RAINBOW_COLORS[row]
+                .iter()
+                .map(|&value| morph(DURATION_SPECTRUM, openrgb_color(value)))
+                .collect()
+        }
+        MODE_BREATHING => {
+            let period = period(settings.speed, 500);
+            vec![morph(period, color), morph(period, Rgb::BLACK)]
+        }
+        other => {
+            return Err(Error::unsupported(format!(
+                "the controller has no mode with value {other}"
+            )))
+        }
+    })
+}
+
+/// OpenRGB `DeviceUpdateMode`: every zone's actions, then the dim level.
+fn write_mode(
+    link: &mut dyn Link,
+    hardware_ids: &[u8],
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Result<(), Error> {
+    let per_led = mode.has(ModeFlags::PER_LED_COLOR);
+
+    if per_led && colors.len() != hardware_ids.len() {
+        return Err(Error::protocol(format!(
+            "the {} mode takes {} colours, got {}",
+            mode.name,
+            hardware_ids.len(),
+            colors.len()
+        )));
+    }
+
+    let zone_actions = (0..hardware_ids.len())
+        .map(|zone| {
+            let color = if per_led && settings.color_mode == ColorMode::PerLed {
+                colors[zone]
+            } else {
+                Rgb::BLACK
+            };
+
+            zone_actions(mode, settings, zone, color)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    write_animation(link, hardware_ids, &zone_actions, settings.brightness as u8)
 }
 
 /// Reads the configuration and firmware reports. A node that answers with
@@ -530,11 +775,30 @@ impl<L: Link + Send> Device for AlienwareLeds<L> {
 
         write_zones(&mut self.link, &self.hardware_ids, colors)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(self.info.zones.len())
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        write_mode(&mut self.link, &self.hardware_ids, &mode, settings, colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use crate::openrgb;
     use std::collections::VecDeque;
 
@@ -855,6 +1119,423 @@ mod tests {
         assert!(device.set_colors(&[Rgb::WHITE; 3]).is_err());
         assert!(device.link.sent.is_empty());
         device.set_colors(&[Rgb::WHITE; 4]).unwrap();
+        assert!(!device.link.sent.is_empty());
+    }
+
+    fn leds_with(platform: u16, zones: u8) -> AlienwareLeds<Fake> {
+        let layout =
+            Layout::from_reports(&config_report(platform, zones), &firmware_report(1, 0, 0));
+
+        AlienwareLeds {
+            info: DeviceInfo {
+                id: "hid:187c:0550:test".to_string(),
+                name: NAME.to_string(),
+                vendor: VENDOR.to_string(),
+                kind: DeviceKind::Keyboard,
+                location: String::new(),
+                driver: "alienware".to_string(),
+                zones: layout
+                    .names
+                    .iter()
+                    .map(|name| ZoneInfo::fixed(name.as_str(), 1))
+                    .collect(),
+            },
+            hardware_ids: layout.ids,
+            link: Fake::default(),
+        }
+    }
+
+    /// Runs the mode called `name` with its initial settings, after
+    /// `adjust` has changed them.
+    fn run_mode(
+        device: &mut AlienwareLeds<Fake>,
+        name: &str,
+        colors: &[Rgb],
+        adjust: impl FnOnce(&mut ModeSettings),
+    ) {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        let mut settings = modes[index].defaults.clone();
+        adjust(&mut settings);
+
+        device.link.sent.clear();
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    /// The reports of a run without the start, the zone selections, the
+    /// finish and the dim: the action reports.
+    fn action_reports(fake: &Fake) -> Vec<&Report> {
+        fake.sent
+            .iter()
+            .filter(|report| report[2] == COMMAND_ADD_ACTION)
+            .collect()
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for (platform, zones) in [(0x0E07, 4), (0x0A01, 16), (0x1234, 1), (0x1234, 25)] {
+            let device = leds_with(platform, zones);
+            let modes = device.modes();
+
+            assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+            assert_eq!(modes.len(), 6);
+        }
+    }
+
+    #[test]
+    fn modes_match_openrgb() {
+        let modes = leds_with(0x0E07, 4).modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Flashing",
+                "Morph",
+                "Spectrum Cycle",
+                "Rainbow Wave",
+                "Breathing"
+            ]
+        );
+        assert_eq!(
+            modes.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5]
+        );
+
+        // Every mode has brightness, 100 (dimmest) to 0, initially 0
+        assert!(modes.iter().all(|mode| {
+            mode.has_brightness()
+                && (mode.brightness_min, mode.brightness_max) == (100, 0)
+                && mode.defaults.brightness == 0
+                && !mode.saves_automatically()
+                && !mode.requires_entire_device()
+        }));
+
+        let statik = &modes[0];
+        assert!(!statik.has_speed());
+        assert_eq!(statik.color_modes(), [ColorMode::PerLed]);
+
+        let flashing = &modes[1];
+        assert_eq!(
+            (
+                flashing.speed_min,
+                flashing.speed_max,
+                flashing.defaults.speed
+            ),
+            (250, 50, 150)
+        );
+        assert_eq!(flashing.color_modes(), [ColorMode::PerLed]);
+
+        let morph = &modes[2];
+        assert_eq!(
+            (morph.speed_min, morph.speed_max, morph.defaults.speed),
+            (250, 20, 100)
+        );
+        assert_eq!((morph.colors_min, morph.colors_max), (2, 8));
+        assert_eq!(morph.color_modes(), [ColorMode::ModeSpecific]);
+        // OpenRGB 0x0000FF and 0xFF0000, red in the low byte
+        assert_eq!(
+            morph.defaults.colors,
+            [Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)]
+        );
+        assert_eq!(leds_with(0x0A01, 16).modes()[2].colors_max, 32);
+
+        for index in [3, 4] {
+            let mode = &modes[index];
+            assert_eq!(
+                (mode.speed_min, mode.speed_max, mode.defaults.speed),
+                (250, 15, 40)
+            );
+            assert_eq!(mode.color_modes(), [ColorMode::None]);
+        }
+        assert!(modes[3].directions().is_empty());
+        assert_eq!(modes[4].directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(modes[4].defaults.direction, Direction::Right);
+
+        assert_eq!(modes[5].color_modes(), [ColorMode::PerLed]);
+        assert_eq!(modes[5].defaults.speed, 150);
+    }
+
+    #[test]
+    fn static_mode_is_the_colour_path_with_a_dim_level() {
+        let mut device = leds_with(0x0E07, 4);
+        let colors = [
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+            Rgb::new(10, 11, 12),
+        ];
+
+        run_mode(&mut device, "Static", &colors, |settings| {
+            settings.brightness = 40;
+        });
+        let with_dim = device.link.sent.clone();
+
+        device.link.sent.clear();
+        device.set_colors(&colors).unwrap();
+        let plain = device.link.sent.clone();
+
+        assert_eq!(with_dim.len(), plain.len());
+        let last = with_dim.len() - 1;
+        assert_eq!(&with_dim[..last], &plain[..last]);
+        assert_eq!(
+            &with_dim[last][..10],
+            [0, 3, 0x26, 40, 0, 4, 0x10, 0x11, 0x12, 0x13]
+        );
+        assert_eq!(plain[last][3], 0);
+    }
+
+    #[test]
+    fn flashing_sequence() {
+        let mut device = leds_with(0x0C01, 4);
+        let colors = [Rgb::new(9, 8, 7), Rgb::BLACK, Rgb::WHITE, Rgb::new(1, 1, 1)];
+
+        run_mode(&mut device, "Flashing", &colors, |settings| {
+            settings.speed = 100;
+            settings.brightness = 25;
+        });
+
+        let sent = &device.link.sent;
+        // New animation, 4 x (select, action), finish, dim
+        assert_eq!(sent.len(), 11);
+        assert_eq!(&sent[0][..9], [0, 3, 0x21, 0, 1, 0xFF, 0xFF, 0, 0]);
+        assert_eq!(&sent[1][..7], [0, 3, 0x23, 1, 0, 1, 0x00]);
+        // Mode 1, period 1000 (0x03E8), tempo 100, colour of zone 0
+        assert_eq!(
+            &sent[2][..12],
+            [0, 3, 0x24, 1, 0x03, 0xE8, 0x00, 100, 9, 8, 7, 0]
+        );
+        assert_eq!(&sent[3][..7], [0, 3, 0x23, 1, 0, 1, 0x01]);
+        assert_eq!(&sent[4][8..11], [0, 0, 0]);
+        assert_eq!(&sent[6][8..11], [255, 255, 255]);
+        assert_eq!(&sent[9][..9], [0, 3, 0x21, 0, 3, 0xFF, 0xFF, 0, 0]);
+        assert_eq!(&sent[10][..10], [0, 3, 0x26, 25, 0, 4, 0, 1, 2, 3]);
+
+        // A fast flash keeps the 500 ms floor of the period
+        run_mode(&mut device, "Flashing", &colors, |settings| {
+            settings.speed = 50;
+        });
+        assert_eq!(&device.link.sent[2][4..6], [0x01, 0xF4]);
+    }
+
+    #[test]
+    fn morph_uses_one_colour_pair_or_one_per_zone() {
+        let colors = [Rgb::BLACK; 2];
+        let mut device = leds_with(0x1234, 2);
+
+        // The defaults for every zone: period max(400, 100 * 10) = 1000
+        run_mode(&mut device, "Morph", &colors, |_| {});
+        let reports = action_reports(&device.link);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(
+            &reports[0][..19],
+            [
+                0, 3, 0x24, 2, 0x03, 0xE8, 0x00, 100, 255, 0, 0, // red
+                2, 0x03, 0xE8, 0x00, 100, 0, 0, 255, // blue
+            ]
+        );
+        assert_eq!(reports[0][19], 0);
+        assert_eq!(reports[0][..], reports[1][..]);
+
+        // Two colours per zone when there are enough
+        let own = [
+            Rgb::new(1, 1, 1),
+            Rgb::new(2, 2, 2),
+            Rgb::new(3, 3, 3),
+            Rgb::new(4, 4, 4),
+        ];
+        run_mode(&mut device, "Morph", &colors, |settings| {
+            settings.colors = own.to_vec();
+            settings.speed = 20; // period 400, the floor
+        });
+        let reports = action_reports(&device.link);
+        assert_eq!(&reports[0][3..11], [2, 0x01, 0x90, 0x00, 20, 1, 1, 1]);
+        assert_eq!(&reports[0][11..19], [2, 0x01, 0x90, 0x00, 20, 2, 2, 2]);
+        assert_eq!(&reports[1][8..11], [3, 3, 3]);
+        assert_eq!(&reports[1][16..19], [4, 4, 4]);
+
+        // Three colours: zone 0 gets the first pair, zone 1 falls back to
+        // the first two colours
+        run_mode(&mut device, "Morph", &colors, |settings| {
+            settings.colors = own[..3].to_vec();
+        });
+        let reports = action_reports(&device.link);
+        assert_eq!(reports[0][..], reports[1][..]);
+        assert_eq!(&reports[0][8..11], [1, 1, 1]);
+    }
+
+    #[test]
+    fn spectrum_cycle_chains_seven_morph_actions() {
+        let mut device = leds_with(0x1234, 1);
+
+        run_mode(&mut device, "Spectrum Cycle", &[Rgb::WHITE], |settings| {
+            settings.speed = 15;
+            settings.brightness = 100;
+        });
+
+        let reports = action_reports(&device.link);
+        assert_eq!(reports.len(), 3);
+        // 3 + 3 + 1 actions, period 0x01AC, tempo 15
+        assert_eq!(
+            &reports[0][3..19],
+            [
+                2, 0x01, 0xAC, 0x00, 15, 0x00, 0x00, 0xFF, // 0xFF0000: blue
+                2, 0x01, 0xAC, 0x00, 15, 0x00, 0xA5, 0xFF, // 0xFFA500
+            ]
+        );
+        assert_eq!(
+            &reports[0][19..27],
+            [2, 0x01, 0xAC, 0x00, 15, 0x00, 0xFF, 0xFF]
+        );
+        // 0x008000, 0x00BFFF, 0x0000FF
+        assert_eq!(
+            &reports[1][3..11],
+            [2, 0x01, 0xAC, 0x00, 15, 0x00, 0x80, 0x00]
+        );
+        assert_eq!(
+            &reports[1][11..19],
+            [2, 0x01, 0xAC, 0x00, 15, 0xFF, 0xBF, 0x00]
+        );
+        assert_eq!(
+            &reports[1][19..27],
+            [2, 0x01, 0xAC, 0x00, 15, 0xFF, 0x00, 0x00]
+        );
+        // The seventh: 0x800080
+        assert_eq!(
+            &reports[2][3..11],
+            [2, 0x01, 0xAC, 0x00, 15, 0x80, 0x00, 0x80]
+        );
+        assert!(reports[2][11..].iter().all(|&byte| byte == 0));
+
+        let dim = device.link.sent.last().unwrap();
+        assert_eq!(&dim[..4], [0, 3, 0x26, 100]);
+    }
+
+    #[test]
+    fn rainbow_wave_rotates_per_zone_and_direction() {
+        let mut device = leds_with(0x0E07, 4);
+        let colors = [Rgb::BLACK; 4];
+
+        run_mode(&mut device, "Rainbow Wave", &colors, |_| {});
+        let right = action_reports(&device.link)
+            .iter()
+            .map(|report| report[8..11].to_vec())
+            .collect::<Vec<_>>();
+        // First colour of rows 0..3 (red low byte decoded): 0xFF0000,
+        // 0x800080, 0x0000FF, 0x00BFFF
+        assert_eq!(right.len(), 12);
+        assert_eq!(right[0], [0x00, 0x00, 0xFF]);
+        assert_eq!(right[3], [0x80, 0x00, 0x80]);
+        assert_eq!(right[6], [0xFF, 0x00, 0x00]);
+        assert_eq!(right[9], [0xFF, 0xBF, 0x00]);
+
+        run_mode(&mut device, "Rainbow Wave", &colors, |settings| {
+            settings.direction = Direction::Left;
+        });
+        let left = action_reports(&device.link)
+            .iter()
+            .map(|report| report[8..11].to_vec())
+            .collect::<Vec<_>>();
+        // Zone 0 uses row 3, zone 3 row 0
+        assert_eq!(left[0], right[9]);
+        assert_eq!(left[9], right[0]);
+        assert_eq!(left[3], right[6]);
+    }
+
+    #[test]
+    fn breathing_morphs_between_the_colour_and_black() {
+        let mut device = leds_with(0x1234, 1);
+
+        run_mode(&mut device, "Breathing", &[Rgb::new(5, 6, 7)], |settings| {
+            settings.speed = 250;
+        });
+
+        let reports = action_reports(&device.link);
+        assert_eq!(reports.len(), 1);
+        // Period 2500 (0x09C4), tempo 250, mode 2 twice
+        assert_eq!(
+            &reports[0][..19],
+            [
+                0, 3, 0x24, 2, 0x09, 0xC4, 0x00, 250, 5, 6, 7, //
+                2, 0x09, 0xC4, 0x00, 250, 0, 0, 0
+            ]
+        );
+    }
+
+    #[test]
+    fn modes_never_send_save_or_flash_commands() {
+        let mut device = leds_with(0x0A01, 16);
+        let colors = vec![Rgb::new(3, 2, 1); 16];
+
+        for index in 0..device.modes().len() {
+            let settings = device.modes()[index].defaults.clone();
+            device.link.sent.clear();
+            device.set_mode(index, &settings, &colors).unwrap();
+
+            for report in &device.link.sent {
+                assert!(
+                    [
+                        COMMAND_USER_ANIM,
+                        COMMAND_SELECT_ZONES,
+                        COMMAND_ADD_ACTION,
+                        COMMAND_DIM
+                    ]
+                    .contains(&report[2]),
+                    "unexpected command {:#04x}",
+                    report[2]
+                );
+
+                if report[2] == COMMAND_USER_ANIM {
+                    assert!([0x01, 0x03].contains(&report[4]));
+                    assert_eq!(&report[5..7], [0xFF, 0xFF]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+            Rgb::new(10, 11, 12),
+        ];
+        let mut fresh = leds_with(0x0E07, 4);
+        fresh.set_colors(&colors).unwrap();
+        assert!(!fresh.link.sent.is_empty());
+
+        for name in [
+            "Flashing",
+            "Morph",
+            "Spectrum Cycle",
+            "Rainbow Wave",
+            "Breathing",
+        ] {
+            let mut device = leds_with(0x0E07, 4);
+            run_mode(&mut device, name, &colors, |_| {});
+
+            device.link.sent.clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(device.link.sent, fresh.link.sent, "after {name}");
+        }
+    }
+
+    #[test]
+    fn set_mode_rejects_bad_input() {
+        let mut device = leds_with(0x0E07, 4);
+        let settings = device.modes()[0].defaults.clone();
+
+        assert!(device.set_mode(6, &settings, &[Rgb::WHITE; 4]).is_err());
+        // A per-LED mode needs one colour per zone
+        assert!(device.set_mode(0, &settings, &[Rgb::WHITE; 3]).is_err());
+        assert!(device.link.sent.is_empty());
+
+        // Modes without per-LED colours do not look at them
+        let rainbow = device.modes()[4].defaults.clone();
+        device.set_mode(4, &rainbow, &[]).unwrap();
         assert!(!device.link.sent.is_empty());
     }
 

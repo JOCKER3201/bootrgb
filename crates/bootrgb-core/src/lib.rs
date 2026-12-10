@@ -14,6 +14,7 @@ pub mod error;
 pub mod hid;
 pub mod id;
 pub mod json;
+pub mod mode;
 pub mod nvme;
 pub mod openrgb;
 pub mod pci;
@@ -31,6 +32,7 @@ pub use config::{Config, DeviceConfig};
 pub use detect::{DetectContext, Driver};
 pub use device::{Device, DeviceInfo, DeviceKind, DeviceOption, OptionChoice, Rgb, ZoneInfo};
 pub use error::Error;
+pub use mode::{ColorMode, Direction, ModeChoice, ModeFlags, ModeInfo, ModeSettings};
 
 /// Enumerates the system and runs every driver `config` does not disable,
 /// handing the drivers the configured endpoints and settings. With

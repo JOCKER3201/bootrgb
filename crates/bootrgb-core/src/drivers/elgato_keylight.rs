@@ -35,6 +35,14 @@
 //! black switches the light off (`"on": 0`). The request is exactly
 //! `Content-Length` bytes long, with a `Host` header (OpenRGB appends
 //! padding bytes and omits it). The response status must be 2xx.
+//!
+//! Lighting modes: OpenRGB's controller has the single mode "Static" (value
+//! 0) and an empty `DeviceUpdateMode()`, so [`Device::modes`] lists just
+//! that one and selecting it sends the colour like [`Device::set_colors`].
+//! OpenRGB flags the mode `MODE_FLAG_HAS_MODE_SPECIFIC_COLOR` but starts it
+//! in `MODE_COLORS_PER_LED` with `colors_min = colors_max = 0`; the mode
+//! has no colours of its own and takes the light's colour, so it is listed
+//! with the per-LED colour flag instead (consistent, nothing to edit).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -45,6 +53,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DEFAULT_PORT: u16 = 9123;
@@ -388,6 +397,27 @@ impl Device for KeyLight {
 
         send(&self.endpoint, &request_body(setting_for(*color)))
     }
+
+    /// OpenRGB: "Static" only.
+    fn modes(&self) -> Vec<ModeInfo> {
+        static_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match static_modes().get(index) {
+            Some(_) => self.set_colors(colors),
+            None => Err(Error::unsupported("no such mode")),
+        }
+    }
+}
+
+fn static_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Static", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
@@ -562,6 +592,42 @@ mod tests {
             },
             handle,
         )
+    }
+
+    #[test]
+    fn static_mode_sends_the_colour() {
+        let (endpoint, handle) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut light = KeyLight {
+            info: DeviceInfo {
+                id: endpoint.id(),
+                name: NAME.into(),
+                vendor: "Elgato".into(),
+                kind: DeviceKind::Other,
+                location: String::new(),
+                driver: "elgato_keylight".into(),
+                zones: vec![ZoneInfo::fixed("Keylight", 1)],
+            },
+            endpoint,
+        };
+        let modes = light.modes();
+
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Static");
+        assert_eq!(modes[0].value, 0);
+        assert!(light.zone_modes(0).is_empty());
+        assert!(light
+            .set_mode(1, &modes[0].defaults, &[Rgb::WHITE])
+            .is_err());
+
+        light
+            .set_mode(0, &modes[0].defaults, &[Rgb::new(0, 0, 255)])
+            .unwrap();
+
+        let received = handle.join().unwrap();
+        assert!(received.ends_with(
+            r#"{"numberOfLights":1,"lights":[{"on":1,"temperature":166,"brightness":100}]}"#
+        ));
     }
 
     #[test]

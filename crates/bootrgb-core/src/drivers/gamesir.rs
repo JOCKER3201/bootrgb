@@ -17,12 +17,18 @@
 //!
 //! where the checksum is the low byte of the sum of bytes 1 to 9. OpenRGB's
 //! mode is called Static and nothing is saved by the report.
+//!
+//! Lighting modes: the controller has the single "Static" mode (value
+//! 0xFFFF, per-LED colours); OpenRGB's `DeviceUpdateMode()` just sends the
+//! colour again, exactly like [`Device::set_colors`]. There are no hardware
+//! effects and no save command.
 
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const GAMESIR_VID: u16 = 0x3537;
@@ -31,6 +37,9 @@ const USAGE_PAGE: u16 = 0xFF7A;
 const USAGE: u16 = 0x0001;
 
 const REPORT_SIZE: usize = 65;
+
+/// `Static.value` of OpenRGB's `RGBController_GameSir`.
+const MODE_STATIC: u32 = 0xFFFF;
 
 /// The name OpenRGB gives every controller, wired or wireless.
 const OPENRGB_NAME: &str = "GameSir Nova 2 Lite";
@@ -71,6 +80,11 @@ fn color_report(color: Rgb) -> [u8; REPORT_SIZE] {
         .fold(0u8, |sum, &byte| sum.wrapping_add(byte));
 
     report
+}
+
+/// The mode list of OpenRGB's `RGBController_GameSir` constructor.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Static", MODE_STATIC).with_per_led_colors()]
 }
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
@@ -178,12 +192,34 @@ impl Device for GameSirDevice {
             .map(|_| ())
             .map_err(|err| Error::io(format!("writing the colour to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index >= mode_list().len() {
+            return Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            )));
+        }
+
+        // DeviceUpdateMode() is DeviceUpdateLEDs()
+        self.set_colors(colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, ColorMode};
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -220,6 +256,19 @@ mod tests {
         // The checksum wraps
         let white = color_report(Rgb::WHITE);
         assert_eq!(white[10], (0x1Bu32 + 3 * 255) as u8);
+    }
+
+    #[test]
+    fn static_is_the_only_mode() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Static");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(modes[0].flags, crate::ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
     }
 
     #[test]

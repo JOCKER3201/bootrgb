@@ -15,6 +15,9 @@
 //! with zone 1-4 carrying left, middle, right and aux, and zones 5-7
 //! repeating the aux colour, exactly as OpenRGB sends them. The protocol
 //! has no save command.
+//!
+//! Modes: OpenRGB offers only "Direct" (value 0, per-LED colours); its `DeviceUpdateMode()` does nothing, so
+//! [`Device::set_mode`] only sends the colours like [`Device::set_colors`].
 
 use std::io;
 
@@ -23,6 +26,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x1770;
@@ -158,6 +162,12 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), NAME, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Direct` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+}
+
 struct Keyboard<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -185,11 +195,32 @@ impl<T: Transport> Device for Keyboard<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -282,5 +313,39 @@ mod tests {
         );
         controller.colors.pop();
         assert!(import_with(&controller, &nodes).is_none());
+    }
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+    }
+
+    #[test]
+    fn direct_mode_sends_the_seven_reports() {
+        let mut keyboard = Keyboard {
+            info: info_for(&node("/dev/hidraw1"), "msi_3zone", &mut Vec::new()),
+            io: Fake::default(),
+        };
+        let modes = keyboard.modes();
+        let colors = [
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+            Rgb::new(10, 11, 12),
+        ];
+
+        keyboard.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        assert_eq!(keyboard.io.reports.len(), 7);
+        assert_eq!(keyboard.io.reports[0], [1, 2, 64, 1, 1, 2, 3, 236]);
+        assert_eq!(keyboard.io.reports[6], [1, 2, 64, 7, 10, 11, 12, 236]);
+        assert!(keyboard.set_mode(1, &modes[0].defaults, &colors).is_err());
+        assert_eq!(keyboard.io.reports.len(), 7);
     }
 }

@@ -60,6 +60,14 @@
 //! cached state and always sends the full command, which also switches a
 //! light that is off back on.
 //!
+//! # Modes
+//!
+//! `RGBController_PhilipsHue` has the single mode "Direct" (value 0,
+//! per-LED colours) and an empty `DeviceUpdateMode()`, so `set_mode` sends
+//! the colour as `set_colors` does. The Entertainment device's second mode
+//! "Disconnected" (and its mode switch that connects or disconnects the
+//! DTLS stream) is not ported together with the Entertainment controller.
+//!
 //! # Not ported
 //!
 //! - Entertainment mode (`PhilipsHueEntertainmentController`,
@@ -83,6 +91,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 /// Name of the settings file next to `config.json`.
@@ -657,6 +666,25 @@ impl<H: Http> Device for HueLight<H> {
         let body = state_body(*color, &self.gamut);
         check_put_reply(&self.http.request("PUT", &path, Some(&body))?)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 fn build_info(bridge: &Bridge, light: &Light) -> DeviceInfo {
@@ -789,6 +817,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeFlags};
     use std::collections::VecDeque;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -1015,6 +1044,35 @@ mod tests {
         ));
         let err = light.set_colors(&[Rgb::WHITE]).unwrap_err().to_string();
         assert!(err.contains("parameter not modifiable"), "{err}");
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let lights = parse_lights(LIGHTS).unwrap();
+        let fake = Fake::default();
+        let mut light = HueLight {
+            info: build_info(&bridge(), &lights[0]),
+            http: fake.clone(),
+            username: "user123".to_string(),
+            number: "1".to_string(),
+            gamut: GAMUT_C,
+        };
+
+        let modes = light.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+
+        let settings = modes[0].defaults.clone();
+        light.set_mode(0, &settings, &[Rgb::WHITE]).unwrap();
+        light.set_colors(&[Rgb::WHITE]).unwrap();
+        assert!(light.set_mode(1, &settings, &[Rgb::WHITE]).is_err());
+
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
     }
 
     #[test]

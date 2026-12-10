@@ -16,14 +16,25 @@
 //! `[0x21, 0x12, checksum lo, checksum hi, 0x1C 0x00 0x11 ...]` in a 64 byte
 //! output report, followed by OpenRGB's flush of waiting input reports. The
 //! checksum is the 16-bit sum of the header and the command taken as
-//! little-endian words. The effect modes (breathing, wave, switch, blink)
-//! are not ported.
+//! little-endian words. The lighting modes are those of
+//! `RGBController_SayoDevice` (Direct, Breathing, Wave, Switch, Blink): the
+//! same command with the mode, the speed (`3 - speed`) and the colour table
+//! (static, or the looping table for random colours) packed into the mode
+//! byte, plus the first LED colour, then the same input flush. OpenRGB's
+//! `MODE_FLAG_MANUAL_SAVE` is not carried over.
+//!
+//! One deviation from OpenRGB's flags: its "Wave" and "Switch" offer random
+//! colours but start with `MODE_COLORS_NONE` (a static colour table with the
+//! LED colour), which a consistent mode list cannot express. They get
+//! `MODE_FLAG_HAS_PER_LED_COLOR` as well and start in the per-LED colour
+//! mode, so the default packet is the one OpenRGB sends.
 //!
 //! The "Save" command (0x0D) that OpenRGB sends for "Save to device" is
 //! deliberately not implemented: bootrgb never writes to the device's flash.
 //!
 //! Device id: `hid:8089:0007:<serial or port path>`.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,6 +43,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "sayo_device";
@@ -49,7 +61,21 @@ const HEADER: [u8; 2] = [0x21, 0x12];
 const CMD_LIGHTING_SET: u8 = 0x11;
 
 const MODE_STATIC: u8 = 0x00;
+const MODE_BREATHING: u32 = 0x02;
+const MODE_WAVE: u32 = 0x04;
+const MODE_SWITCH: u32 = 0x06;
+const MODE_BLINK: u32 = 0x08;
+/// `SAYO_MODE_DIRECT`, a virtual mode that sends the static one.
+const MODE_DIRECT: u32 = 0xFF;
+
 const COLOR_STATIC: u8 = 0;
+/// `SAYO_COLOR_LOOP_TABLE`: the rainbow OpenRGB uses for random colours.
+const COLOR_LOOP_TABLE: u8 = 1;
+
+/// Speed steps of the modes with a speed (`speed_min`, `speed_max`, initial).
+const SPEED_MIN: u32 = 0;
+const SPEED_MAX: u32 = 3;
+const SPEED_DEFAULT: u32 = 1;
 /// OpenRGB's "Direct" mode has speed 0 and sends `3 - speed`.
 const SPEED_FIELD: u8 = 3;
 
@@ -131,12 +157,73 @@ fn direct_packet(color: Rgb) -> [u8; PACKET_LEN] {
     frame(&lighting_command(mode_byte, color)).unwrap_or([0; PACKET_LEN])
 }
 
-struct SayoDevice {
-    info: DeviceInfo,
-    device: HidDevice,
+/// `RGBController_SayoDevice::DeviceUpdateLEDs` for an effect mode:
+/// hardware mode `value`, speed field `3 - speed`, the looping colour table
+/// for random colours, and the LED colour.
+fn mode_packet(value: u32, settings: &ModeSettings, color: Rgb) -> [u8; PACKET_LEN] {
+    let color_mode = if settings.color_mode == ColorMode::Random {
+        COLOR_LOOP_TABLE
+    } else {
+        COLOR_STATIC
+    };
+    let speed = SPEED_MAX.saturating_sub(settings.speed);
+    let mode_byte = pack_mode(speed as u8, color_mode, value as u8);
+
+    // The command is 27 bytes, which always fits
+    frame(&lighting_command(mode_byte, color)).unwrap_or([0; PACKET_LEN])
 }
 
-impl Device for SayoDevice {
+/// The `RGBController_SayoDevice` constructor.
+fn mode_list() -> Vec<ModeInfo> {
+    let timed = |name: &str, value: u32| {
+        ModeInfo::new(name, value).with_speed(SPEED_MIN, SPEED_MAX, SPEED_DEFAULT)
+    };
+
+    vec![
+        ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors(),
+        timed("Breathing", MODE_BREATHING)
+            .with_per_led_colors()
+            .with_random_colors(),
+        timed("Wave", MODE_WAVE)
+            .with_per_led_colors()
+            .with_random_colors(),
+        timed("Switch", MODE_SWITCH)
+            .with_per_led_colors()
+            .with_random_colors(),
+        timed("Blink", MODE_BLINK)
+            .with_per_led_colors()
+            .with_random_colors(),
+    ]
+}
+
+/// Output reports and the input flush, so the write sequences can be
+/// tested.
+trait Sink {
+    fn write_output(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Reads one waiting input report (without waiting); 0 when there is
+    /// none.
+    fn read_pending(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+}
+
+impl Sink for HidDevice {
+    fn write_output(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write(data).map(|_| ())
+    }
+
+    fn read_pending(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read_timeout(buffer, Duration::ZERO)
+    }
+}
+
+/// The knob keeps no host-side state: every lighting command carries the
+/// mode, speed, colour table and colour, so the next `set_colors` after an
+/// effect sends the static command again.
+struct SayoDevice<S = HidDevice> {
+    info: DeviceInfo,
+    device: S,
+}
+
+impl<S: Sink + Send> Device for SayoDevice<S> {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -150,16 +237,49 @@ impl Device for SayoDevice {
             )));
         };
 
-        self.device
-            .write(&direct_packet(*color))
-            .map_err(|err| Error::io(format!("{}: sending the colour", self.info.name), err))?;
+        self.send(&direct_packet(*color), "sending the colour")
+    }
 
-        // Drop waiting input reports like OpenRGB does; a failing read is
-        // not a failed colour change
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+
+        if mode.value == MODE_DIRECT {
+            return self.set_colors(colors);
+        }
+
+        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+        self.send(
+            &mode_packet(mode.value, settings, color),
+            "sending the mode",
+        )
+    }
+}
+
+impl<S: Sink> SayoDevice<S> {
+    /// Writes `packet` and drops waiting input reports like OpenRGB does; a
+    /// failing read is not a failed write.
+    fn send(&mut self, packet: &[u8; PACKET_LEN], what: &str) -> Result<(), Error> {
+        self.device
+            .write_output(packet)
+            .map_err(|err| Error::io(format!("{}: {what}", self.info.name), err))?;
+
         let mut buffer = [0u8; PACKET_LEN];
 
         for _ in 0..FLUSH_LIMIT {
-            match self.device.read_timeout(&mut buffer, Duration::ZERO) {
+            match self.device.read_pending(&mut buffer) {
                 Ok(count) if count > 0 => {}
                 _ => break,
             }
@@ -260,6 +380,7 @@ impl Driver for SayoDeviceDriver {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ModeChoice};
 
     fn node(page: u16, usage: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -324,6 +445,110 @@ mod tests {
             sum.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
         });
         assert_eq!(u16::from_le_bytes([packet[2], packet[3]]), sum);
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(
+            modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["Direct", "Breathing", "Wave", "Switch", "Blink"]
+        );
+        assert_eq!(
+            modes.iter().map(|m| m.value).collect::<Vec<_>>(),
+            [0xFF, 0x02, 0x04, 0x06, 0x08]
+        );
+        assert!(!modes[0].has_speed());
+        assert_eq!(
+            (
+                modes[1].speed_min,
+                modes[1].speed_max,
+                modes[1].defaults.speed
+            ),
+            (0, 3, 1)
+        );
+        assert!(!modes.iter().any(ModeInfo::saves_automatically));
+    }
+
+    #[test]
+    fn effect_packets_pack_speed_colour_table_and_mode() {
+        let modes = mode_list();
+        let color = Rgb::new(0x11, 0x22, 0x33);
+
+        // Breathing, default speed 1 -> field 2, static table: 0x80 | 0x02
+        let settings = modes[1].settings(&ModeChoice::new("Breathing"));
+        let packet = mode_packet(modes[1].value, &settings, color);
+        assert_eq!(packet[4 + 20], 0x82);
+        assert_eq!(&packet[4 + 24..4 + 27], &[0x11, 0x22, 0x33]);
+
+        // Wave, fastest (speed 3 -> field 0), random colours -> loop table
+        let mut settings = modes[2].settings(&ModeChoice::new("Wave"));
+        settings.speed = 3;
+        settings.color_mode = ColorMode::Random;
+        let packet = mode_packet(modes[2].value, &settings, color);
+        assert_eq!(packet[4 + 20], 0x14);
+
+        // Blink, slowest (speed 0 -> field 3), static colour
+        let mut settings = modes[4].settings(&ModeChoice::new("Blink"));
+        settings.speed = 0;
+        let packet = mode_packet(modes[4].value, &settings, color);
+        assert_eq!(packet[4 + 20], 0xC8);
+
+        // The checksum covers the changed mode byte
+        let sum = packet[4..4 + 28].chunks(2).fold(0x1221u16, |sum, pair| {
+            sum.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
+        });
+        assert_eq!(u16::from_le_bytes([packet[2], packet[3]]), sum);
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Sink for Recorder {
+        fn write_output(&mut self, data: &[u8]) -> io::Result<()> {
+            self.sent.push(data.to_vec());
+            Ok(())
+        }
+
+        fn read_pending(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    fn knob() -> SayoDevice<Recorder> {
+        SayoDevice {
+            info: device_info(&node(0xFF11, 2), "hid:test".into()),
+            device: Recorder::default(),
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = [Rgb::new(0x11, 0x22, 0x33)];
+        let mut fresh = knob();
+        fresh.set_colors(&color).unwrap();
+        assert_eq!(fresh.device.sent, [direct_packet(color[0]).to_vec()]);
+
+        for index in 1..mode_list().len() {
+            let mut sayo = knob();
+            let modes = sayo.modes();
+            let settings = modes[index].settings(&ModeChoice::new(modes[index].name.clone()));
+
+            sayo.set_mode(index, &settings, &[Rgb::WHITE]).unwrap();
+            assert_ne!(sayo.device.sent, fresh.device.sent);
+
+            sayo.device.sent.clear();
+            sayo.set_colors(&color).unwrap();
+            assert_eq!(
+                sayo.device.sent, fresh.device.sent,
+                "after {}",
+                modes[index].name
+            );
+        }
     }
 
     #[test]

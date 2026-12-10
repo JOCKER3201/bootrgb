@@ -11,17 +11,22 @@
 //! The keyboard has no direct mode. OpenRGB's "Custom" mode (per-LED
 //! colours) is a full upload of the keyboard's lighting tables as feature
 //! reports with report id 0 and 64 data bytes, with a 10 ms pause after
-//! every report:
+//! every report. Every mode (Custom and the 20 built-in effects) is sent
+//! with the same upload; only the customization command, the active page
+//! and the page contents differ:
 //!
-//! 1. `04 18` (customization on), answered by a feature read
+//! 1. `04 18` (customization on, for Custom) or `04 19` (off, for every
+//!    effect), answered by a feature read
 //! 2. `04 13 .. [8] = 0x12` (start of the 18 effect packets), feature read
 //! 3. five packets of four 16-byte effect pages (the 20 built-in effects,
-//!    each with its mode value, brightness and the 0xAA 0x55 check code)
+//!    each with its mode value, mode colour (bytes 1-3), random switch
+//!    (8), brightness (9), speed (10), direction (11) and the 0xAA 0x55
+//!    check code)
 //! 4. three empty packets
 //! 5. nine packets with the 144 LED entries `80 RR GG BB`; the entry of
 //!    LED `n` is at slot `POSITIONS[n]`
 //! 6. the page of the active effect (for Custom: the "Off" page, with the
-//!    Custom brightness 15)
+//!    Custom brightness)
 //! 7. `04 02` (end of communication), feature read
 //! 8. `04 F0` (start the effect), which applies everything
 //!
@@ -30,8 +35,12 @@
 //! device "automatic save"). There is no separate save command and none is
 //! sent, but unlike the volatile modes of other drivers, the colours set
 //! here are what the keyboard shows after the next power cycle until
-//! something else is uploaded. Every upload also resets the effect pages
-//! to OpenRGB's defaults (all effects at brightness 15 and speed 0).
+//! something else is uploaded. Every upload carries the pages of all 20
+//! effects: OpenRGB keeps their settings in its mode list, so the device
+//! keeps them for as long as it lives (initially OpenRGB's defaults: black
+//! mode colour, brightness 15, speed 0, direction 0, no random colours)
+//! and each `set_mode` updates the page of its effect. There are no zone
+//! modes.
 //!
 //! The 62 LEDs are the ISO QWERTY sixty-percent layout of OpenRGB's
 //! `KeyboardLayoutManager` with the Spanish regional overlay, in the order
@@ -47,6 +56,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "vsg_mintaka";
@@ -72,39 +82,126 @@ const PAUSE: Duration = Duration::from_millis(10);
 const CMD_END_COMMUNICATION: u8 = 0x02;
 const CMD_WRITE_LED_SPECIAL_EFFECT_AREA: u8 = 0x13;
 const CMD_TURN_ON_CUSTOMIZATION: u8 = 0x18;
+const CMD_TURN_OFF_CUSTOMIZATION: u8 = 0x19;
 const CMD_LED_EFFECT_START: u8 = 0xF0;
 
 /// Mode value of the Custom (per-LED) mode.
 const MODE_CUSTOM: u8 = 0x00;
 /// Mode value of the Off effect; the Custom mode reuses its page.
 const MODE_OFF: u8 = 0x80;
-const MAX_BRIGHTNESS: u8 = 0x0F;
+const MIN_SPEED: u32 = 0x00;
+const MAX_SPEED: u32 = 0x0F;
+const MIN_BRIGHTNESS: u32 = 0x00;
+const MAX_BRIGHTNESS: u32 = 0x0F;
+/// Number of built-in effects after Custom.
+const EFFECT_COUNT: usize = 20;
 
-/// The 20 built-in effects in OpenRGB's mode order (after Custom): mode
-/// value and whether the effect has a brightness setting. The pages sent
-/// carry brightness 15 for those and 0 for the others.
-const EFFECTS: [(u8, bool); 20] = [
-    (0x01, true),      // Static
-    (0x02, true),      // Keystroke light up
-    (0x03, true),      // Keystroke dim
-    (0x04, true),      // Sparkle
-    (0x05, true),      // Rain
-    (0x06, true),      // Random colors
-    (0x07, true),      // Breathing
-    (0x08, true),      // Spectrum cycle
-    (0x09, true),      // Ring gradient
-    (0x0A, true),      // Vertical gradient
-    (0x0B, true),      // Horizontal gradient / Rainbow wave
-    (0x0C, true),      // Around edges
-    (0x0D, true),      // Keystroke horizontal lines
-    (0x0E, true),      // Keystroke tilted lines
-    (0x0F, true),      // Keystroke ripples
-    (0x10, true),      // Sequence
-    (0x11, true),      // Wave line
-    (0x12, true),      // Tilted lines
-    (0x13, true),      // Back and forth
-    (MODE_OFF, false), // Off
+/// One built-in effect of OpenRGB's mode list.
+struct Effect {
+    name: &'static str,
+    value: u8,
+    /// `MODE_FLAG_HAS_MODE_SPECIFIC_COLOR`.
+    color: bool,
+    /// `MODE_FLAG_HAS_SPEED`.
+    speed: bool,
+    /// The direction flags, if the effect has directions.
+    directions: ModeFlags,
+}
+
+const fn effect(name: &'static str, value: u8, color: bool, speed: bool) -> Effect {
+    Effect {
+        name,
+        value,
+        color,
+        speed,
+        directions: ModeFlags::NONE,
+    }
+}
+
+const fn directed(effect: Effect, directions: ModeFlags) -> Effect {
+    Effect {
+        directions,
+        ..effect
+    }
+}
+
+/// The 20 built-in effects in OpenRGB's mode order (after Custom). All of
+/// them can show random colours and have a brightness, except Off.
+const EFFECTS: [Effect; EFFECT_COUNT] = [
+    effect("Static", 0x01, true, false),
+    effect("Keystroke light up", 0x02, true, true),
+    effect("Keystroke dim", 0x03, true, true),
+    effect("Sparkle", 0x04, true, true),
+    effect("Rain", 0x05, true, true),
+    effect("Random colors", 0x06, false, true),
+    effect("Breathing", 0x07, true, true),
+    effect("Spectrum cycle", 0x08, false, true),
+    effect("Ring gradient", 0x09, true, true),
+    directed(
+        effect("Vertical gradient", 0x0A, true, true),
+        ModeFlags::DIRECTION_UD,
+    ),
+    directed(
+        effect("Horizontal gradient / Rainbow wave", 0x0B, true, true),
+        ModeFlags::DIRECTION_LR,
+    ),
+    effect("Around edges", 0x0C, true, true),
+    effect("Keystroke horizontal lines", 0x0D, true, true),
+    effect("Keystroke tilted lines", 0x0E, true, true),
+    effect("Keystroke ripples", 0x0F, true, true),
+    directed(
+        effect("Sequence", 0x10, true, true),
+        ModeFlags::DIRECTION_LR,
+    ),
+    effect("Wave line", 0x11, true, true),
+    effect("Tilted lines", 0x12, true, true),
+    directed(
+        effect("Back and forth", 0x13, true, true),
+        ModeFlags::DIRECTION_LR,
+    ),
+    effect("Off", MODE_OFF, false, false),
 ];
+
+/// OpenRGB's mode list (`RGBController_MintakaKeyboard`): Custom, then the
+/// 20 effects. Effects that take no colour of their own start with
+/// OpenRGB's `MODE_COLORS_NONE` replaced by random colours, the only
+/// colour option the mode offers.
+fn mode_list() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+    let mut modes = vec![ModeInfo::new("Custom", u32::from(MODE_CUSTOM))
+        .with_brightness(MIN_BRIGHTNESS, MAX_BRIGHTNESS, MAX_BRIGHTNESS)
+        .with_per_led_colors()
+        .with_flags(save)];
+
+    for effect in &EFFECTS {
+        let mut mode = ModeInfo::new(effect.name, u32::from(effect.value)).with_flags(save);
+
+        if effect.value == MODE_OFF {
+            modes.push(mode);
+            continue;
+        }
+
+        if effect.color {
+            mode = mode.with_mode_colors(1, 1, &[Rgb::BLACK]);
+        }
+
+        mode = mode.with_random_colors();
+
+        if effect.speed {
+            mode = mode.with_speed(MIN_SPEED, MAX_SPEED, MIN_SPEED);
+        }
+
+        mode = mode.with_brightness(MIN_BRIGHTNESS, MAX_BRIGHTNESS, MAX_BRIGHTNESS);
+
+        if effect.directions != ModeFlags::NONE {
+            mode = mode.with_directions(effect.directions, Direction::Left);
+        }
+
+        modes.push(mode);
+    }
+
+    modes
+}
 
 /// LED name and slot (`mintaka_offset_values.default_values`) of the 62
 /// keys of the ISO sixty-percent layout, in LED order.
@@ -227,30 +324,50 @@ fn start_effect_page() -> [u8; PACKET_LEN] {
     packet
 }
 
-/// One 16-byte effect page.
-fn effect_page(mode: u8, brightness: u8) -> [u8; PAGE_LEN] {
+/// One 16-byte effect page of `mode` with its `settings`: the mode colour
+/// (for effects that have one), the random switch, brightness, speed and
+/// direction, as OpenRGB sends every mode of its list.
+fn effect_page(mode: &ModeInfo, settings: &ModeSettings) -> [u8; PAGE_LEN] {
     let mut page = [0u8; PAGE_LEN];
 
-    page[0] = mode;
-    page[9] = brightness;
+    page[0] = mode.value as u8;
+
+    if mode.has(ModeFlags::MODE_SPECIFIC_COLOR) {
+        let color = settings.colors.first().copied().unwrap_or(Rgb::BLACK);
+
+        page[1] = color.r;
+        page[2] = color.g;
+        page[3] = color.b;
+    }
+
+    page[8] = u8::from(settings.color_mode == ColorMode::Random);
+    page[9] = settings.brightness as u8;
+    page[10] = settings.speed as u8;
+    page[11] = settings.direction.openrgb_value() as u8;
     page[14] = CHECK_CODE_L;
     page[15] = CHECK_CODE_H;
     page
 }
 
-/// The five effect packets of four pages each. The page of the effect that
-/// is active (for Custom: Off) carries the active brightness.
+/// The five effect packets of four pages each, from the settings of the 20
+/// effects (`effects[i]` belongs to `modes[i + 1]`), and the page of the
+/// active mode. The page of the active effect (for Custom: Off) carries the
+/// active brightness.
 fn effect_packets(
+    modes: &[ModeInfo],
+    effects: &[ModeSettings],
     active_mode: u8,
     active_brightness: u8,
 ) -> ([[u8; PACKET_LEN]; 5], [u8; PAGE_LEN]) {
     let mut packets = [[0u8; PACKET_LEN]; 5];
     let mut selected = [0u8; PAGE_LEN];
 
-    for (index, &(mode, has_brightness)) in EFFECTS.iter().enumerate() {
-        let mut page = effect_page(mode, if has_brightness { MAX_BRIGHTNESS } else { 0 });
+    for (index, (mode, settings)) in modes[1..].iter().zip(effects).enumerate() {
+        let mut page = effect_page(mode, settings);
 
-        if mode == active_mode || (mode == MODE_OFF && active_mode == MODE_CUSTOM) {
+        if mode.value == u32::from(active_mode)
+            || (mode.value == u32::from(MODE_OFF) && active_mode == MODE_CUSTOM)
+        {
             page[9] = active_brightness;
             selected = page;
         }
@@ -281,17 +398,30 @@ fn color_table(colors: &[Rgb]) -> [u8; COLOR_BUF_LEN] {
     table
 }
 
-/// `SetMode` for the Custom mode at full brightness.
-fn upload(transport: &mut impl Transport, colors: &[Rgb]) -> io::Result<()> {
-    // Customization on (Custom mode needs it)
-    transport.send(&command(CMD_TURN_ON_CUSTOMIZATION))?;
+/// `SetMode`: the whole upload for the active mode. `active_mode` is the
+/// mode value and `active_brightness` its brightness; `effects` are the
+/// settings of the 20 effects.
+fn upload(
+    transport: &mut impl Transport,
+    modes: &[ModeInfo],
+    effects: &[ModeSettings],
+    active_mode: u8,
+    active_brightness: u8,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    // Customization on for Custom, off for the effects
+    transport.send(&command(if active_mode == MODE_CUSTOM {
+        CMD_TURN_ON_CUSTOMIZATION
+    } else {
+        CMD_TURN_OFF_CUSTOMIZATION
+    }))?;
     transport.read();
 
     // The effect pages follow
     transport.send(&start_effect_page())?;
     transport.read();
 
-    let (packets, selected) = effect_packets(MODE_CUSTOM, MAX_BRIGHTNESS);
+    let (packets, selected) = effect_packets(modes, effects, active_mode, active_brightness);
 
     for packet in &packets {
         transport.send(packet)?;
@@ -325,6 +455,33 @@ fn upload(transport: &mut impl Transport, colors: &[Rgb]) -> io::Result<()> {
 struct MintakaDevice<T: Transport> {
     info: DeviceInfo,
     transport: T,
+    /// The settings of the 20 effects, which every upload sends along
+    /// (OpenRGB's mode list keeps them).
+    effects: Vec<ModeSettings>,
+}
+
+impl<T: Transport> MintakaDevice<T> {
+    fn new(info: DeviceInfo, transport: T) -> MintakaDevice<T> {
+        // OpenRGB's initial colour mode of the effects without a colour of
+        // their own is "none", which `modes()` reports as random colours
+        let effects = mode_list()[1..]
+            .iter()
+            .map(|mode| ModeSettings {
+                color_mode: if mode.has_mode_colors() {
+                    ColorMode::ModeSpecific
+                } else {
+                    ColorMode::None
+                },
+                ..mode.defaults.clone()
+            })
+            .collect();
+
+        MintakaDevice {
+            info,
+            transport,
+            effects,
+        }
+    }
 }
 
 impl<T: Transport + Send> Device for MintakaDevice<T> {
@@ -333,8 +490,49 @@ impl<T: Transport + Send> Device for MintakaDevice<T> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        upload(&mut self.transport, colors)
-            .map_err(|err| Error::io(format!("{DEVICE_NAME}: uploading colours"), err))
+        let modes = mode_list();
+
+        upload(
+            &mut self.transport,
+            &modes,
+            &self.effects,
+            MODE_CUSTOM,
+            MAX_BRIGHTNESS as u8,
+            colors,
+        )
+        .map_err(|err| Error::io(format!("{DEVICE_NAME}: uploading colours"), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = mode_list();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{DEVICE_NAME}: no mode {index}")))?;
+
+        // The effects keep their settings in the pages; Custom only has its
+        // brightness, which goes into the Off page
+        if index > 0 {
+            self.effects[index - 1] = settings.clone();
+        }
+
+        upload(
+            &mut self.transport,
+            &modes,
+            &self.effects,
+            mode.value as u8,
+            settings.brightness as u8,
+            colors,
+        )
+        .map_err(|err| Error::io(format!("{DEVICE_NAME}: setting mode {}", mode.name), err))
     }
 }
 
@@ -378,10 +576,10 @@ impl Driver for VsgMintaka {
             }
 
             match node.open() {
-                Ok(device) => devices.push(Box::new(MintakaDevice {
-                    info: device_info(&node),
-                    transport: HidTransport { device },
-                })),
+                Ok(device) => devices.push(Box::new(MintakaDevice::new(
+                    device_info(&node),
+                    HidTransport { device },
+                ))),
                 Err(err) => ctx.log(format!("cannot open {}: {err}", node.path.display())),
             }
         }
@@ -417,6 +615,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
     use std::path::PathBuf;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -513,9 +712,18 @@ mod tests {
         assert_eq!(at(61), ("Key: Right Fn", 98));
     }
 
+    fn initial_effects() -> Vec<ModeSettings> {
+        MintakaDevice::new(
+            device_info(&node(0x05AC, 0x0256, Some(0), &[])),
+            Recorder::default(),
+        )
+        .effects
+    }
+
     #[test]
     fn effect_pages_follow_the_mode_table() {
-        let (packets, selected) = effect_packets(MODE_CUSTOM, MAX_BRIGHTNESS);
+        let modes = mode_list();
+        let (packets, selected) = effect_packets(&modes, &initial_effects(), MODE_CUSTOM, 15);
 
         // First packet: Static, Keystroke light up, Keystroke dim, Sparkle
         let first = &packets[0];
@@ -527,6 +735,7 @@ mod tests {
         assert_eq!(first[14], 0xAA);
         assert_eq!(first[15], 0x55);
         assert_eq!(&first[1..9], &[0; 8]);
+        assert_eq!(&first[10..14], &[0; 4]);
 
         // Last packet: Wave line, Tilted lines, Back and forth, Off
         let last = &packets[4];
@@ -537,16 +746,94 @@ mod tests {
 
         // The Off page of Custom carries the Custom brightness
         assert_eq!(last[3 * PAGE_LEN + 9], 15);
-        assert_eq!(selected, effect_page(0x80, 15));
+        assert_eq!(selected[0], 0x80);
+        assert_eq!(selected[9], 15);
         assert_eq!(selected[14..], [0xAA, 0x55]);
     }
 
     #[test]
     fn off_page_without_active_brightness_is_zero() {
-        let (packets, _) = effect_packets(0x01, 7);
+        let modes = mode_list();
+        let (packets, _) = effect_packets(&modes, &initial_effects(), 0x01, 7);
 
+        // Off has no brightness of its own and is not the active page
         assert_eq!(packets[4][3 * PAGE_LEN + 9], 0);
         assert_eq!(packets[0][9], 7);
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 21);
+        assert_eq!(modes[0].name, "Custom");
+        assert_eq!(modes[0].value, 0x00);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(
+            (
+                modes[0].brightness_min,
+                modes[0].brightness_max,
+                modes[0].defaults.brightness
+            ),
+            (0, 15, 15)
+        );
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(names[1], "Static");
+        assert_eq!(names[6], "Random colors");
+        assert_eq!(names[10], "Vertical gradient");
+        assert_eq!(names[11], "Horizontal gradient / Rainbow wave");
+        assert_eq!(names[20], "Off");
+
+        // Static: mode colour, random, brightness, no speed
+        let stat = &modes[1];
+        assert_eq!(
+            stat.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert!(!stat.has_speed() && stat.has_brightness());
+        assert_eq!(stat.defaults.colors, [Rgb::BLACK]);
+
+        // Keystroke light up has a speed 0..15 starting at 0
+        let keystroke = &modes[2];
+        assert_eq!(
+            (
+                keystroke.speed_min,
+                keystroke.speed_max,
+                keystroke.defaults.speed
+            ),
+            (0, 15, 0)
+        );
+
+        // Random colors / Spectrum cycle: no mode colour
+        for index in [6, 8] {
+            assert!(!modes[index].has_mode_colors());
+            assert_eq!(modes[index].color_modes(), [ColorMode::Random]);
+        }
+
+        assert_eq!(modes[10].directions(), [Direction::Up, Direction::Down]);
+        assert_eq!(modes[11].directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(modes[16].directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(modes[19].directions(), [Direction::Left, Direction::Right]);
+        assert!(modes[5].directions().is_empty());
+
+        // Off: nothing but the automatic save flag
+        let off = &modes[20];
+        assert_eq!(off.value, 0x80);
+        assert_eq!(off.flags, ModeFlags::AUTOMATIC_SAVE);
+        assert_eq!(modes.iter().filter(|mode| mode.value == 0x80).count(), 1);
+    }
+
+    #[test]
+    fn effect_table_and_mode_values_agree() {
+        let modes = mode_list();
+
+        for (mode, effect) in modes[1..].iter().zip(&EFFECTS) {
+            assert_eq!(mode.name, effect.name);
+            assert_eq!(mode.value, u32::from(effect.value));
+        }
     }
 
     #[test]
@@ -565,12 +852,23 @@ mod tests {
         assert_eq!(&table[103 * 4..103 * 4 + 4], &[0x80, 13, 113, 200]);
     }
 
+    fn upload_custom(recorder: &mut Recorder, colors: &[Rgb]) -> io::Result<()> {
+        upload(
+            recorder,
+            &mode_list(),
+            &initial_effects(),
+            MODE_CUSTOM,
+            15,
+            colors,
+        )
+    }
+
     #[test]
     fn upload_sequence() {
         let mut recorder = Recorder::default();
         let colors = vec![Rgb::new(10, 20, 30); 62];
 
-        upload(&mut recorder, &colors).unwrap();
+        upload_custom(&mut recorder, &colors).unwrap();
 
         let packets = sent(&recorder);
         // 1 + 1 + 5 + 3 + 9 + 1 + 1 + 1
@@ -606,11 +904,279 @@ mod tests {
         assert_eq!(table, color_table(&colors).to_vec());
 
         // The active effect page, then end and start
-        assert_eq!(packets[19][..16], effect_page(0x80, 15));
+        assert_eq!(packets[19][..2], [0x80, 0]);
+        assert_eq!(packets[19][9], 15);
+        assert_eq!(packets[19][14..16], [0xAA, 0x55]);
         assert!(packets[19][16..].iter().all(|&b| b == 0));
         assert_eq!(&packets[20][..2], &[0x04, 0x02]);
         assert_eq!(&packets[21][..2], &[0x04, 0xF0]);
         assert!(packets[21][2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn set_colors_keeps_the_default_pages() {
+        let mut device = MintakaDevice::new(
+            device_info(&node(0x05AC, 0x0256, Some(0), &[])),
+            Recorder::default(),
+        );
+
+        device.set_colors(&[Rgb::new(1, 2, 3); 62]).unwrap();
+
+        let packets = sent(&device.transport);
+        // Pages as before the modes: mode value, brightness 15 (the Off
+        // page takes the Custom brightness), check code, nothing else
+        for packet in &packets[2..7] {
+            for page in packet.chunks(PAGE_LEN) {
+                assert_eq!(page[9], 15);
+                assert!(page[1..9].iter().all(|&byte| byte == 0));
+                assert!(page[10..14].iter().all(|&byte| byte == 0));
+                assert_eq!(page[14..], [0xAA, 0x55]);
+            }
+        }
+    }
+
+    fn set_effect(
+        device: &mut MintakaDevice<Recorder>,
+        name: &str,
+        choice: ModeChoice,
+    ) -> Vec<Vec<u8>> {
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+        let before = device.transport.events.len();
+
+        device
+            .set_mode(index, &settings, &[Rgb::BLACK; 62])
+            .unwrap();
+        sent_since(&device.transport, before)
+    }
+
+    fn sent_since(recorder: &Recorder, from: usize) -> Vec<Vec<u8>> {
+        recorder.events[from..]
+            .iter()
+            .filter_map(|event| match event {
+                Event::Send(data) => Some(data.clone()),
+                Event::Read => None,
+            })
+            .collect()
+    }
+
+    fn fresh_device() -> MintakaDevice<Recorder> {
+        MintakaDevice::new(
+            device_info(&node(0x05AC, 0x0256, Some(0), &[])),
+            Recorder::default(),
+        )
+    }
+
+    #[test]
+    fn set_colors_after_mode_matches_a_fresh_device() {
+        let colors = [Rgb::new(1, 2, 3); 62];
+        let mut fresh = fresh_device();
+
+        fresh.set_colors(&colors).unwrap();
+
+        // The upload of the colours is the same whichever effect ran, apart
+        // from the pages of the effects, which keep their settings: the
+        // effect pages (packets 2 to 6) are left out of the comparison
+        for index in 1..mode_list().len() {
+            let mut device = fresh_device();
+            let name = mode_list()[index].name.clone();
+
+            device.set_colors(&colors).unwrap();
+            set_effect(&mut device, &name, ModeChoice::new(&name));
+
+            let before = device.transport.events.len();
+            device.set_colors(&colors).unwrap();
+            let after = sent_since(&device.transport, before);
+            let reference = sent(&fresh.transport);
+
+            assert_eq!(after.len(), reference.len(), "{name}");
+
+            for (number, (packet, expected)) in after.iter().zip(&reference).enumerate() {
+                if !(2..7).contains(&number) {
+                    assert_eq!(packet, *expected, "{name}, packet {number}");
+                }
+            }
+
+            // Customization on, the Off page with the full Custom brightness
+            assert_eq!(after[0][..2], [0x04, 0x18], "{name}");
+            assert_eq!(after[0], *reference[0], "{name}");
+        }
+    }
+
+    #[test]
+    fn effects_turn_customization_off() {
+        let mut device = fresh_device();
+        let packets = set_effect(&mut device, "Static", ModeChoice::new("Static"));
+
+        assert_eq!(packets.len(), 22);
+        assert_eq!(&packets[0][..2], &[0x04, 0x19]);
+        assert_eq!(&packets[21][..2], &[0x04, 0xF0]);
+    }
+
+    #[test]
+    fn static_page_carries_colour_and_brightness() {
+        let mut device = fresh_device();
+        let packets = set_effect(
+            &mut device,
+            "Static",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(0x11, 0x22, 0x33)]),
+                brightness: Some(9),
+                ..ModeChoice::new("Static")
+            },
+        );
+
+        // Static is the first page of the first effect packet
+        let page = &packets[2][..PAGE_LEN];
+        assert_eq!(
+            page,
+            &[0x01, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0xAA, 0x55]
+        );
+        // The last packet repeats the active page
+        assert_eq!(&packets[19][..PAGE_LEN], page);
+        assert!(packets[19][PAGE_LEN..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn speed_direction_and_random_reach_their_page() {
+        let mut device = fresh_device();
+        let packets = set_effect(
+            &mut device,
+            "Sequence",
+            ModeChoice {
+                speed: Some(12),
+                brightness: Some(3),
+                direction: Some(Direction::Right),
+                color_mode: Some(ColorMode::Random),
+                colors: Some(vec![Rgb::new(9, 9, 9)]),
+                ..ModeChoice::new("Sequence")
+            },
+        );
+
+        // Sequence is effect 16 (index 15): packet 3, page 3
+        let page = &packets[2 + 3][3 * PAGE_LEN..4 * PAGE_LEN];
+        assert_eq!(page[0], 0x10);
+        assert_eq!(&page[1..4], &[9, 9, 9]);
+        assert_eq!(page[8], 1);
+        assert_eq!(page[9], 3);
+        assert_eq!(page[10], 12);
+        assert_eq!(page[11], 1);
+        assert_eq!(&packets[19][..PAGE_LEN], page);
+    }
+
+    #[test]
+    fn vertical_direction_values_follow_openrgb() {
+        let mut device = fresh_device();
+        let packets = set_effect(
+            &mut device,
+            "Vertical gradient",
+            ModeChoice {
+                direction: Some(Direction::Down),
+                ..ModeChoice::new("Vertical gradient")
+            },
+        );
+
+        // Vertical gradient is effect 10 (index 9): packet 2, page 1
+        assert_eq!(packets[2 + 2][PAGE_LEN], 0x0A);
+        assert_eq!(packets[2 + 2][PAGE_LEN + 11], 3);
+    }
+
+    #[test]
+    fn random_colour_effects_without_a_colour() {
+        let mut device = fresh_device();
+        let packets = set_effect(
+            &mut device,
+            "Spectrum cycle",
+            ModeChoice::new("Spectrum cycle"),
+        );
+
+        // Spectrum cycle is effect 8 (index 7): packet 1, page 3
+        let page = &packets[2 + 1][3 * PAGE_LEN..4 * PAGE_LEN];
+        assert_eq!(page[0], 0x08);
+        assert_eq!(&page[1..4], &[0, 0, 0]);
+        assert_eq!(page[8], 1);
+        assert_eq!(page[9], 15);
+    }
+
+    #[test]
+    fn off_has_the_off_page_with_zero_brightness() {
+        let mut device = fresh_device();
+        let packets = set_effect(&mut device, "Off", ModeChoice::new("Off"));
+
+        assert_eq!(
+            &packets[19][..PAGE_LEN],
+            &[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAA, 0x55]
+        );
+        assert_eq!(&packets[0][..2], &[0x04, 0x19]);
+    }
+
+    #[test]
+    fn custom_brightness_goes_into_the_off_page() {
+        let mut device = fresh_device();
+        let packets = set_effect(
+            &mut device,
+            "Custom",
+            ModeChoice {
+                brightness: Some(5),
+                ..ModeChoice::new("Custom")
+            },
+        );
+
+        assert_eq!(&packets[0][..2], &[0x04, 0x18]);
+        assert_eq!(packets[19][0], 0x80);
+        assert_eq!(packets[19][9], 5);
+        // The Off page inside the effect packets carries it too
+        assert_eq!(packets[6][3 * PAGE_LEN + 9], 5);
+    }
+
+    #[test]
+    fn effects_keep_their_settings_between_uploads() {
+        let mut device = fresh_device();
+
+        set_effect(
+            &mut device,
+            "Breathing",
+            ModeChoice {
+                speed: Some(7),
+                ..ModeChoice::new("Breathing")
+            },
+        );
+        let packets = set_effect(&mut device, "Static", ModeChoice::new("Static"));
+
+        // Breathing is effect 7 (index 6): packet 1, page 2
+        let page = &packets[2 + 1][2 * PAGE_LEN..3 * PAGE_LEN];
+        assert_eq!(page[0], 0x07);
+        assert_eq!(page[10], 7);
+    }
+
+    #[test]
+    fn colour_table_is_always_uploaded() {
+        let mut device = fresh_device();
+        let modes = device.modes();
+        let index = crate::mode::find_mode(&modes, "Rain").unwrap();
+        let colors = vec![Rgb::new(5, 6, 7); 62];
+
+        device
+            .set_mode(index, &modes[index].defaults.clone(), &colors)
+            .unwrap();
+
+        let packets = sent(&device.transport);
+        let table: Vec<u8> = packets[10..19]
+            .iter()
+            .flat_map(|p| p.iter().copied())
+            .collect();
+        assert_eq!(table, color_table(&colors).to_vec());
+    }
+
+    #[test]
+    fn unknown_mode_is_unsupported() {
+        let mut device = fresh_device();
+
+        assert!(device
+            .set_mode(21, &ModeSettings::default(), &[Rgb::BLACK; 62])
+            .is_err());
+        assert!(device.transport.events.is_empty());
     }
 
     #[test]
@@ -620,7 +1186,7 @@ mod tests {
             ..Recorder::default()
         };
 
-        assert!(upload(&mut recorder, &[Rgb::WHITE; 62]).is_err());
+        assert!(upload_custom(&mut recorder, &[Rgb::WHITE; 62]).is_err());
         assert_eq!(recorder.events.len(), 4);
     }
 

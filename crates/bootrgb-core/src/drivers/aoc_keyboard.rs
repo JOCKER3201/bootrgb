@@ -35,9 +35,24 @@
 //! edit keys, numpad), generated from `KeyboardLayoutManager` with
 //! OpenRGB's `aoc_keyboard_offset_values`; [`led_names`] lists the names.
 //!
-//! Skipped from OpenRGB: the hardware effect modes (static colour,
-//! breathing, react, ripple, radar, fireworks, flashing, wave, concentric
-//! circles, W wave, spectrum cycle) and the matrix map.
+//! # Lighting modes
+//!
+//! [`Device::modes`] lists OpenRGB's 13 modes in its order: Static,
+//! Spectrum Cycle, Breathing, React, Ripple, Radar, Fireworks, Flashing,
+//! Wave, Rainbow Wave, Concentric Circles, W Wave and Direct. Every effect
+//! is `SetLightingConfig`: start packet, the 117-byte lighting
+//! configuration report with the mode's slot filled in (colour, random
+//! flag, direction, speed, brightness; OpenRGB zeroes the other slots),
+//! end packet, with the 5 ms / 5 ms / 10 ms pauses. The colour is the mode
+//! colour for effects with their own colours and the first LED's colour
+//! otherwise (OpenRGB passes `colors[0]`); direction Left means
+//! counter-clockwise, everything else clockwise, and every mode starts on
+//! Left, as in OpenRGB. "Direct" selects custom mode 9 and sends the
+//! per-key colours like `set_colors`. After an effect the next
+//! `set_colors` selects custom mode again. The protocol has no save
+//! command and none is sent; no mode carries `AUTOMATIC_SAVE`.
+//!
+//! Skipped from OpenRGB: the matrix map.
 
 use std::io;
 use std::path::Path;
@@ -49,6 +64,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "aoc_keyboard";
@@ -63,10 +79,20 @@ const USAGE: u16 = 0xFF19;
 
 const MODE_CUSTOM: u8 = 0x09;
 const BRIGHTNESS_HIGH: u8 = 0x03;
-/// `AOC_KEYBOARD_DIRECTION_COUNTERCLOCKWISE`: OpenRGB's default direction
-/// value 0 is `MODE_DIRECTION_LEFT`, which maps to it.
+/// `AOC_KEYBOARD_DIRECTION_COUNTERCLOCKWISE`: `MODE_DIRECTION_LEFT`, which
+/// is also OpenRGB's initial direction, maps to it.
 const DIRECTION_COUNTERCLOCKWISE: u8 = 0x01;
+/// `AOC_KEYBOARD_DIRECTION_CLOCKWISE`.
+const DIRECTION_CLOCKWISE: u8 = 0x00;
 const SINGLE_COLOR: u8 = 0x00;
+/// `AOC_KEYBOARD_RANDOM`.
+const RANDOM_COLOR: u8 = 0x01;
+/// `AOC_KEYBOARD_SPEED_SLOW`, `_MEDIUM` and `_FAST`.
+const SPEED_SLOW: u32 = 0x03;
+const SPEED_MEDIUM: u32 = 0x02;
+const SPEED_FAST: u32 = 0x01;
+/// `AOC_KEYBOARD_BRIGHTNESS_OFF`.
+const BRIGHTNESS_OFF: u32 = 0x00;
 
 const PACKET_SIZE: usize = 64;
 const CONFIG_SIZE: usize = 117;
@@ -212,10 +238,16 @@ fn custom_report(colors: &[Rgb]) -> [u8; CUSTOM_SIZE] {
     report
 }
 
-/// `SendLightingConfigPacket` for the custom mode, as OpenRGB's
-/// `DeviceUpdateMode` builds it for "Direct": single colour (the first
-/// LED's), counter-clockwise, speed 0, high brightness.
-fn config_report(mode: u8, color: Rgb, random: u8, brightness: u8, speed: u8) -> [u8; CONFIG_SIZE] {
+/// `SendLightingConfigPacket`: the slot of `mode` holds the colour, random
+/// flag, direction, speed and brightness; every other slot is zero.
+fn config_report(
+    mode: u8,
+    color: Rgb,
+    random: u8,
+    brightness: u8,
+    speed: u8,
+    direction: u8,
+) -> [u8; CONFIG_SIZE] {
     let mut report = [0u8; CONFIG_SIZE];
     report[0x00] = 0x14;
     report[0x01] = 0x01;
@@ -226,7 +258,7 @@ fn config_report(mode: u8, color: Rgb, random: u8, brightness: u8, speed: u8) ->
     report[slot + 1] = color.g;
     report[slot + 2] = color.b;
     report[slot + 3] = random;
-    report[slot + 4] = DIRECTION_COUNTERCLOCKWISE;
+    report[slot + 4] = direction;
     report[slot + 5] = speed;
     report[slot + 6] = brightness;
 
@@ -237,6 +269,63 @@ fn config_report(mode: u8, color: Rgb, random: u8, brightness: u8, speed: u8) ->
     report[CONFIG_SIZE - 1] = (checksum >> 8) as u8;
 
     report
+}
+
+/// A mode with brightness, speed and (optionally) one colour of its own,
+/// like the effects of `RGBController_AOCKeyboard`'s constructor. Their
+/// colour option comes first when the mode has a colour of its own, so the
+/// initial colour mode is the one OpenRGB sets.
+fn effect(name: &str, value: u8, own_color: bool, random: bool) -> ModeInfo {
+    let mut mode = ModeInfo::new(name, u32::from(value))
+        .with_brightness(
+            BRIGHTNESS_OFF,
+            u32::from(BRIGHTNESS_HIGH),
+            u32::from(BRIGHTNESS_HIGH),
+        )
+        .with_speed(SPEED_SLOW, SPEED_FAST, SPEED_MEDIUM);
+
+    if own_color {
+        mode = mode.with_mode_colors(1, 1, &[Rgb::BLACK]);
+    }
+    if random {
+        mode = mode.with_random_colors();
+    }
+
+    mode
+}
+
+/// The mode list of `RGBController_AOCKeyboard`.
+fn aoc_modes() -> Vec<ModeInfo> {
+    let left_right =
+        |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Left);
+
+    vec![
+        ModeInfo::new("Static", 0x00)
+            .with_brightness(
+                BRIGHTNESS_OFF,
+                u32::from(BRIGHTNESS_HIGH),
+                u32::from(BRIGHTNESS_HIGH),
+            )
+            .with_mode_colors(1, 1, &[Rgb::BLACK]),
+        effect("Spectrum Cycle", 0x00, false, true),
+        effect("Breathing", 0x01, true, true),
+        effect("React", 0x02, true, true),
+        effect("Ripple", 0x04, true, true),
+        left_right(effect("Radar", 0x05, true, true)),
+        effect("Fireworks", 0x06, true, true),
+        effect("Flashing", 0x07, true, true),
+        left_right(effect("Wave", 0x08, true, false)),
+        left_right(effect("Rainbow Wave", 0x08, false, true)),
+        left_right(effect("Concentric Circles", 0x0A, true, true)),
+        effect("W Wave", 0x0B, true, true),
+        ModeInfo::new("Direct", u32::from(MODE_CUSTOM))
+            .with_brightness(
+                BRIGHTNESS_OFF,
+                u32::from(BRIGHTNESS_HIGH),
+                u32::from(BRIGHTNESS_HIGH),
+            )
+            .with_per_led_colors(),
+    ]
 }
 
 /// Report output, so the write sequences can be tested.
@@ -268,18 +357,30 @@ struct AocDevice<S: Sink> {
 }
 
 impl<S: Sink> AocDevice<S> {
-    /// `SetLightingConfig` (start, config, end) for the custom mode.
-    fn select_custom_mode(&mut self, first: Rgb) -> io::Result<()> {
-        let config = config_report(MODE_CUSTOM, first, SINGLE_COLOR, BRIGHTNESS_HIGH, 0);
-
+    /// `SetLightingConfig`: start, the lighting configuration report, end.
+    fn send_config(&mut self, config: &[u8; CONFIG_SIZE]) -> io::Result<()> {
         self.sink.write_output(&frame_packet(false))?;
         self.sink.pause(Duration::from_millis(5));
-        self.sink.send_feature(&config)?;
+        self.sink.send_feature(config)?;
         self.sink.pause(Duration::from_millis(5));
         self.sink.write_output(&frame_packet(true))?;
         self.sink.pause(Duration::from_millis(10));
 
         Ok(())
+    }
+
+    /// `SetLightingConfig` for the custom mode, as OpenRGB's
+    /// `DeviceUpdateMode` sends it for "Direct": single colour (the first
+    /// LED's), counter-clockwise, speed 0.
+    fn select_custom_mode(&mut self, first: Rgb, brightness: u8) -> io::Result<()> {
+        self.send_config(&config_report(
+            MODE_CUSTOM,
+            first,
+            SINGLE_COLOR,
+            brightness,
+            0,
+            DIRECTION_COUNTERCLOCKWISE,
+        ))
     }
 
     /// `SetCustom` (start, custom colours, end).
@@ -293,6 +394,18 @@ impl<S: Sink> AocDevice<S> {
 
         Ok(())
     }
+
+    fn check_colors(&self, colors: &[Rgb]) -> Result<(), Error> {
+        if colors.len() == KEYS.len() {
+            Ok(())
+        } else {
+            Err(Error::config(format!(
+                "{DEVICE_NAME}: expected {} colours, got {}",
+                KEYS.len(),
+                colors.len()
+            )))
+        }
+    }
 }
 
 impl<S: Sink + Send> Device for AocDevice<S> {
@@ -301,24 +414,80 @@ impl<S: Sink + Send> Device for AocDevice<S> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        if colors.len() != KEYS.len() {
-            return Err(Error::config(format!(
-                "{DEVICE_NAME}: expected {} colours, got {}",
-                KEYS.len(),
-                colors.len()
-            )));
-        }
+        self.check_colors(colors)?;
 
         let name = self.info.name.clone();
         let context = || format!("writing the colours of {name}");
 
         if !self.custom_selected {
-            self.select_custom_mode(colors[0])
+            self.select_custom_mode(colors[0], BRIGHTNESS_HIGH)
                 .map_err(|err| Error::io(context(), err))?;
             self.custom_selected = true;
         }
 
         self.send_custom(colors)
+            .map_err(|err| Error::io(context(), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        aoc_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = aoc_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{DEVICE_NAME}: no mode {index}")))?;
+        self.check_colors(colors)?;
+
+        let name = self.info.name.clone();
+        let context = || format!("setting the mode of {name}");
+        let brightness = settings.brightness as u8;
+
+        if mode.name == "Direct" {
+            self.select_custom_mode(colors[0], brightness)
+                .map_err(|err| Error::io(context(), err))?;
+            self.send_custom(colors)
+                .map_err(|err| Error::io(context(), err))?;
+            self.custom_selected = true;
+
+            return Ok(());
+        }
+
+        // OpenRGB passes the mode's own colour only in the mode-specific
+        // colour mode and the first LED's colour otherwise.
+        let color = match settings.colors.first() {
+            Some(&color) if settings.color_mode == ColorMode::ModeSpecific => color,
+            _ => colors[0],
+        };
+        let random = if settings.color_mode == ColorMode::Random {
+            RANDOM_COLOR
+        } else {
+            SINGLE_COLOR
+        };
+        let direction = if settings.direction == Direction::Left {
+            DIRECTION_COUNTERCLOCKWISE
+        } else {
+            DIRECTION_CLOCKWISE
+        };
+        let config = config_report(
+            mode.value as u8,
+            color,
+            random,
+            brightness,
+            settings.speed as u8,
+            direction,
+        );
+
+        // The keyboard leaves custom mode, so the next `set_colors` has to
+        // select it again.
+        self.custom_selected = false;
+        self.send_config(&config)
             .map_err(|err| Error::io(context(), err))
     }
 }
@@ -446,6 +615,7 @@ mod tests {
     use super::*;
     use crate::dmi::DmiInfo;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
 
@@ -586,7 +756,7 @@ mod tests {
 
     #[test]
     fn config_report_for_custom_mode() {
-        let report = config_report(MODE_CUSTOM, Rgb::new(1, 2, 3), 0, 3, 0);
+        let report = config_report(MODE_CUSTOM, Rgb::new(1, 2, 3), 0, 3, 0, 1);
 
         assert_eq!(report.len(), 117);
         assert_eq!(report[..2], [0x14, 0x01]);
@@ -599,7 +769,7 @@ mod tests {
         assert_eq!(report[116], ((sum >> 8) & 0xFF) as u8);
 
         // Mode 0 (static) lands in the first slot.
-        let report = config_report(0, Rgb::new(9, 8, 7), 0, 3, 2);
+        let report = config_report(0, Rgb::new(9, 8, 7), 0, 3, 2, 1);
         assert_eq!(report[7..14], [9, 8, 7, 0, 1, 2, 3]);
     }
 
@@ -613,7 +783,7 @@ mod tests {
         let sent = &device.sink.sent;
         let start = Sent::Output(frame_packet(false).to_vec());
         let end = Sent::Output(frame_packet(true).to_vec());
-        let config = Sent::Feature(config_report(9, colors[0], 0, 3, 0).to_vec());
+        let config = Sent::Feature(config_report(9, colors[0], 0, 3, 0, 1).to_vec());
         let custom = Sent::Feature(custom_report(&colors).to_vec());
 
         assert_eq!(
@@ -641,6 +811,244 @@ mod tests {
         assert!(matches!(&device.sink.sent[2], Sent::Feature(data) if data.len() == 361));
 
         assert!(device.set_colors(&colors[..10]).is_err());
+    }
+
+    /// The packets of one `SetLightingConfig`: start, config, end.
+    fn config_sequence(config: [u8; CONFIG_SIZE]) -> Vec<Sent> {
+        vec![
+            Sent::Output(start_bytes()),
+            Sent::Pause(5),
+            Sent::Feature(config.to_vec()),
+            Sent::Pause(5),
+            Sent::Output(end_bytes()),
+            Sent::Pause(10),
+        ]
+    }
+
+    fn set_named(
+        device: &mut AocDevice<Recorder>,
+        name: &str,
+        tweak: impl FnOnce(&mut ModeChoice),
+        colors: &[Rgb],
+    ) {
+        let modes = device.modes();
+        let index = find_mode(&modes, name).unwrap();
+        let mut choice = ModeChoice::new(name);
+        tweak(&mut choice);
+
+        device
+            .set_mode(index, &modes[index].settings(&choice), colors)
+            .unwrap();
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = aoc_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(device().modes(), modes);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Static",
+                "Spectrum Cycle",
+                "Breathing",
+                "React",
+                "Ripple",
+                "Radar",
+                "Fireworks",
+                "Flashing",
+                "Wave",
+                "Rainbow Wave",
+                "Concentric Circles",
+                "W Wave",
+                "Direct"
+            ]
+        );
+
+        let value = |name: &str| modes[find_mode(&modes, name).unwrap()].value;
+        assert_eq!(value("Static"), 0x00);
+        assert_eq!(value("Spectrum Cycle"), 0x00);
+        assert_eq!(value("Ripple"), 0x04);
+        assert_eq!(value("Rainbow Wave"), 0x08);
+        assert_eq!(value("W Wave"), 0x0B);
+        assert_eq!(value("Direct"), 0x09);
+
+        // Static: one colour, brightness, no speed.
+        let static_mode = &modes[0];
+        assert!(!static_mode.has_speed());
+        assert_eq!(static_mode.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(static_mode.defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!(
+            (static_mode.brightness_min, static_mode.brightness_max),
+            (0, 3)
+        );
+
+        // Spectrum Cycle: random colours only; speed 3 (slowest) ... 1.
+        let spectrum = &modes[1];
+        assert_eq!(spectrum.color_modes(), vec![ColorMode::Random]);
+        assert_eq!((spectrum.speed_min, spectrum.speed_max), (3, 1));
+        assert_eq!(spectrum.defaults.speed, 2);
+
+        // Breathing: own colour or random, starting on the own colour.
+        let breathing = &modes[2];
+        assert_eq!(
+            breathing.color_modes(),
+            vec![ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert_eq!(breathing.defaults.color_mode, ColorMode::ModeSpecific);
+
+        // Radar and Wave have left/right, Rainbow Wave too; Fireworks none.
+        assert_eq!(
+            modes[5].directions(),
+            vec![Direction::Left, Direction::Right]
+        );
+        assert!(modes[6].directions().is_empty());
+        assert_eq!(modes[9].defaults.color_mode, ColorMode::Random);
+
+        let direct = &modes[12];
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+        assert!(!direct.has_speed() && direct.has_brightness());
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    #[test]
+    fn effect_with_colour_speed_brightness_and_direction() {
+        let mut device = device();
+        let colors = vec![Rgb::new(5, 6, 7); 104];
+
+        set_named(
+            &mut device,
+            "Radar",
+            |choice| {
+                choice.colors = Some(vec![Rgb::new(10, 20, 30)]);
+                choice.speed = Some(1);
+                choice.brightness = Some(2);
+                choice.direction = Some(Direction::Right);
+            },
+            &colors,
+        );
+
+        let config = config_report(0x05, Rgb::new(10, 20, 30), 0, 2, 1, DIRECTION_CLOCKWISE);
+        assert_eq!(device.sink.sent, config_sequence(config));
+        // Slot of mode 5: 7 + 45.
+        assert_eq!(config[6], 0x05);
+        assert_eq!(config[52..59], [10, 20, 30, 0, 0, 1, 2]);
+        assert!(config[7..52].iter().all(|&byte| byte == 0));
+
+        // Left is counter-clockwise, and every mode starts on it.
+        device.sink.sent.clear();
+        set_named(&mut device, "Radar", |_| {}, &colors);
+        let config = config_report(0x05, Rgb::BLACK, 0, 3, 2, DIRECTION_COUNTERCLOCKWISE);
+        assert_eq!(device.sink.sent, config_sequence(config));
+        assert_eq!(config[56], 1);
+    }
+
+    #[test]
+    fn random_colours_and_per_led_colour_fallback() {
+        let mut device = device();
+        let colors = vec![Rgb::new(5, 6, 7); 104];
+
+        // Random: the random flag, and OpenRGB passes colors[0].
+        set_named(
+            &mut device,
+            "Breathing",
+            |choice| choice.color_mode = Some(ColorMode::Random),
+            &colors,
+        );
+        let config = config_report(0x01, Rgb::new(5, 6, 7), 1, 3, 2, DIRECTION_COUNTERCLOCKWISE);
+        assert_eq!(device.sink.sent, config_sequence(config));
+        assert_eq!(config[16..23], [5, 6, 7, 1, 1, 2, 3]);
+
+        // Spectrum Cycle is static mode 0 with the random flag.
+        device.sink.sent.clear();
+        set_named(&mut device, "Spectrum Cycle", |_| {}, &colors);
+        let config = config_report(0x00, Rgb::new(5, 6, 7), 1, 3, 2, DIRECTION_COUNTERCLOCKWISE);
+        assert_eq!(device.sink.sent, config_sequence(config));
+        assert_eq!(config[7..14], [5, 6, 7, 1, 1, 2, 3]);
+    }
+
+    #[test]
+    fn static_mode_uses_its_colour_and_no_speed() {
+        let mut device = device();
+
+        set_named(
+            &mut device,
+            "Static",
+            |choice| choice.colors = Some(vec![Rgb::new(1, 2, 3)]),
+            &[Rgb::WHITE; 104],
+        );
+
+        let config = config_report(0x00, Rgb::new(1, 2, 3), 0, 3, 0, DIRECTION_COUNTERCLOCKWISE);
+        assert_eq!(device.sink.sent, config_sequence(config));
+    }
+
+    #[test]
+    fn direct_mode_selects_custom_then_sends_colors() {
+        let mut device = device();
+        let colors = vec![Rgb::new(5, 6, 7); 104];
+
+        set_named(
+            &mut device,
+            "Direct",
+            |choice| choice.brightness = Some(1),
+            &colors,
+        );
+
+        let mut expected = config_sequence(config_report(
+            9,
+            colors[0],
+            0,
+            1,
+            0,
+            DIRECTION_COUNTERCLOCKWISE,
+        ));
+        expected.extend([
+            Sent::Output(start_bytes()),
+            Sent::Pause(5),
+            Sent::Feature(custom_report(&colors).to_vec()),
+            Sent::Pause(5),
+            Sent::Output(end_bytes()),
+            Sent::Pause(5),
+        ]);
+        assert_eq!(device.sink.sent, expected);
+        assert!(device.custom_selected);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(5, 6, 7); 104];
+
+        let mut fresh = device();
+        fresh.set_colors(&colors).unwrap();
+        let expected = std::mem::take(&mut fresh.sink.sent);
+
+        let mut device = device();
+        device.set_colors(&colors).unwrap();
+        assert!(device.custom_selected);
+
+        set_named(&mut device, "Wave", |_| {}, &colors);
+        assert!(!device.custom_selected);
+
+        device.sink.sent.clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(device.sink.sent.len(), 12);
+        assert!(
+            matches!(&device.sink.sent[2], Sent::Feature(data) if data.len() == 117 && data[6] == 9)
+        );
+        assert_eq!(device.sink.sent, expected);
+    }
+
+    #[test]
+    fn bad_mode_requests_send_nothing() {
+        let mut device = device();
+        let settings = ModeSettings::default();
+
+        assert!(device.set_mode(13, &settings, &[Rgb::BLACK; 104]).is_err());
+        assert!(device.set_mode(0, &settings, &[Rgb::BLACK; 3]).is_err());
+        assert!(device.sink.sent.is_empty());
     }
 
     fn start_bytes() -> Vec<u8> {

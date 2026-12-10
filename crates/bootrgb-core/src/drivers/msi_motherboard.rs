@@ -62,8 +62,31 @@
 //!   changed, then one report 0x51 per output (JAF, JARGB 1-3, IO shield).
 //!
 //! The save flag (last byte of the 0x52 packets, "save to flash") is
-//! always 0; OpenRGB's "Save to device" is not ported, nor are the
-//! hardware effect modes.
+//! always 0; OpenRGB's "Save to device" (`DeviceSaveMode()`, the
+//! `MODE_FLAG_MANUAL_SAVE` of every effect) is not ported.
+//!
+//! # Lighting modes
+//!
+//! The lists of `SetupModes()` (`msi_motherboard/modes.rs`): 22 modes on
+//! 112 bytes, 21 on 162 bytes (its "Direct" is the static effect with a
+//! brightness), 23 on 185 bytes (22 without "Direct" on boards without a
+//! direct mode) and only "Direct" on 761 bytes. Speed is 0-2, brightness
+//! 0-10 as in OpenRGB. `set_mode` sends what `DeviceUpdateMode()` sends:
+//!
+//! - "Direct" (`MSI_MODE_DIRECT_DUMMY`): what `set_colors` does; on
+//!   185-byte per-LED boards the enable packet is sent again first, as
+//!   `SetDirectMode(true)` does.
+//! - every other mode: `SetMode()` and `SetZoneColor()` with the per-LED
+//!   colours on the settings OpenRGB keeps (112/162 bytes: every LED; 185
+//!   bytes: the first LED of every zone with LEDs) and one report 0x52 with
+//!   the save flag 0; on 185 bytes the controller's current settings are
+//!   read back and re-sent first, as in `Update()`. The settings stay with
+//!   the device, like OpenRGB's `data`, so later modes build on them.
+//!
+//! OpenRGB's `GetDeviceConfig()`, which copies the speed, brightness and
+//! colour mode the board runs at start into the matching mode, is not
+//! ported: the initial settings are the constructor's, whatever the board
+//! ran before.
 //!
 //! # Zones
 //!
@@ -74,6 +97,7 @@
 //! as black, which is what OpenRGB sends for them.
 
 mod boards;
+mod modes;
 mod protocol;
 
 use std::io;
@@ -86,10 +110,11 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use boards::{Board185, Board761, DirectMode};
-use protocol::Layout185;
+use protocol::{Effect, Layout185};
 
 const DRIVER_NAME: &str = "msi_motherboard";
 const VENDOR: &str = "MSI";
@@ -144,7 +169,9 @@ impl Transport for HidDevice {
 /// The controller generation and its state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Controller {
-    V112,
+    V112 {
+        settings: Vec<u8>,
+    },
     V162 {
         settings: Vec<u8>,
     },
@@ -165,7 +192,7 @@ enum Controller {
 impl Controller {
     fn size_label(&self) -> &'static str {
         match self {
-            Controller::V112 => "112-byte",
+            Controller::V112 { .. } => "112-byte",
             Controller::V162 { .. } => "162-byte",
             Controller::V185 { .. } => "185-byte",
             Controller::V761 { .. } => "761-byte",
@@ -208,7 +235,7 @@ fn zones_of(controller: &Controller, pid: u16) -> Vec<(u8, ZoneInfo)> {
     use protocol::*;
 
     match controller {
-        Controller::V112 => boards::ZONES_112
+        Controller::V112 { .. } => boards::ZONES_112
             .iter()
             .map(|&zone| {
                 let leds = if zone == ZONE_ON_BOARD_LED_0 {
@@ -382,7 +409,9 @@ fn identify<T: Transport>(
 
     if fits(protocol::SIZE_112) {
         return Ok(Identified {
-            controller: Controller::V112,
+            controller: Controller::V112 {
+                settings: protocol::settings_packet(&buffer, protocol::SIZE_112),
+            },
             pid: product_id,
         });
     }
@@ -449,7 +478,9 @@ impl<T: Transport> MysticLightDevice<T> {
         }
     }
 
-    fn show(&mut self, colors: &[Rgb]) -> io::Result<()> {
+    /// `(zone type, colours)` of every zone; `colors` holds
+    /// `info.led_count()` colours.
+    fn split<'a>(&self, colors: &'a [Rgb]) -> Vec<(u8, &'a [Rgb])> {
         let mut zones: Vec<(u8, &[Rgb])> = Vec::with_capacity(self.zone_types.len());
         let mut start = 0;
 
@@ -458,8 +489,14 @@ impl<T: Transport> MysticLightDevice<T> {
             start += info.led_count;
         }
 
+        zones
+    }
+
+    fn show(&mut self, colors: &[Rgb]) -> io::Result<()> {
+        let zones = self.split(colors);
+
         match &mut self.controller {
-            Controller::V112 => {
+            Controller::V112 { .. } => {
                 let packet = protocol::direct_packet_112(&zones);
                 self.transport.send_feature(&packet)?;
             }
@@ -503,14 +540,7 @@ impl<T: Transport> MysticLightDevice<T> {
                     }
                     _ => {
                         let packet = layout.static_packet(settings, &zones);
-                        // Update(): the controller's own settings go back
-                        // first, then the new ones.
-                        let mut current = packet.clone();
-                        let _ = self.transport.get_feature(&mut current);
-                        current[0] = protocol::REPORT_CONFIG;
-                        current[protocol::SIZE_185 - 1] = 0;
-                        self.transport.send_feature(&current)?;
-                        self.transport.send_feature(&packet)?;
+                        send_settings_185(&mut self.transport, &packet)?;
                         *settings = packet;
                     }
                 }
@@ -553,6 +583,61 @@ impl<T: Transport> MysticLightDevice<T> {
 }
 
 impl<T: Transport> MysticLightDevice<T> {
+    /// `DeviceUpdateMode()` of an effect: `SetMode()` and `SetZoneColor()`
+    /// on the kept settings, then `Update(false)`.
+    fn show_effect(&mut self, effect: Effect, colors: &[Rgb]) -> Result<(), Error> {
+        use protocol::{zone_offset_112, zone_offset_162, SIZE_112, SIZE_162};
+
+        let zones = self.split(colors);
+        let result = match &mut self.controller {
+            Controller::V112 { settings } => {
+                let packet = protocol::legacy_mode_packet(
+                    settings,
+                    SIZE_112,
+                    zone_offset_112,
+                    &zones,
+                    effect,
+                );
+                let result = self.transport.send_feature(&packet).map(drop);
+                *settings = packet;
+                result
+            }
+            Controller::V162 { settings } => {
+                let packet = protocol::legacy_mode_packet(
+                    settings,
+                    SIZE_162,
+                    zone_offset_162,
+                    &zones,
+                    effect,
+                );
+                let result = self.transport.send_feature(&packet).map(drop);
+                *settings = packet;
+                result
+            }
+            Controller::V185 {
+                layout,
+                settings,
+                per_led_enabled,
+                ..
+            } => {
+                // SetDirectMode(false): per-LED data must be enabled again.
+                *per_led_enabled = false;
+                let packet = layout.mode_packet(settings, &zones, effect);
+                let result = send_settings_185(&mut self.transport, &packet);
+                *settings = packet;
+                result
+            }
+            Controller::V761 { .. } => {
+                return Err(Error::unsupported(format!(
+                    "{}: the 761-byte controller has no effects",
+                    self.info.name
+                )))
+            }
+        };
+
+        result.map_err(|err| Error::io(format!("writing the mode of {}", self.info.name), err))
+    }
+
     #[cfg(test)]
     fn transport(&self) -> &T {
         &self.transport
@@ -627,6 +712,68 @@ impl<T: Transport + Send> Device for MysticLightDevice<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        match &self.controller {
+            Controller::V112 { .. } => modes::modes_112(),
+            Controller::V162 { .. } => modes::modes_162(),
+            Controller::V185 { layout, .. } => {
+                modes::modes_185(layout.board.direct != DirectMode::Disabled)
+            }
+            Controller::V761 { .. } => modes::modes_761(),
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(mode) = self.modes().into_iter().nth(index) else {
+            return Err(Error::NotFound(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        };
+
+        if mode.value == u32::from(protocol::MODE_DIRECT_DUMMY) {
+            // SetDirectMode(true) sends the per-LED enable packet again.
+            if let Controller::V185 {
+                per_led_enabled, ..
+            } = &mut self.controller
+            {
+                *per_led_enabled = false;
+            }
+            return self.set_colors(colors);
+        }
+
+        // The colours go into the packet whatever the colour mode, as in
+        // OpenRGB; with random colours the custom colour flag is cleared.
+        let expected = self.info.led_count();
+        let black;
+        let colors = if colors.len() == expected {
+            colors
+        } else if settings.color_mode == ColorMode::PerLed {
+            return Err(Error::config(format!(
+                "{}: expected {expected} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        } else {
+            black = vec![Rgb::BLACK; expected];
+            &black
+        };
+
+        let effect = Effect {
+            mode: mode.value as u8,
+            speed: settings.speed.min(u32::from(u8::MAX)) as u8,
+            brightness: settings.brightness.min(u32::from(u8::MAX)) as u8,
+            random: settings.color_mode == ColorMode::Random,
+        };
+
+        self.show_effect(effect, colors)
+    }
 }
 
 fn is_supported(info: &HidDeviceInfo) -> bool {
@@ -637,6 +784,19 @@ fn is_supported(info: &HidDeviceInfo) -> bool {
         && (info.has_usage(USAGE_PAGE, USAGE) || info.has_usage(USAGE_PAGE_X870, USAGE_X870));
 
     msi || common
+}
+
+/// `Update(false)` of the 185-byte controller outside direct mode: the
+/// controller's own settings are read back and sent first (unsaved), then
+/// the new ones, as Mystic Light does.
+fn send_settings_185<T: Transport>(transport: &mut T, packet: &[u8]) -> io::Result<()> {
+    let mut current = packet.to_vec();
+    let _ = transport.get_feature(&mut current);
+    current[0] = protocol::REPORT_CONFIG;
+    current[protocol::SIZE_185 - 1] = 0;
+    transport.send_feature(&current)?;
+    transport.send_feature(packet)?;
+    Ok(())
 }
 
 /// `ReadName()` of the 761-byte controller: USB manufacturer and product.

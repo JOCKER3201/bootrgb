@@ -40,9 +40,25 @@
 //! it; here all five colours are known up front, so every packet carries the
 //! final colours.
 //!
+//! Lighting modes (`RGBController_RGBFusion2GPU`): the nine modes of OpenRGB
+//! in its order ("Direct", "Pulse", "Flash", "Double Flash", "Color Cycle",
+//! "Gradient", "Wave", "Color Shift", "Tricolor"; "Direct" is the Static
+//! mode), the same for every card, without zone-specific modes.
+//! [`Device::set_mode`] sends what `DeviceUpdateMode` (`DeviceUpdateLEDs`)
+//! sends, `SetZone` for the five zones in order: the mode packet and the
+//! colour packet(s) of `SetMode` (Direct, Pulse, Flash, Double Flash,
+//! Gradient, Wave; Pulse always at full brightness and Gradient with the
+//! flag 0x08), only the mode packet (Color Cycle), or the mode packet and
+//! four colour banks `0xB0 + 4 * zone` (Color Shift with the colour count as
+//! flag, Tricolor with the flag 0x08; colours beyond the mode's are black,
+//! OpenRGB sends uninitialised memory there). "Direct" is the Static path of
+//! [`Device::set_colors`], with the brightness the mode offers (0x63 by
+//! default). "Pulse" has no brightness flag in OpenRGB (its brightness stays
+//! at the maximum) and keeps that. All modes carry OpenRGB's
+//! `MODE_FLAG_MANUAL_SAVE`, which is not ported.
+//!
 //! Never sent: the "save" packet `AA 00 ...` that OpenRGB's "save to device"
-//! uses. The other modes (pulse, flash, gradient, wave, colour shift, ...)
-//! are effects and not part of bootrgb.
+//! uses.
 
 use std::collections::HashMap;
 use std::io;
@@ -51,6 +67,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::ATI_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -69,7 +86,21 @@ const QUERY: u8 = 0xAB;
 
 /// OpenRGB's Direct mode is the controller's Static mode.
 const MODE_STATIC: u8 = 0x01;
+const MODE_BREATHING: u8 = 0x02;
+const MODE_COLOR_CYCLE: u8 = 0x03;
+const MODE_FLASHING: u8 = 0x04;
+const MODE_GRADIENT: u8 = 0x05;
+const MODE_COLOR_SHIFT: u8 = 0x06;
+const MODE_WAVE: u8 = 0x07;
+const MODE_DUAL_FLASHING: u8 = 0x08;
+const MODE_TRICOLOR: u8 = 0x0B;
+
 const BRIGHTNESS_MAX: u8 = 0x63;
+const SPEED_SLOWEST: u32 = 0x00;
+const SPEED_NORMAL: u32 = 0x02;
+const SPEED_FASTEST: u32 = 0x05;
+/// Colours the controller takes in a colour bank set (four packets of two).
+const BANK_COLORS: usize = 8;
 /// The Direct mode has no speed; OpenRGB leaves the mode's speed at 0.
 const SPEED_NONE: u8 = 0;
 const MYSTERY_FLAG: u8 = 0x00;
@@ -308,25 +339,50 @@ fn probe(port: &mut dyn Port) -> Answer {
     }
 }
 
-/// The 16 bytes OpenRGB's `SetMode` sends for a zone in Static mode: the
-/// mode packet and the colour packet. `colors` are the colours of all five
-/// zones.
-fn zone_packets(zone: usize, colors: &[Rgb; ZONES]) -> [[u8; PACKET_LEN]; 2] {
-    let mode_packet = [
-        REG_MODE,
-        MODE_STATIC,
-        SPEED_NONE,
-        BRIGHTNESS_MAX,
-        MYSTERY_FLAG,
-        zone as u8 + 1,
-        0x00,
-        0x00,
-    ];
+/// What the mode packet of a zone carries.
+#[derive(Clone, Copy)]
+struct ZoneParams {
+    mode: u8,
+    speed: u8,
+    brightness: u8,
+    /// OpenRGB's `mystery_flag`.
+    flag: u8,
+}
 
+impl ZoneParams {
+    /// The Static mode as `set_colors` and OpenRGB's Direct mode send it.
+    fn direct(brightness: u8) -> ZoneParams {
+        ZoneParams {
+            mode: MODE_STATIC,
+            speed: SPEED_NONE,
+            brightness,
+            flag: MYSTERY_FLAG,
+        }
+    }
+
+    /// The mode packet: `88 mode speed brightness flag zone+1 00 00`.
+    fn packet(&self, zone: usize) -> [u8; PACKET_LEN] {
+        [
+            REG_MODE,
+            self.mode,
+            self.speed,
+            self.brightness,
+            self.flag,
+            zone as u8 + 1,
+            0x00,
+            0x00,
+        ]
+    }
+}
+
+/// The two packets OpenRGB's `SetMode` sends for a zone: the mode packet and
+/// the colour packet. `colors` are the colours of all five zones.
+fn zone_packets(zone: usize, params: &ZoneParams, colors: &[Rgb; ZONES]) -> [[u8; PACKET_LEN]; 2] {
+    let mode = params.mode;
     let color_packet = match zone {
         0 | 1 => [
             REG_COLOR_LEFT_MID,
-            MODE_STATIC,
+            mode,
             colors[0].r,
             colors[0].g,
             colors[0].b,
@@ -336,7 +392,7 @@ fn zone_packets(zone: usize, colors: &[Rgb; ZONES]) -> [[u8; PACKET_LEN]; 2] {
         ],
         2 => [
             REG_COLOR_RIGHT,
-            MODE_STATIC,
+            mode,
             colors[2].r,
             colors[2].g,
             colors[2].b,
@@ -356,18 +412,153 @@ fn zone_packets(zone: usize, colors: &[Rgb; ZONES]) -> [[u8; PACKET_LEN]; 2] {
         ],
     };
 
-    [mode_packet, color_packet]
+    [params.packet(zone), color_packet]
 }
 
-/// Writes the five zones in order. Nothing is saved.
-fn write_zones(port: &mut dyn Port, colors: &[Rgb; ZONES]) -> io::Result<()> {
+/// The four colour banks (`0xB0 + 4 * zone` and the next three) of Color
+/// Shift and Tricolor, two colours each; colours the mode lacks are black.
+fn bank_packets(zone: usize, mode: u8, colors: &[Rgb]) -> [[u8; PACKET_LEN]; 4] {
+    let color = |index: usize| colors.get(index).copied().unwrap_or(Rgb::BLACK);
+    let bank = 0xB0 + (zone as u8) * 4;
+
+    std::array::from_fn(|index| {
+        let (first, second) = (color(index * 2), color(index * 2 + 1));
+        [
+            bank + index as u8,
+            mode,
+            first.r,
+            first.g,
+            first.b,
+            second.r,
+            second.g,
+            second.b,
+        ]
+    })
+}
+
+/// Writes the five zones in order as the Static mode. Nothing is saved.
+fn write_zones(port: &mut dyn Port, colors: &[Rgb; ZONES], brightness: u8) -> io::Result<()> {
+    let params = ZoneParams::direct(brightness);
+
     for zone in 0..ZONES {
-        for packet in zone_packets(zone, colors) {
+        for packet in zone_packets(zone, &params, colors) {
             port.write(&packet)?;
         }
     }
 
     Ok(())
+}
+
+/// OpenRGB `DeviceUpdateMode` (`DeviceUpdateLEDs`, then `SetZone` for every
+/// zone in order) for every mode but Direct. Nothing is saved.
+fn write_mode(
+    port: &mut dyn Port,
+    mode: u8,
+    settings: &ModeSettings,
+    colors: &[Rgb; ZONES],
+) -> io::Result<()> {
+    let speed = settings.speed.min(u32::from(u8::MAX)) as u8;
+    let brightness = settings.brightness.min(u32::from(u8::MAX)) as u8;
+    let mode_colors: &[Rgb] = if settings.color_mode == ColorMode::ModeSpecific {
+        &settings.colors
+    } else {
+        &[]
+    };
+    let params = ZoneParams {
+        mode,
+        speed,
+        brightness,
+        flag: MYSTERY_FLAG,
+    };
+
+    for zone in 0..ZONES {
+        match mode {
+            MODE_STATIC | MODE_FLASHING | MODE_DUAL_FLASHING | MODE_WAVE => {
+                for packet in zone_packets(zone, &params, colors) {
+                    port.write(&packet)?;
+                }
+            }
+            MODE_BREATHING => {
+                let params = ZoneParams {
+                    brightness: BRIGHTNESS_MAX,
+                    ..params
+                };
+                for packet in zone_packets(zone, &params, colors) {
+                    port.write(&packet)?;
+                }
+            }
+            MODE_GRADIENT => {
+                let params = ZoneParams {
+                    flag: 0x08,
+                    ..params
+                };
+                for packet in zone_packets(zone, &params, colors) {
+                    port.write(&packet)?;
+                }
+            }
+            MODE_COLOR_CYCLE => port.write(&params.packet(zone))?,
+            MODE_COLOR_SHIFT | MODE_TRICOLOR => {
+                let flag = if mode == MODE_COLOR_SHIFT {
+                    mode_colors.len().min(BANK_COLORS) as u8
+                } else {
+                    0x08
+                };
+                port.write(&ZoneParams { flag, ..params }.packet(zone))?;
+                for packet in bank_packets(zone, mode, mode_colors) {
+                    port.write(&packet)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// The modes of `RGBController_RGBFusion2GPU`, the same for every card.
+fn fusion2_modes() -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let brightness = |mode: ModeInfo| {
+        mode.with_brightness(0, u32::from(BRIGHTNESS_MAX), u32::from(BRIGHTNESS_MAX))
+    };
+
+    // Pulse has the brightness range and value of OpenRGB but not its flag
+    let mut pulse = speed(ModeInfo::new("Pulse", u32::from(MODE_BREATHING)).with_per_led_colors());
+    pulse.brightness_max = u32::from(BRIGHTNESS_MAX);
+    pulse.defaults.brightness = u32::from(BRIGHTNESS_MAX);
+
+    vec![
+        brightness(ModeInfo::new("Direct", u32::from(MODE_STATIC)).with_per_led_colors()),
+        pulse,
+        brightness(speed(
+            ModeInfo::new("Flash", u32::from(MODE_FLASHING)).with_per_led_colors(),
+        )),
+        brightness(speed(
+            ModeInfo::new("Double Flash", u32::from(MODE_DUAL_FLASHING)).with_per_led_colors(),
+        )),
+        brightness(speed(ModeInfo::new(
+            "Color Cycle",
+            u32::from(MODE_COLOR_CYCLE),
+        ))),
+        brightness(speed(
+            ModeInfo::new("Gradient", u32::from(MODE_GRADIENT)).with_per_led_colors(),
+        )),
+        brightness(speed(ModeInfo::new("Wave", u32::from(MODE_WAVE)))),
+        brightness(speed(
+            ModeInfo::new("Color Shift", u32::from(MODE_COLOR_SHIFT)).with_mode_colors(
+                1,
+                BANK_COLORS,
+                &[Rgb::BLACK; BANK_COLORS],
+            ),
+        )),
+        brightness(speed(
+            ModeInfo::new("Tricolor", u32::from(MODE_TRICOLOR)).with_mode_colors(
+                1,
+                3,
+                &[Rgb::BLACK; 3],
+            ),
+        )),
+    ]
 }
 
 struct GigabyteFusion2Gpu;
@@ -554,14 +745,60 @@ impl Device for Fusion2Gpu {
             address: self.address,
         };
 
-        write_zones(&mut port, &colors)
+        write_zones(&mut port, &colors, BRIGHTNESS_MAX)
             .map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        fusion2_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = fusion2_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+
+        let Ok(colors) = <[Rgb; ZONES]>::try_from(colors) else {
+            return Err(Error::protocol(format!(
+                "{} takes {ZONES} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        };
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: self.address,
+        };
+
+        let result = if mode.name == "Direct" {
+            // The colour path of `set_colors`, with the mode's brightness
+            let brightness = settings.brightness.min(u32::from(BRIGHTNESS_MAX)) as u8;
+            write_zones(&mut port, &colors, brightness)
+        } else {
+            write_mode(&mut port, mode.value as u8, settings, &colors)
+        };
+
+        result.map_err(|err| {
+            Error::io(
+                format!("setting mode {} on {}", mode.name, self.info.name),
+                err,
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb;
     use std::collections::HashSet;
 
@@ -708,27 +945,29 @@ mod tests {
             Rgb::new(13, 14, 15),
         ];
 
+        let direct = ZoneParams::direct(BRIGHTNESS_MAX);
+
         assert_eq!(
-            zone_packets(0, &colors),
+            zone_packets(0, &direct, &colors),
             [[0x88, 1, 0, 0x63, 0, 1, 0, 0], [0xB0, 1, 1, 2, 3, 4, 5, 6]]
         );
         assert_eq!(
-            zone_packets(1, &colors),
+            zone_packets(1, &direct, &colors),
             [[0x88, 1, 0, 0x63, 0, 2, 0, 0], [0xB0, 1, 1, 2, 3, 4, 5, 6]]
         );
         assert_eq!(
-            zone_packets(2, &colors),
+            zone_packets(2, &direct, &colors),
             [[0x88, 1, 0, 0x63, 0, 3, 0, 0], [0xB1, 1, 7, 8, 9, 0, 0, 0]]
         );
         assert_eq!(
-            zone_packets(3, &colors),
+            zone_packets(3, &direct, &colors),
             [
                 [0x88, 1, 0, 0x63, 0, 4, 0, 0],
                 [0x40, 10, 11, 12, 4, 0, 0, 0]
             ]
         );
         assert_eq!(
-            zone_packets(4, &colors),
+            zone_packets(4, &direct, &colors),
             [
                 [0x88, 1, 0, 0x63, 0, 5, 0, 0],
                 [0x40, 13, 14, 15, 5, 0, 0, 0]
@@ -739,7 +978,7 @@ mod tests {
     #[test]
     fn writes_all_zones_in_order_and_never_saves() {
         let mut fake = Fake::default();
-        write_zones(&mut fake, &[Rgb::WHITE; ZONES]).unwrap();
+        write_zones(&mut fake, &[Rgb::WHITE; ZONES], BRIGHTNESS_MAX).unwrap();
 
         assert_eq!(fake.writes.len(), 10);
         assert!(fake.writes.iter().all(|packet| packet.len() == PACKET_LEN));
@@ -753,8 +992,220 @@ mod tests {
             fail_write_at: Some(3),
             ..Fake::default()
         };
-        assert!(write_zones(&mut fake, &[Rgb::WHITE; ZONES]).is_err());
+        assert!(write_zones(&mut fake, &[Rgb::WHITE; ZONES], BRIGHTNESS_MAX).is_err());
         assert_eq!(fake.writes.len(), 3);
+    }
+
+    fn run_mode(name: &str, choice: ModeChoice, colors: &[Rgb; ZONES]) -> Vec<Vec<u8>> {
+        let modes = fusion2_modes();
+        let index = find_mode(&modes, name).unwrap();
+        let settings = modes[index].settings(&choice);
+        let mut fake = Fake::default();
+        write_mode(&mut fake, modes[index].value as u8, &settings, colors).unwrap();
+        fake.writes
+    }
+
+    fn palette() -> [Rgb; ZONES] {
+        [
+            Rgb::new(1, 2, 3),
+            Rgb::new(4, 5, 6),
+            Rgb::new(7, 8, 9),
+            Rgb::new(10, 11, 12),
+            Rgb::new(13, 14, 15),
+        ]
+    }
+
+    #[test]
+    fn the_mode_list_is_consistent_and_matches_openrgb() {
+        let modes = fusion2_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let listed: Vec<(&str, u32)> = modes
+            .iter()
+            .map(|mode| (mode.name.as_str(), mode.value))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Direct", 1),
+                ("Pulse", 2),
+                ("Flash", 4),
+                ("Double Flash", 8),
+                ("Color Cycle", 3),
+                ("Gradient", 5),
+                ("Wave", 7),
+                ("Color Shift", 6),
+                ("Tricolor", 0x0B)
+            ]
+        );
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        assert!(modes.iter().all(|mode| mode.directions().is_empty()));
+
+        // Pulse: speed and per-LED colours, brightness fixed at the maximum
+        let pulse = &modes[1];
+        assert!(pulse.has_speed() && !pulse.has_brightness());
+        assert_eq!(pulse.defaults.brightness, 0x63);
+        assert_eq!(
+            (pulse.speed_min, pulse.speed_max, pulse.defaults.speed),
+            (0, 5, 2)
+        );
+        let settings = pulse.settings(&ModeChoice {
+            brightness: Some(5),
+            ..ModeChoice::new("Pulse")
+        });
+        assert_eq!(settings.brightness, 0x63);
+
+        assert_eq!(modes[4].color_modes(), [ColorMode::None]);
+        assert_eq!((modes[7].colors_min, modes[7].colors_max), (1, 8));
+        assert_eq!(modes[7].defaults.colors.len(), 8);
+        assert_eq!((modes[8].colors_min, modes[8].colors_max), (1, 3));
+        assert_eq!(modes[8].defaults.colors.len(), 3);
+        assert!(modes[1].defaults.color_mode == ColorMode::PerLed);
+    }
+
+    #[test]
+    fn direct_with_a_lower_brightness_changes_only_that_byte() {
+        let mut fake = Fake::default();
+        write_zones(&mut fake, &palette(), 0x20).unwrap();
+        assert_eq!(fake.writes.len(), 10);
+        assert_eq!(fake.writes[0], vec![0x88, 1, 0, 0x20, 0, 1, 0, 0]);
+        assert_eq!(fake.writes[1], vec![0xB0, 1, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn pulse_is_forced_to_full_brightness() {
+        let choice = ModeChoice {
+            speed: Some(4),
+            ..ModeChoice::new("Pulse")
+        };
+        let writes = run_mode("Pulse", choice, &palette());
+        assert_eq!(writes.len(), 10);
+        assert_eq!(writes[0], vec![0x88, 2, 4, 0x63, 0, 1, 0, 0]);
+        assert_eq!(writes[1], vec![0xB0, 2, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(writes[2], vec![0x88, 2, 4, 0x63, 0, 2, 0, 0]);
+        assert_eq!(writes[5], vec![0xB1, 2, 7, 8, 9, 0, 0, 0]);
+        assert_eq!(writes[9], vec![0x40, 13, 14, 15, 5, 0, 0, 0]);
+    }
+
+    #[test]
+    fn flash_and_gradient_use_speed_brightness_and_the_flag() {
+        let choice = ModeChoice {
+            speed: Some(5),
+            brightness: Some(0x30),
+            ..ModeChoice::new("Flash")
+        };
+        let writes = run_mode("Flash", choice, &palette());
+        assert_eq!(writes[0], vec![0x88, 4, 5, 0x30, 0, 1, 0, 0]);
+        assert_eq!(writes[1], vec![0xB0, 4, 1, 2, 3, 4, 5, 6]);
+
+        let writes = run_mode("Gradient", ModeChoice::new("Gradient"), &palette());
+        assert_eq!(writes[0], vec![0x88, 5, 2, 0x63, 0x08, 1, 0, 0]);
+        assert_eq!(writes[1], vec![0xB0, 5, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(writes[6], vec![0x88, 5, 2, 0x63, 0x08, 4, 0, 0]);
+
+        let writes = run_mode("Double Flash", ModeChoice::new("Double Flash"), &palette());
+        assert_eq!(writes[0][1], 8);
+        let writes = run_mode("Wave", ModeChoice::new("Wave"), &palette());
+        assert_eq!(writes[0], vec![0x88, 7, 2, 0x63, 0, 1, 0, 0]);
+        assert_eq!(writes.len(), 10);
+    }
+
+    #[test]
+    fn color_cycle_sends_only_the_mode_packets() {
+        let choice = ModeChoice {
+            speed: Some(1),
+            brightness: Some(10),
+            ..ModeChoice::new("Color Cycle")
+        };
+        let writes = run_mode("Color Cycle", choice, &palette());
+        assert_eq!(writes.len(), 5);
+        for (zone, packet) in writes.iter().enumerate() {
+            assert_eq!(packet, &vec![0x88, 3, 1, 10, 0, zone as u8 + 1, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn color_shift_sends_four_banks_per_zone() {
+        let choice = ModeChoice {
+            colors: Some(vec![
+                Rgb::new(1, 1, 1),
+                Rgb::new(2, 2, 2),
+                Rgb::new(3, 3, 3),
+            ]),
+            ..ModeChoice::new("Color Shift")
+        };
+        let writes = run_mode("Color Shift", choice, &palette());
+        assert_eq!(writes.len(), 25);
+        assert_eq!(writes[0], vec![0x88, 6, 2, 0x63, 3, 1, 0, 0]);
+        assert_eq!(writes[1], vec![0xB0, 6, 1, 1, 1, 2, 2, 2]);
+        assert_eq!(writes[2], vec![0xB1, 6, 3, 3, 3, 0, 0, 0]);
+        assert_eq!(writes[3], vec![0xB2, 6, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(writes[4], vec![0xB3, 6, 0, 0, 0, 0, 0, 0]);
+        // Zone 2 banks start at 0xB4, zone 5 at 0xC0
+        assert_eq!(writes[5][..6], [0x88, 6, 2, 0x63, 3, 2]);
+        assert_eq!(writes[6][0], 0xB4);
+        assert_eq!(writes[20][..6], [0x88, 6, 2, 0x63, 3, 5]);
+        assert_eq!(writes[21][0], 0xC0);
+        assert_eq!(writes[24][0], 0xC3);
+    }
+
+    #[test]
+    fn tricolor_uses_the_flag_0x08() {
+        let choice = ModeChoice {
+            speed: Some(0),
+            colors: Some(vec![Rgb::new(9, 8, 7)]),
+            ..ModeChoice::new("Tricolor")
+        };
+        let writes = run_mode("Tricolor", choice, &palette());
+        assert_eq!(writes.len(), 25);
+        assert_eq!(writes[0], vec![0x88, 0x0B, 0, 0x63, 0x08, 1, 0, 0]);
+        assert_eq!(writes[1], vec![0xB0, 0x0B, 9, 8, 7, 0, 0, 0]);
+    }
+
+    #[test]
+    fn mode_writes_never_save() {
+        for (index, mode) in fusion2_modes().iter().enumerate() {
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            let mut fake = Fake::default();
+            write_mode(&mut fake, mode.value as u8, &settings, &palette()).unwrap();
+            assert!(!fake.writes.is_empty(), "mode {index}");
+            assert!(fake.writes.iter().all(|packet| packet[0] != 0xAA));
+        }
+    }
+
+    /// The card is not built in tests (it needs a locked `Bus`), so this
+    /// runs what `set_mode` and `set_colors` run, `write_mode` and
+    /// `write_zones`, on one port. The card keeps no host-side state: the
+    /// colour path rewrites the Static mode packet of every zone, which ends
+    /// whatever effect the zones ran.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let mut fresh = Fake::default();
+        write_zones(&mut fresh, &palette(), BRIGHTNESS_MAX).unwrap();
+
+        for mode in fusion2_modes().iter().filter(|mode| mode.name != "Direct") {
+            let settings = mode.settings(&ModeChoice::new(mode.name.clone()));
+            let mut fake = Fake::default();
+            write_mode(&mut fake, mode.value as u8, &settings, &palette()).unwrap();
+            let before = fake.writes.len();
+
+            write_zones(&mut fake, &palette(), BRIGHTNESS_MAX).unwrap();
+            assert_eq!(
+                fake.writes[before..],
+                fresh.writes[..],
+                "after {}",
+                mode.name
+            );
+        }
+
+        // Every zone gets its own Static mode packet
+        let mode_packets: Vec<&Vec<u8>> = fresh
+            .writes
+            .iter()
+            .filter(|packet| packet[0] == REG_MODE)
+            .collect();
+        assert_eq!(mode_packets.len(), ZONES);
+        assert!(mode_packets.iter().all(|packet| packet[1] == MODE_STATIC));
     }
 
     fn adapter(name: &str, device: u16, subsystem_device: u16) -> AdapterInfo {

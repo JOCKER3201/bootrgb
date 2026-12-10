@@ -35,11 +35,17 @@
 //! save/profile/power-config commands are sent, the X56 `Save()` is never
 //! used.
 //!
+//! Lighting modes are OpenRGB's, with every effect write volatile as well
+//! (see `legacy`, `keyboards` and `unified` for the differences); the
+//! HID++ 2.0 wireless and Lightspeed devices offer only the modes their
+//! detection data supports (Direct, Off, Static).
+//!
 //! Not ported: `RGBController_LogitechGPowerPlay` (never instantiated by
 //! OpenRGB 1.1), the Windows/macOS receiver detector
 //! (`DetectLogitechLightspeedReceiver`, `#if defined(_WIN32) ||
-//! defined(__APPLE__)`), OpenRGB's effect modes, power management, idle
-//! dimming and receiver hot-plug watchers.
+//! defined(__APPLE__)`), the effect modes of HID++ 2.0 wireless and
+//! Lightspeed devices besides Static, power management, idle dimming and
+//! receiver hot-plug watchers.
 
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};

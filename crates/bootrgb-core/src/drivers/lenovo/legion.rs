@@ -26,16 +26,20 @@
 //! zone: `[0x07, 0xA0 + zone id, count, 0, (led number, R, G, B) x count]`
 //! with up to 47 LEDs per report. OpenRGB's 0xB1 (hand control back to the
 //! firmware) on exit is never sent, so the colours stay.
+//!
+//! OpenRGB implements no hardware modes for these keyboards: the only mode
+//! is "Direct" (per-LED colours), and `set_mode` for it is `set_colors`.
 
 use super::tables::*;
 use super::{
-    check_color_count, device_info, import_hid, open_matching, send_feature, HidIo, Registration,
-    ITE_VID,
+    check_color_count, device_info, import_hid, mode_at, open_matching, send_feature, HidIo,
+    Registration, ITE_VID,
 };
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "lenovo_legion";
@@ -409,12 +413,30 @@ impl Device for LegionDevice {
 
         Ok(())
     }
+
+    /// OpenRGB `RGBController_LenovoUSB`: Direct only (value 0).
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
+    }
+
+    /// Direct: `set_colors` (OpenRGB's `DeviceUpdateMode` sends nothing,
+    /// `DeviceUpdateLEDs` the colours).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        mode_at(&self.info, self.modes(), index)?;
+        self.set_colors(colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{MockIo, Sent};
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
 
     fn total(zones: &[ZoneDef]) -> usize {
         zones.iter().map(ZoneDef::led_count).sum()
@@ -590,5 +612,37 @@ mod tests {
             report,
             Sent::Feature(data) if data.len() == PACKET_SIZE && data[0] == 0x07 && data[1] == 0xA1
         )));
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors() {
+        let zones = zones_for(LEGION_Y760, Chassis::Seventeen, Layout::Iso);
+        let node = super::super::tests::node(ITE_VID, LEGION_Y760, Some(0), &[(0xFF89, 0x07)]);
+        let info = device_info(
+            &node,
+            "Lenovo Legion 7 Gen 6",
+            DeviceKind::Keyboard,
+            DRIVER_NAME,
+            Vec::new(),
+        );
+        let mode_mock = MockIo::default();
+        let mut device = LegionDevice::new(info.clone(), &zones, Box::new(mode_mock.clone()));
+        let modes = device.modes();
+        let colors: Vec<Rgb> = (0..device.info().led_count())
+            .map(|n| Rgb::new(n as u8, 1, 2))
+            .collect();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+
+        let settings = modes[0].settings(&ModeChoice::new("Direct"));
+        device.set_mode(0, &settings, &colors).unwrap();
+        assert!(device.set_mode(1, &settings, &colors).is_err());
+
+        let colors_mock = MockIo::default();
+        let mut reference = LegionDevice::new(info, &zones, Box::new(colors_mock.clone()));
+        reference.set_colors(&colors).unwrap();
+        assert_eq!(mode_mock.sent(), colors_mock.sent());
     }
 }

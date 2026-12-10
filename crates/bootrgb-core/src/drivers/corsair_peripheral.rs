@@ -55,12 +55,35 @@
 //!   thread repeats the last frame after 50 s without an update, for as long
 //!   as the device object lives (it stops when the device is dropped).
 //!
+//! Lighting modes (`modes`, `set_mode`), ported from OpenRGB's
+//! `RGBController_CorsairPeripheral`, `RGBController_CorsairK55RGBPROXT` and
+//! `RGBController_CorsairK65Mini`:
+//!
+//! - Every device has "Direct" (value 0xFF; 0xFFFF on the K55 RGB PRO XT; 0
+//!   on the K65 Mini), which does what `set_colors` does.
+//! - CUE devices get hardware effects only where OpenRGB offers them, the
+//!   K70 RGB MK.2 (0x1B49) and K70 RGB MK.2 Low Profile (0x1B55), decided
+//!   from the product id at detection: ColorPulse, ColorShift, ColorWave,
+//!   RainbowWave, Rain, Spiral, TypeKey, TypeRipple and Visor, all flagged
+//!   `AUTOMATIC_SAVE` like OpenRGB does, because `SetHardwareMode` writes
+//!   the effect into the keyboard's lighting file (`07 05 02` brightness,
+//!   `07 17 05 "lght_00.d"`, the `7F 01 0D` effect record, `07 17 09`,
+//!   `07 17 08`), followed by `SwitchMode(false)` (`07 04 01`).
+//! - The K55 RGB PRO XT has Static, ColorPulse, ColorShift, ColorWave,
+//!   RainbowWave, Rain, Spiral, WaterColor, TypeKey, TypeRipple and Visor.
+//!   OpenRGB's `SetHardwareMode` sends the software-mode packets, the effect
+//!   record (`08 06 01 78`, two `08 07 01` filler packets, `08 05 01 01`) and
+//!   `SwitchMode(false)`. OpenRGB does not flag these modes
+//!   `AUTOMATIC_SAVE` (the flags follow OpenRGB), although the effect record
+//!   probably lands in the keyboard's own storage as well.
+//! - The K65 Mini has no effects in OpenRGB and only "Direct" here.
+//!
+//! After a hardware effect the next `set_colors` claims software control
+//! again, and the keepalive thread of the K55 RGB PRO XT stops repeating its
+//! last frame (it would end the effect). No separate save command exists in
+//! these protocols or is sent.
+//!
 //! Differences from OpenRGB, all on the safe side:
-//! - No hardware effects: `SetHardwareMode` writes the effect into the
-//!   keyboard's lighting file (`07 17 05 "lght_00.d"`, `07 17 09`/`08`) and
-//!   the K55 RGB PRO XT's effect is stored on the device as well; the
-//!   matching `SwitchMode(false)` (back to hardware lighting) is not sent
-//!   either.
 //! - The mouse, mousemat and stand "special function" packet that OpenRGB
 //!   sends inside `ReadFirmwareInfo` (during detection) is deferred to the
 //!   first `set_colors`, so detection only sends the read request.
@@ -89,6 +112,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 pub mod tables;
@@ -697,11 +721,154 @@ fn cue_kind(kind: PeripheralType) -> DeviceKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// CUE lighting modes
+// ---------------------------------------------------------------------------
+
+const PROP_FILE: u8 = 0x17;
+const FILE_OPEN: u8 = 0x05;
+const FILE_CLOSE: u8 = 0x09;
+const FILE_COMMIT: u8 = 0x08;
+const LIGHTING_CONTROL_HARDWARE: u8 = 0x01;
+
+/// The name of the lighting file OpenRGB opens before an effect record.
+const LIGHTING_FILE: &[u8; 9] = b"lght_00.d";
+
+const CUE_DIRECT_VALUE: u32 = 0xFF;
+const CUE_MODE_COLOR_SHIFT: u32 = 0x00;
+const CUE_MODE_COLOR_PULSE: u32 = 0x01;
+const CUE_MODE_SPIRAL: u32 = 0x02;
+const CUE_MODE_RAINBOW_WAVE: u32 = 0x03;
+const CUE_MODE_COLOR_WAVE: u32 = 0x04;
+const CUE_MODE_VISOR: u32 = 0x05;
+const CUE_MODE_RAIN: u32 = 0x06;
+const CUE_MODE_TYPE_KEY: u32 = 0x08;
+const CUE_MODE_TYPE_RIPPLE: u32 = 0x09;
+
+const CUE_SPEED_MIN: u32 = 0x01;
+const CUE_SPEED_MAX: u32 = 0x03;
+const CUE_BRIGHTNESS_MIN: u32 = 0x00;
+const CUE_BRIGHTNESS_MAX: u32 = 0x03;
+
+/// Whether OpenRGB offers hardware effects for this product
+/// (`supports_hardware_modes` of `DetectCorsairPeripheralControllers`: the
+/// K70 RGB MK.2 and K70 RGB MK.2 Low Profile).
+fn cue_supports_hardware_modes(product_id: u16) -> bool {
+    matches!(product_id, 0x1B49 | 0x1B55)
+}
+
+/// One hardware effect of `RGBController_CorsairPeripheral`.
+fn cue_effect(name: &str, value: u32) -> ModeInfo {
+    ModeInfo::new(name, value)
+        .with_speed(CUE_SPEED_MIN, CUE_SPEED_MAX, CUE_SPEED_MIN)
+        .with_brightness(
+            CUE_BRIGHTNESS_MIN,
+            CUE_BRIGHTNESS_MAX,
+            CUE_BRIGHTNESS_MAX / 2,
+        )
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+}
+
+/// An effect with two colours of its own or random ones (initially random).
+fn cue_colored_effect(name: &str, value: u32) -> ModeInfo {
+    cue_effect(name, value)
+        .with_mode_colors(2, 2, &[Rgb::BLACK; 2])
+        .with_random_colors()
+        .with_color_mode(ColorMode::Random)
+}
+
+/// OpenRGB's mode list of a CUE device.
+pub fn cue_modes(hardware_modes: bool) -> Vec<ModeInfo> {
+    let mut modes = vec![ModeInfo::new("Direct", CUE_DIRECT_VALUE).with_per_led_colors()];
+
+    if hardware_modes {
+        let both = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD;
+
+        modes.extend([
+            cue_colored_effect("ColorPulse", CUE_MODE_COLOR_PULSE),
+            cue_colored_effect("ColorShift", CUE_MODE_COLOR_SHIFT),
+            cue_colored_effect("ColorWave", CUE_MODE_COLOR_WAVE)
+                .with_directions(both, Direction::Left),
+            cue_effect("RainbowWave", CUE_MODE_RAINBOW_WAVE).with_directions(both, Direction::Left),
+            cue_colored_effect("Rain", CUE_MODE_RAIN),
+            cue_effect("Spiral", CUE_MODE_SPIRAL)
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Left),
+            cue_colored_effect("TypeKey", CUE_MODE_TYPE_KEY),
+            cue_colored_effect("TypeRipple", CUE_MODE_TYPE_RIPPLE),
+            cue_colored_effect("Visor", CUE_MODE_VISOR),
+        ]);
+    }
+
+    modes
+}
+
+/// OpenRGB `SetHardwareMode` followed by `SwitchMode(false)`: brightness,
+/// the lighting file, the 13-byte effect record, the end of the stream, its
+/// commit and the switch back to hardware lighting.
+pub fn cue_hardware_mode_packets(mode: &ModeInfo, settings: &ModeSettings) -> Vec<CuePacket> {
+    let mut direction = settings.direction.openrgb_value();
+
+    if mode
+        .flags
+        .intersects(ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD)
+    {
+        direction += 1;
+
+        if mode.value == CUE_MODE_SPIRAL {
+            direction += 4;
+        }
+    }
+
+    let brightness = settings.brightness as u8;
+    let speed = settings.speed as u8;
+
+    let mut file = vec![CMD_WRITE, PROP_FILE, FILE_OPEN, 0x00];
+    file.extend_from_slice(LIGHTING_FILE);
+
+    let mut record = cue_packet(&[CMD_STREAM, 0x01, 0x0D]);
+    record[5] = mode.value as u8;
+    record[8] = direction as u8;
+
+    if mode.value == CUE_MODE_TYPE_KEY {
+        record[9] = speed;
+    } else {
+        record[6] = speed;
+    }
+
+    match settings.color_mode {
+        ColorMode::Random => record[7] = 0x01,
+        ColorMode::ModeSpecific => {
+            record[7] = 0x03;
+
+            for slot in 0..2 {
+                let color = settings.colors.get(slot).copied().unwrap_or(Rgb::BLACK);
+                let base = 10 + slot * 4;
+                record[base] = color.r;
+                record[base + 1] = color.g;
+                record[base + 2] = color.b;
+                record[base + 3] = 0xFF;
+            }
+        }
+        ColorMode::None | ColorMode::PerLed => {}
+    }
+
+    vec![
+        cue_packet(&[CMD_WRITE, PROP_LIGHTING_CONTROL, 0x02, 0x00, brightness]),
+        cue_packet(&file),
+        record,
+        cue_packet(&[CMD_WRITE, PROP_FILE, FILE_CLOSE]),
+        cue_packet(&[CMD_WRITE, PROP_FILE, FILE_COMMIT]),
+        cue_packet(&[CMD_WRITE, PROP_SPECIAL_FUNCTION, LIGHTING_CONTROL_HARDWARE]),
+    ]
+}
+
 struct CueDevice<T: Transport> {
     info: DeviceInfo,
     io: T,
     identity: Identity,
     initialized: bool,
+    /// Whether OpenRGB offers hardware effects for this product.
+    hardware_modes: bool,
 }
 
 impl<T: Transport> Device for CueDevice<T> {
@@ -727,6 +894,36 @@ impl<T: Transport> Device for CueDevice<T> {
         }
 
         result
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        cue_modes(self.hardware_modes)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes.get(index).ok_or_else(|| {
+            Error::unsupported(format!("{} has no lighting mode {index}", self.info.name))
+        })?;
+
+        if mode.value == CUE_DIRECT_VALUE {
+            return self.set_colors(colors);
+        }
+
+        // The next set_colors claims software control again
+        self.initialized = false;
+
+        let what = format!("setting the {} mode of {}", mode.name, self.info.name);
+        send_packets(
+            &mut self.io,
+            &cue_hardware_mode_packets(mode, settings),
+            &what,
+        )
     }
 }
 
@@ -791,6 +988,13 @@ impl Model {
         match self {
             Model::K55ProXt => k55_pro_xt_init_packets(),
             Model::K65Mini => k65_mini_init_packets(),
+        }
+    }
+
+    fn modes(self) -> Vec<ModeInfo> {
+        match self {
+            Model::K55ProXt => k55_pro_xt_modes(),
+            Model::K65Mini => k65_mini_modes(),
         }
     }
 
@@ -878,6 +1082,185 @@ pub fn k65_mini_frame_packet(colors: &[Rgb]) -> Vec<u8> {
     }
 
     packet
+}
+
+// ---------------------------------------------------------------------------
+// K55 RGB PRO XT and K65 Mini lighting modes
+// ---------------------------------------------------------------------------
+
+const K55_DIRECT_VALUE: u32 = 0xFFFF;
+const K55_MODE_STATIC: u32 = 0x207E;
+const K55_MODE_COLOR_PULSE: u32 = 0xAD4F;
+const K55_MODE_COLOR_SHIFT: u32 = 0xA5FA;
+const K55_MODE_COLOR_WAVE: u32 = 0x7BFF;
+const K55_MODE_RAINBOW_WAVE: u32 = 0xB94C;
+const K55_MODE_RAIN: u32 = 0xA07E;
+const K55_MODE_SPIRAL: u32 = 0xAB87;
+const K55_MODE_WATER_COLOR: u32 = 0x0022;
+const K55_MODE_TYPE_KEY: u32 = 0xB1F9;
+const K55_MODE_TYPE_RIPPLE: u32 = 0x09A2;
+const K55_MODE_VISOR: u32 = 0x90C0;
+
+const K55_COLOR_PREDEFINED: u8 = 0x01;
+const K55_COLOR_RANDOM: u8 = 0x02;
+const K55_COLOR_UNKNOWN: u8 = 0x03;
+
+const K55_SPEED_MIN: u32 = 0x03;
+const K55_SPEED_MED: u32 = 0x04;
+const K55_SPEED_MAX: u32 = 0x05;
+
+const K65_MINI_DIRECT_VALUE: u32 = 0;
+
+/// The bytes OpenRGB's `SetHardwareMode` pads the effect record with.
+const K55_FILLER: [u8; 113] = [
+    0x70, 0x6E, 0x4E, 0x4D, 0x4C, 0x65, 0x6F, 0x2C, 0x4B, 0x4A, 0x49, 0x48, 0x47, 0x46, 0x45, 0x05,
+    0x19, 0x06, 0x1B, 0x1D, 0x64, 0x6A, 0x34, 0x6B, 0x6C, 0x69, 0x38, 0x37, 0x36, 0x10, 0x11, 0x16,
+    0x04, 0x39, 0x2F, 0x13, 0x12, 0x0C, 0x18, 0x33, 0x0F, 0x0E, 0x0D, 0x0B, 0x0A, 0x09, 0x07, 0x27,
+    0x7A, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, 0x20, 0x1C, 0x17, 0x15, 0x08, 0x1A, 0x14, 0x2B, 0x2D,
+    0x3F, 0x3E, 0x3D, 0x3C, 0x3B, 0x3A, 0x29, 0x1F, 0x1E, 0x35, 0x44, 0x43, 0x42, 0x41, 0x40, 0x62,
+    0x00, 0x5B, 0x5A, 0x59, 0x5E, 0x5D, 0x5C, 0x88, 0x87, 0x86, 0x85, 0x84, 0x83, 0x63, 0x53, 0x4F,
+    0x61, 0x60, 0x5F, 0x58, 0x57, 0x56, 0x55, 0x54, 0x2A, 0x2E, 0x28, 0x32, 0x30, 0x51, 0x50, 0x52,
+    0x6D,
+];
+
+/// An effect of `RGBController_CorsairK55RGBPROXT` with a speed.
+fn k55_effect(name: &str, value: u32) -> ModeInfo {
+    ModeInfo::new(name, value).with_speed(K55_SPEED_MIN, K55_SPEED_MAX, K55_SPEED_MED)
+}
+
+/// An effect with two colours of its own or random ones (initially random).
+fn k55_colored_effect(name: &str, value: u32) -> ModeInfo {
+    k55_effect(name, value)
+        .with_mode_colors(2, 2, &[Rgb::BLACK; 2])
+        .with_random_colors()
+        .with_color_mode(ColorMode::Random)
+}
+
+/// OpenRGB's mode list of the K55 RGB PRO XT.
+pub fn k55_pro_xt_modes() -> Vec<ModeInfo> {
+    let both = ModeFlags::DIRECTION_LR | ModeFlags::DIRECTION_UD;
+    let mut water_color = k55_effect("WaterColor", K55_MODE_WATER_COLOR);
+    // Not offered as a choice, but sent with the effect
+    water_color.defaults.colors = vec![Rgb::WHITE];
+
+    vec![
+        ModeInfo::new("Direct", K55_DIRECT_VALUE).with_per_led_colors(),
+        ModeInfo::new("Static", K55_MODE_STATIC).with_mode_colors(1, 1, &[Rgb::BLACK]),
+        k55_colored_effect("ColorPulse", K55_MODE_COLOR_PULSE),
+        k55_colored_effect("ColorShift", K55_MODE_COLOR_SHIFT),
+        k55_colored_effect("ColorWave", K55_MODE_COLOR_WAVE)
+            .with_directions(both, Direction::Right),
+        k55_effect("RainbowWave", K55_MODE_RAINBOW_WAVE).with_directions(both, Direction::Right),
+        k55_colored_effect("Rain", K55_MODE_RAIN).with_directions(ModeFlags::NONE, Direction::Down),
+        k55_effect("Spiral", K55_MODE_SPIRAL)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right),
+        water_color,
+        k55_colored_effect("TypeKey", K55_MODE_TYPE_KEY),
+        k55_colored_effect("TypeRipple", K55_MODE_TYPE_RIPPLE),
+        k55_colored_effect("Visor", K55_MODE_VISOR)
+            .with_directions(ModeFlags::NONE, Direction::Right),
+    ]
+}
+
+/// OpenRGB's mode list of the K65 Mini: "Direct" only.
+pub fn k65_mini_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", K65_MINI_DIRECT_VALUE).with_per_led_colors()]
+}
+
+/// The direction byte of an effect record (OpenRGB's `switch(direction)`).
+fn k55_direction_byte(value: u32, direction: Direction) -> u8 {
+    match direction {
+        Direction::Left if value == K55_MODE_SPIRAL => 0x07,
+        Direction::Left => 0x05,
+        Direction::Right if value == K55_MODE_SPIRAL => 0x06,
+        Direction::Right => 0x04,
+        Direction::Up => 0x02,
+        Direction::Down => 0x01,
+        _ => 0x00,
+    }
+}
+
+/// OpenRGB `CorsairK55RGBPROXTController::SetHardwareMode` followed by
+/// `SwitchMode(false)`: software control, the effect file, the effect
+/// record with its filler, the commit and the switch back to hardware
+/// lighting.
+pub fn k55_pro_xt_mode_packets(value: u32, settings: &ModeSettings) -> Vec<Vec<u8>> {
+    let len = K55_PRO_XT_PACKET_LEN;
+    let mut packets = k55_pro_xt_init_packets();
+
+    packets.push(short_packet(
+        len,
+        &[(1, 0x08), (2, 0x0D), (3, 0x01), (4, 0x61), (5, 0x6D)],
+    ));
+    packets.push(short_packet(len, &[(1, 0x08), (2, 0x09), (3, 0x01)]));
+
+    let mut record = short_packet(len, &[(1, 0x08), (2, 0x06), (3, 0x01), (4, 0x78)]);
+    record[0x08] = (value & 0xFF) as u8;
+    record[0x09] = (value >> 8) as u8;
+
+    if settings.color_mode != ColorMode::None {
+        record[0x0A] = if settings.color_mode == ColorMode::Random {
+            K55_COLOR_RANDOM
+        } else {
+            K55_COLOR_PREDEFINED
+        };
+    }
+
+    if value == K55_MODE_WATER_COLOR {
+        record[0x0A] = K55_COLOR_UNKNOWN;
+    }
+
+    record[0x0B] = settings.speed as u8;
+
+    if matches!(
+        value,
+        K55_MODE_COLOR_WAVE
+            | K55_MODE_RAINBOW_WAVE
+            | K55_MODE_RAIN
+            | K55_MODE_SPIRAL
+            | K55_MODE_VISOR
+    ) {
+        record[0x0C] = k55_direction_byte(value, settings.direction);
+    }
+
+    let mut fill_dest = 0x0F;
+
+    if record[0x0A] != K55_COLOR_RANDOM {
+        record[0x0E] = settings.colors.len() as u8;
+
+        for (slot, color) in settings.colors.iter().enumerate() {
+            record[0x0F + slot * 4] = 0xFF;
+            record[0x10 + slot * 4] = color.b;
+            record[0x11 + slot * 4] = color.g;
+            record[0x12 + slot * 4] = color.r;
+            record[4] += 4;
+            fill_dest += 4;
+        }
+    }
+
+    let first = len - fill_dest;
+    record[fill_dest..].copy_from_slice(&K55_FILLER[..first]);
+    let mut source = first;
+    packets.push(record);
+
+    let middle = short_packet(len, &[(1, 0x08), (2, 0x07), (3, 0x01)]);
+    let mut second = middle.clone();
+    second[4..].copy_from_slice(&K55_FILLER[source..source + len - 4]);
+    source += len - 4;
+    packets.push(second);
+
+    let mut third = middle;
+    third[4..4 + K55_FILLER.len() - source].copy_from_slice(&K55_FILLER[source..]);
+    packets.push(third);
+
+    packets.push(short_packet(
+        len,
+        &[(1, 0x08), (2, 0x05), (3, 0x01), (4, 0x01)],
+    ));
+    // SwitchMode(false)
+    packets.push(short_packet(len, &[(2, 0x01), (3, 0x03), (5, 0x01)]));
+
+    packets
 }
 
 /// State shared with the keepalive thread.
@@ -999,6 +1382,37 @@ impl<T: Transport + 'static> Device for KeepaliveDevice<T> {
 
         self.start_keepalive();
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        self.model.modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = self.modes();
+        let mode = modes.get(index).ok_or_else(|| {
+            Error::unsupported(format!("{} has no lighting mode {index}", self.info.name))
+        })?;
+
+        if mode.name == "Direct" {
+            return self.set_colors(colors);
+        }
+
+        let packets = k55_pro_xt_mode_packets(mode.value, settings);
+        let what = format!("setting the {} mode of {}", mode.name, self.info.name);
+        let mut link = lock(&self.link);
+
+        // The keepalive must not repeat the last colours over the effect,
+        // and the next set_colors claims software control again
+        link.frame.clear();
+        link.initialized = false;
+
+        send_packets(&mut link.io, &packets, &what)
     }
 }
 
@@ -1239,6 +1653,7 @@ impl Driver for CuePeripherals {
             devices.push(Box::new(CueDevice {
                 info,
                 io,
+                hardware_modes: cue_supports_hardware_modes(registration.product_id),
                 identity,
                 initialized: false,
             }));
@@ -1782,6 +2197,7 @@ mod tests {
             io,
             identity,
             initialized: false,
+            hardware_modes: false,
         };
 
         assert!(device.set_colors(&[Rgb::WHITE; 3]).is_err());
@@ -1817,6 +2233,426 @@ mod tests {
         assert!(written.len() >= 5);
         assert_eq!(written[4], written[3]);
         assert_eq!(written[3][2], 0x06);
+    }
+
+    use crate::mode::{check_modes, find_mode, ModeChoice};
+
+    fn k70_mk2() -> Identity {
+        Identity {
+            kind: PeripheralType::Keyboard,
+            logical: LogicalLayout::K70Mk2,
+            physical: PhysicalLayout::Ansi,
+            firmware: "1.0".to_string(),
+        }
+    }
+
+    fn mk2_device(hardware_modes: bool) -> (CueDevice<FakeNode>, Written) {
+        let (io, written) = FakeNode::new();
+        let identity = k70_mk2();
+        let device = CueDevice {
+            info: cue_info(&identity, "Corsair K70 RGB MK.2"),
+            io,
+            identity,
+            initialized: false,
+            hardware_modes,
+        };
+        (device, written)
+    }
+
+    fn settings_of(modes: &[ModeInfo], name: &str, choice: ModeChoice) -> (usize, ModeSettings) {
+        let index = find_mode(modes, name).unwrap();
+        (index, modes[index].settings(&choice))
+    }
+
+    #[test]
+    fn cue_mode_lists_follow_openrgb() {
+        assert!(check_modes(&cue_modes(false)).is_empty());
+        assert!(check_modes(&cue_modes(true)).is_empty());
+        assert!(check_modes(&k55_pro_xt_modes()).is_empty());
+        assert!(check_modes(&k65_mini_modes()).is_empty());
+
+        let direct = cue_modes(false);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "Direct");
+        assert_eq!(direct[0].value, 0xFF);
+        assert_eq!(direct[0].defaults.color_mode, ColorMode::PerLed);
+
+        let modes = cue_modes(true);
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "ColorPulse",
+                "ColorShift",
+                "ColorWave",
+                "RainbowWave",
+                "Rain",
+                "Spiral",
+                "TypeKey",
+                "TypeRipple",
+                "Visor"
+            ]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0xFF, 1, 0, 4, 3, 6, 2, 8, 9, 5]);
+
+        let wave = &modes[3];
+        assert_eq!(
+            (wave.speed_min, wave.speed_max, wave.defaults.speed),
+            (1, 3, 1)
+        );
+        assert_eq!(
+            (
+                wave.brightness_min,
+                wave.brightness_max,
+                wave.defaults.brightness
+            ),
+            (0, 3, 1)
+        );
+        assert_eq!(wave.defaults.color_mode, ColorMode::Random);
+        assert_eq!(
+            wave.directions(),
+            [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down
+            ]
+        );
+        assert!(wave.saves_automatically());
+        assert_eq!(modes[4].defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[6].directions(), [Direction::Left, Direction::Right]);
+        assert!(modes[7].directions().is_empty());
+
+        // Only the two K70 MK.2 models have them
+        assert!(cue_supports_hardware_modes(0x1B49));
+        assert!(cue_supports_hardware_modes(0x1B55));
+        assert!(!cue_supports_hardware_modes(0x1B6B));
+        assert!(!cue_supports_hardware_modes(0x1B33));
+
+        let xt = k55_pro_xt_modes();
+        assert_eq!(xt.len(), 12);
+        assert_eq!(xt[1].name, "Static");
+        assert_eq!(xt[1].defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(xt[1].colors_max, 1);
+        assert!(!xt[1].has_speed());
+        assert_eq!(xt[4].defaults.direction, Direction::Right);
+        assert_eq!(xt[6].defaults.direction, Direction::Down);
+        assert!(xt[6].directions().is_empty());
+        assert_eq!(xt[8].defaults.colors, [Rgb::WHITE]);
+        assert_eq!(xt[8].defaults.color_mode, ColorMode::None);
+        assert!(xt.iter().all(|mode| !mode.saves_automatically()));
+        assert_eq!(k65_mini_modes().len(), 1);
+    }
+
+    #[test]
+    fn cue_hardware_mode_bytes() {
+        let (mut device, written) = mk2_device(true);
+        let modes = device.modes();
+
+        // Colour wave, speed 2, brightness 3, up, two colours
+        let (index, settings) = settings_of(
+            &modes,
+            "ColorWave",
+            ModeChoice {
+                name: "ColorWave".to_string(),
+                speed: Some(2),
+                brightness: Some(3),
+                direction: Some(Direction::Up),
+                color_mode: Some(ColorMode::ModeSpecific),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+            },
+        );
+        device
+            .set_mode(index, &settings, &[Rgb::BLACK; 116])
+            .unwrap();
+
+        {
+            let written = written.lock().unwrap();
+            assert_eq!(written.len(), 6);
+            assert!(written.iter().all(|packet| packet.len() == 65));
+            assert_eq!(&written[0][..6], &[0x00, 0x07, 0x05, 0x02, 0x00, 0x03]);
+            assert_eq!(&written[1][..5], &[0x00, 0x07, 0x17, 0x05, 0x00]);
+            assert_eq!(&written[1][5..14], b"lght_00.d");
+            assert!(written[1][14..].iter().all(|&b| b == 0));
+            // 7F 01 0D, mode, speed, colour mode, direction (up = 2, +1)
+            assert_eq!(
+                &written[2][..9],
+                &[0x00, 0x7F, 0x01, 0x0D, 0x00, 0x04, 0x02, 0x03, 0x03]
+            );
+            assert_eq!(&written[2][9..18], &[0x00, 1, 2, 3, 0xFF, 4, 5, 6, 0xFF]);
+            assert!(written[2][18..].iter().all(|&b| b == 0));
+            assert_eq!(&written[3][..4], &[0x00, 0x07, 0x17, 0x09]);
+            assert_eq!(&written[4][..4], &[0x00, 0x07, 0x17, 0x08]);
+            assert_eq!(&written[5][..4], &[0x00, 0x07, 0x04, 0x01]);
+            assert!(written[5][4..].iter().all(|&b| b == 0));
+        }
+
+        // Random colours, rainbow wave without colours, the default direction
+        written.lock().unwrap().clear();
+        let (index, settings) = settings_of(&modes, "ColorPulse", ModeChoice::new("ColorPulse"));
+        device.set_mode(index, &settings, &[]).unwrap();
+        let (index, rainbow) = settings_of(
+            &modes,
+            "RainbowWave",
+            ModeChoice {
+                direction: Some(Direction::Down),
+                ..ModeChoice::new("RainbowWave")
+            },
+        );
+        device.set_mode(index, &rainbow, &[]).unwrap();
+        let (index, spiral) = settings_of(
+            &modes,
+            "Spiral",
+            ModeChoice {
+                direction: Some(Direction::Right),
+                speed: Some(3),
+                ..ModeChoice::new("Spiral")
+            },
+        );
+        device.set_mode(index, &spiral, &[]).unwrap();
+        let (index, key) = settings_of(
+            &modes,
+            "TypeKey",
+            ModeChoice {
+                speed: Some(3),
+                ..ModeChoice::new("TypeKey")
+            },
+        );
+        device.set_mode(index, &key, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 24);
+        // ColorPulse: random, speed 1, brightness 1, direction 0
+        assert_eq!(written[0][5], 1);
+        assert_eq!(
+            &written[2][..9],
+            &[0x00, 0x7F, 0x01, 0x0D, 0x00, 0x01, 0x01, 0x01, 0x00]
+        );
+        // RainbowWave: no colours, down = 3, +1 = 4
+        assert_eq!(
+            &written[8][..9],
+            &[0x00, 0x7F, 0x01, 0x0D, 0x00, 0x03, 0x01, 0x00, 0x04]
+        );
+        // Spiral: right = 1, +1 +4 = 6, speed 3
+        assert_eq!(
+            &written[14][..9],
+            &[0x00, 0x7F, 0x01, 0x0D, 0x00, 0x02, 0x03, 0x00, 0x06]
+        );
+        // TypeKey keeps its speed in byte 9
+        assert_eq!(
+            &written[20][..10],
+            &[0x00, 0x7F, 0x01, 0x0D, 0x00, 0x08, 0x00, 0x01, 0x00, 0x03]
+        );
+    }
+
+    #[test]
+    fn cue_direct_mode_is_set_colors_and_modes_reclaim_software_control() {
+        let (mut device, written) = mk2_device(true);
+        let modes = device.modes();
+        let direct = ModeChoice::new("Direct");
+        let (index, settings) = settings_of(&modes, "Direct", direct);
+
+        assert!(device.set_mode(index, &settings, &[Rgb::WHITE; 3]).is_err());
+        device
+            .set_mode(index, &settings, &[Rgb::WHITE; 116])
+            .unwrap();
+        let first = written.lock().unwrap().len();
+        // init packets (7) + frame (12)
+        assert_eq!(first, 19);
+
+        let (index, pulse) = settings_of(&modes, "ColorShift", ModeChoice::new("ColorShift"));
+        device.set_mode(index, &pulse, &[]).unwrap();
+        assert_eq!(written.lock().unwrap().len(), first + 6);
+
+        // Back to colours: software control is claimed again
+        device.set_colors(&[Rgb::BLACK; 116]).unwrap();
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), first + 6 + 19);
+        assert_eq!(&written[first + 6][..4], &[0x00, 0x07, 0x04, 0x02]);
+
+        // Devices without hardware effects only know Direct
+        let (mut plain, _) = mk2_device(false);
+        assert_eq!(plain.modes().len(), 1);
+        assert!(plain.set_mode(1, &modes[1].defaults, &[]).is_err());
+    }
+
+    #[test]
+    fn cue_set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3); 116];
+
+        let (mut fresh, fresh_written) = mk2_device(true);
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_written.lock().unwrap().clone();
+
+        let (mut device, written) = mk2_device(true);
+        let modes = device.modes();
+        device.set_colors(&[Rgb::WHITE; 116]).unwrap();
+
+        for name in ["ColorShift", "Visor", "RainbowWave"] {
+            let (index, settings) = settings_of(&modes, name, ModeChoice::new(name));
+            device.set_mode(index, &settings, &[]).unwrap();
+            assert!(!device.initialized, "{name}");
+            written.lock().unwrap().clear();
+
+            // Software control is claimed again, then the colours go out:
+            // the traffic of the first call on a freshly detected device
+            device.set_colors(&colors).unwrap();
+            assert_eq!(*written.lock().unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn k55_pro_xt_set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3); 111];
+        let info = || keyboard_info(Model::K55ProXt, &node(0x1BA1, Some(1), 0xFF42));
+
+        let (io, fresh_written) = FakeNode::new();
+        let mut fresh = KeepaliveDevice::new(info(), Model::K55ProXt, io);
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_written.lock().unwrap().clone();
+
+        let (io, written) = FakeNode::new();
+        let mut device = KeepaliveDevice::new(info(), Model::K55ProXt, io);
+        let modes = device.modes();
+        device.set_colors(&[Rgb::WHITE; 111]).unwrap();
+
+        for name in ["Static", "ColorWave", "Visor"] {
+            let (index, settings) = settings_of(&modes, name, ModeChoice::new(name));
+            device.set_mode(index, &settings, &[]).unwrap();
+            written.lock().unwrap().clear();
+
+            device.set_colors(&colors).unwrap();
+            assert_eq!(*written.lock().unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn k55_pro_xt_mode_bytes() {
+        let modes = k55_pro_xt_modes();
+
+        // Static: one predefined colour
+        let (index, settings) = settings_of(
+            &modes,
+            "Static",
+            ModeChoice {
+                colors: Some(vec![Rgb::new(0x11, 0x22, 0x33)]),
+                ..ModeChoice::new("Static")
+            },
+        );
+        let packets = k55_pro_xt_mode_packets(modes[index].value, &settings);
+        assert!(packets.iter().all(|packet| packet.len() == 65));
+        assert_eq!(packets.len(), 3 + 2 + 3 + 1 + 1);
+        assert_eq!(packets[..3], k55_pro_xt_init_packets()[..]);
+        assert_eq!(&packets[3][..6], &[0x00, 0x08, 0x0D, 0x01, 0x61, 0x6D]);
+        assert_eq!(&packets[4][..4], &[0x00, 0x08, 0x09, 0x01]);
+
+        let record = &packets[5];
+        assert_eq!(&record[..5], &[0x00, 0x08, 0x06, 0x01, 0x78 + 4]);
+        assert_eq!(&record[8..10], &[0x7E, 0x20]);
+        assert_eq!(record[0x0A], 0x01);
+        assert_eq!(record[0x0B], 0x00);
+        assert_eq!(record[0x0C], 0x00);
+        assert_eq!(record[0x0E], 1);
+        assert_eq!(&record[0x0F..0x13], &[0xFF, 0x33, 0x22, 0x11]);
+        assert_eq!(&record[0x13..], &K55_FILLER[..65 - 0x13]);
+
+        let second = &packets[6];
+        assert_eq!(&second[..4], &[0x00, 0x08, 0x07, 0x01]);
+        assert_eq!(&second[4..], &K55_FILLER[46..46 + 61]);
+        let third = &packets[7];
+        assert_eq!(&third[..4], &[0x00, 0x08, 0x07, 0x01]);
+        assert_eq!(&third[4..4 + 6], &K55_FILLER[107..]);
+        assert!(third[10..].iter().all(|&b| b == 0));
+        assert_eq!(&packets[8][..5], &[0x00, 0x08, 0x05, 0x01, 0x01]);
+        assert_eq!(&packets[9][..6], &[0x00, 0x00, 0x01, 0x03, 0x00, 0x01]);
+
+        // Colour wave to the left with random colours: no colour bytes
+        let (index, settings) = settings_of(
+            &modes,
+            "ColorWave",
+            ModeChoice {
+                speed: Some(5),
+                direction: Some(Direction::Left),
+                ..ModeChoice::new("ColorWave")
+            },
+        );
+        assert_eq!(settings.color_mode, ColorMode::Random);
+        let packets = k55_pro_xt_mode_packets(modes[index].value, &settings);
+        let record = &packets[5];
+        assert_eq!(&record[..5], &[0x00, 0x08, 0x06, 0x01, 0x78]);
+        assert_eq!(&record[8..13], &[0xFF, 0x7B, 0x02, 0x05, 0x05]);
+        assert_eq!(record[0x0E], 0);
+        assert_eq!(&record[0x0F..], &K55_FILLER[..50]);
+        assert_eq!(&packets[7][4..4 + 2], &K55_FILLER[111..]);
+        assert!(packets[7][6..].iter().all(|&b| b == 0));
+
+        // Rain has a fixed direction (down) and two colours of its own
+        let (index, settings) = settings_of(
+            &modes,
+            "Rain",
+            ModeChoice {
+                color_mode: Some(ColorMode::ModeSpecific),
+                colors: Some(vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)]),
+                ..ModeChoice::new("Rain")
+            },
+        );
+        let record = &k55_pro_xt_mode_packets(modes[index].value, &settings)[5];
+        assert_eq!(record[4], 0x78 + 8);
+        assert_eq!(record[0x0A], 0x01);
+        assert_eq!(record[0x0B], 0x04);
+        assert_eq!(record[0x0C], 0x01);
+        assert_eq!(record[0x0E], 2);
+        assert_eq!(&record[0x0F..0x17], &[0xFF, 3, 2, 1, 0xFF, 6, 5, 4]);
+        assert_eq!(&record[0x17..], &K55_FILLER[..65 - 0x17]);
+
+        // Spiral turns clockwise to the right, no colours
+        let (index, settings) = settings_of(&modes, "Spiral", ModeChoice::new("Spiral"));
+        let record = &k55_pro_xt_mode_packets(modes[index].value, &settings)[5];
+        assert_eq!(record[0x0A], 0x00);
+        assert_eq!(record[0x0C], 0x06);
+        assert_eq!(record[0x0E], 0);
+
+        // Water colour is white, "unknown" colour mode
+        let (index, settings) = settings_of(&modes, "WaterColor", ModeChoice::new("WaterColor"));
+        let record = &k55_pro_xt_mode_packets(modes[index].value, &settings)[5];
+        assert_eq!(&record[8..10], &[0x22, 0x00]);
+        assert_eq!(record[0x0A], 0x03);
+        assert_eq!(record[0x0E], 1);
+        assert_eq!(&record[0x0F..0x13], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn k55_pro_xt_set_mode_stops_the_keepalive_frame() {
+        let (io, written) = FakeNode::new();
+        let info = keyboard_info(Model::K55ProXt, &node(0x1BA1, Some(1), 0xFF42));
+        let mut device = KeepaliveDevice::new(info, Model::K55ProXt, io);
+        let modes = device.modes();
+
+        let (index, direct) = settings_of(&modes, "Direct", ModeChoice::new("Direct"));
+        device.set_mode(index, &direct, &[Rgb::WHITE; 111]).unwrap();
+        assert_eq!(written.lock().unwrap().len(), 3 + 7);
+        assert!(!lock(&device.link).frame.is_empty());
+
+        let (index, visor) = settings_of(&modes, "Visor", ModeChoice::new("Visor"));
+        device.set_mode(index, &visor, &[]).unwrap();
+        assert_eq!(written.lock().unwrap().len(), 10 + 10);
+        assert!(lock(&device.link).frame.is_empty());
+        assert!(!lock(&device.link).initialized);
+        // Visor to the right: direction byte 4
+        assert_eq!(written.lock().unwrap()[15][0x0C], 0x04);
+
+        // set_colors claims software control again
+        device.set_colors(&[Rgb::BLACK; 111]).unwrap();
+        assert_eq!(written.lock().unwrap().len(), 20 + 10);
+
+        // The K65 Mini only has Direct
+        let (io, _) = FakeNode::new();
+        let info = keyboard_info(Model::K65Mini, &node(0x1BAF, Some(1), 0xFFC2));
+        let mut mini = KeepaliveDevice::new(info, Model::K65Mini, io);
+        assert_eq!(mini.modes().len(), 1);
+        assert!(mini.set_mode(1, &modes[1].defaults, &[]).is_err());
     }
 
     #[test]

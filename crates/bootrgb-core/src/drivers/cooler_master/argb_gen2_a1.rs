@@ -26,15 +26,40 @@
 //! `DeviceConfigureZone()`: `80 06 02 <mask> <a> <b>` with a = ceil(60 /
 //! LEDs), b = 60 / a. Never sent: realtime streaming (`80 01`, `00/01/82
 //! 09`), save (`80 B0`), reset (`80 B1`), refresh (`80 B2`), UID writes,
-//! remapping, overlay and generation changes.
+//! remapping, overlay table and generation changes.
+//!
+//! # Modes
+//!
+//! OpenRGB's 13 modes (every one but "Direct" marked `MODE_FLAG_MANUAL_SAVE`
+//! there, which only offers OpenRGB's flash save; that save is not ported)
+//! and, per zone, the ten effects up to "Off" as zone modes. OpenRGB reads
+//! the overlay gate (`80 11 01`) and the multilayer mode (`80 C0 01`) at
+//! start; here they are read the first time a mode needs them.
+//!
+//! - "Direct" is the direct path above ("Custom" colours; OpenRGB's
+//!   realtime stream is not ported).
+//! - "Custom": multilayer "global" (`80 C0 02 00` when not already), `80
+//!   03 02 FF FF C0 02 FF FF FF FF 00 00`, the custom colours of every
+//!   zone, then the overlay gate as read (`80 11 02 <on> <interval>`).
+//! - Effects: overlay gate off (`80 11 02 00 <interval>`), multilayer
+//!   global, `80 03 02 FF FF <mode> <speed> <brightness> R G B <random> 00`
+//!   (white unless the mode has its own colour).
+//! - "Multilayer": overlay gate off, multilayer "independent" (`80 C0 02
+//!   01`), then per zone `80 03 02 <port mask> <sub-device> ...` with the
+//!   zone's mode (the last one set, else the last global effect, else
+//!   "Static"). Zone modes only run while "Multilayer" is the device mode,
+//!   as in OpenRGB.
+//!
+//! Every command waits for the controller's answer.
 
 use std::time::{Duration, Instant};
 
-use super::{check_color_count, resize_info, rgb_bytes, sleep_ms, Transport, PACKET_LEN};
+use super::{byte, check_color_count, resize_info, rgb_bytes, sleep_ms, Transport, PACKET_LEN};
 use super::{PID_ARGB_GEN2_A1_MINI, VENDOR};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 
 const PAGE: u8 = 0x80;
 const READ: u8 = 0x01;
@@ -47,12 +72,33 @@ const CMD_GEN2_TOPOLOGY: u8 = 0x07;
 const CMD_CUSTOM_RGB: u8 = 0x08;
 const CMD_GENERATION: u8 = 0x0B;
 const CMD_MULTILAYER: u8 = 0xC0;
+const CMD_OVERLAY_MODE: u8 = 0x11;
 
 const GENERATION_GEN2: u8 = 0x00;
 const GENERATION_GEN1: u8 = 0x01;
 
 const MODE_CUSTOM: u8 = 0xC0;
 const MULTILAYER_GLOBAL: u8 = 0x00;
+const MULTILAYER_INDEPENDENT: u8 = 0x01;
+const OVERLAY_INTERVAL_DEFAULT: u8 = 0x32;
+
+// `CM_ARGB_GEN2_A1_*_MODE`.
+const MODE_VALUE_DIRECT: u32 = 0xFF;
+const MODE_VALUE_SPECTRUM: u32 = 0x00;
+const MODE_VALUE_STATIC: u32 = 0x01;
+const MODE_VALUE_RELOAD: u32 = 0x02;
+const MODE_VALUE_RECOIL: u32 = 0x03;
+const MODE_VALUE_BREATHING: u32 = 0x04;
+const MODE_VALUE_REFILL: u32 = 0x05;
+const MODE_VALUE_DEMO: u32 = 0x06;
+const MODE_VALUE_FILL_FLOW: u32 = 0x07;
+const MODE_VALUE_RAINBOW: u32 = 0x08;
+const MODE_VALUE_OFF: u32 = 0x09;
+const MODE_VALUE_CUSTOM: u32 = MODE_CUSTOM as u32;
+const MODE_VALUE_MULTILAYER: u32 = 0xFE;
+const SPEED_MIN: u32 = 0x00;
+const SPEED_MAX: u32 = 0x04;
+const BRIGHTNESS_MAX: u32 = 0xFF;
 const CHANNEL_ALL: u8 = 0xFF;
 const SPEED_HALF: u8 = 0x02;
 
@@ -310,12 +356,96 @@ fn build_zones(ports: &[PortInfo]) -> (Vec<ZoneInfo>, Vec<ZoneTarget>) {
     (zones, targets)
 }
 
+/// The device modes, like the OpenRGB constructor (without
+/// `MODE_FLAG_MANUAL_SAVE`).
+fn device_modes() -> Vec<ModeInfo> {
+    let whole = ModeFlags::REQUIRES_ENTIRE_DEVICE;
+    let effect = |name: &str, value: u32| {
+        ModeInfo::new(name, value)
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_speed(SPEED_MIN, SPEED_MAX, u32::from(SPEED_HALF))
+            .with_flags(whole)
+    };
+    let coloured = |name: &str, value: u32| {
+        effect(name, value)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_random_colors()
+    };
+
+    vec![
+        ModeInfo::new("Direct", MODE_VALUE_DIRECT)
+            .with_per_led_colors()
+            .with_flags(whole),
+        effect("Spectrum", MODE_VALUE_SPECTRUM),
+        ModeInfo::new("Static", MODE_VALUE_STATIC)
+            .with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_flags(whole),
+        coloured("Reload", MODE_VALUE_RELOAD),
+        coloured("Recoil", MODE_VALUE_RECOIL),
+        coloured("Breathing", MODE_VALUE_BREATHING),
+        coloured("Refill", MODE_VALUE_REFILL),
+        effect("Demo", MODE_VALUE_DEMO),
+        effect("Fill Flow", MODE_VALUE_FILL_FLOW),
+        effect("Rainbow", MODE_VALUE_RAINBOW),
+        ModeInfo::new("Custom", MODE_VALUE_CUSTOM)
+            .with_per_led_colors()
+            .with_flags(whole),
+        ModeInfo::new("Off", MODE_VALUE_OFF).with_flags(whole),
+        ModeInfo::new("Multilayer", MODE_VALUE_MULTILAYER),
+    ]
+}
+
+/// The zone modes: the effects up to "Off", without
+/// `MODE_FLAG_REQUIRES_ENTIRE_DEVICE`.
+fn zone_mode_list() -> Vec<ModeInfo> {
+    device_modes()
+        .into_iter()
+        .filter(|mode| mode.value <= MODE_VALUE_OFF)
+        .map(|mut mode| {
+            let flags = mode.flags;
+            mode.flags = ModeFlags::NONE;
+            for flag in [
+                ModeFlags::SPEED,
+                ModeFlags::BRIGHTNESS,
+                ModeFlags::PER_LED_COLOR,
+                ModeFlags::MODE_SPECIFIC_COLOR,
+                ModeFlags::RANDOM_COLOR,
+            ] {
+                if flags.contains(flag) {
+                    mode.flags |= flag;
+                }
+            }
+            mode
+        })
+        .collect()
+}
+
+/// The effect colour OpenRGB sends: the mode colour in mode-specific
+/// colour mode, white otherwise.
+fn effect_color(settings: &ModeSettings) -> Rgb {
+    match settings.colors.first() {
+        Some(&color) if settings.color_mode == ColorMode::ModeSpecific => color,
+        _ => Rgb::WHITE,
+    }
+}
+
 pub(crate) struct Gen2A1Device {
     info: DeviceInfo,
     link: Link,
     ports: Vec<PortInfo>,
     targets: Vec<ZoneTarget>,
     custom_mode_set: bool,
+    /// The controller's multilayer mode, once known.
+    multilayer: Option<u8>,
+    /// The overlay gate (enabled, interval), once read.
+    overlay: Option<(bool, u8)>,
+    /// The value of the device mode last set.
+    active_mode: Option<u32>,
+    /// OpenRGB's `last_global_effect_value`.
+    last_global_effect: u32,
+    /// The zone modes last set (value and settings), per zone.
+    zone_settings: Vec<Option<(u32, ModeSettings)>>,
 }
 
 /// Reads the topology and builds the device; the message is for the log.
@@ -349,6 +479,11 @@ pub(crate) fn detect_device(
         ports,
         targets,
         custom_mode_set: false,
+        multilayer: None,
+        overlay: None,
+        active_mode: None,
+        last_global_effect: MODE_VALUE_STATIC,
+        zone_settings: Vec::new(),
     };
     let message = format!("{answered} of {port_count} port(s) answered the topology query");
     (device, message)
@@ -385,6 +520,159 @@ impl Gen2A1Device {
             &[],
         )?;
         sleep_ms(SETTLE_MS);
+        self.multilayer = Some(MULTILAYER_GLOBAL);
+        Ok(())
+    }
+
+    /// `CMARGBGen2A1controller::SetEffect()`.
+    #[allow(clippy::too_many_arguments)]
+    fn set_effect(
+        &mut self,
+        mask: u8,
+        subtarget: u8,
+        mode: u32,
+        speed: u32,
+        brightness: u32,
+        color: Rgb,
+        random: bool,
+    ) -> Result<(), Error> {
+        self.link.command(
+            CMD_EFFECT,
+            WRITE,
+            &[
+                mask,
+                subtarget,
+                byte(mode),
+                byte(speed),
+                byte(brightness),
+                color.r,
+                color.g,
+                color.b,
+                u8::from(random),
+                0x00,
+            ],
+            &[],
+        )?;
+        sleep_ms(SETTLE_MS);
+        Ok(())
+    }
+
+    /// OpenRGB's `EnsureMultilayerMode()`; the mode OpenRGB reads at start
+    /// is read on first use.
+    fn ensure_multilayer(&mut self, requested: u8) -> Result<(), Error> {
+        let current = match self.multilayer {
+            Some(mode) => mode,
+            None => match self.link.command(CMD_MULTILAYER, READ, &[], &[]) {
+                Ok(answer) if answer[3] <= MULTILAYER_INDEPENDENT => answer[3],
+                _ => 0xFF,
+            },
+        };
+        self.multilayer = Some(current);
+        if current == requested {
+            return Ok(());
+        }
+
+        let answer = self
+            .link
+            .command(CMD_MULTILAYER, WRITE, &[requested], &[])?;
+        if answer[3] != requested {
+            return Err(Error::protocol("multilayer mode not accepted"));
+        }
+        sleep_ms(SETTLE_MS);
+        self.multilayer = Some(requested);
+        Ok(())
+    }
+
+    /// The overlay gate as OpenRGB's `InitDeviceSpecificConfiguration()`
+    /// reads it (disabled, default interval when the read fails).
+    fn overlay(&mut self) -> (bool, u8) {
+        if let Some(overlay) = self.overlay {
+            return overlay;
+        }
+        let overlay = match self.link.command(CMD_OVERLAY_MODE, READ, &[], &[]) {
+            Ok(answer) if answer[3] <= 1 => (answer[3] != 0, answer[4]),
+            _ => (false, OVERLAY_INTERVAL_DEFAULT),
+        };
+        self.overlay = Some(overlay);
+        overlay
+    }
+
+    /// OpenRGB's `ApplyOverlayGate()`.
+    fn apply_overlay_gate(&mut self, enabled: bool, interval: u8) -> Result<(), Error> {
+        let mode = u8::from(enabled);
+        let answer = self
+            .link
+            .command(CMD_OVERLAY_MODE, WRITE, &[mode, interval], &[])?;
+        if answer[3] != mode {
+            return Err(Error::protocol("overlay mode not accepted"));
+        }
+        Ok(())
+    }
+
+    /// Sends the custom colours of every zone with LEDs on an answering
+    /// port.
+    fn send_zone_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        let mut offset = 0;
+        for (zone, target) in self.info.zones.iter().zip(&self.targets) {
+            let end = (offset + zone.led_count).min(colors.len());
+            let zone_colors = &colors[offset.min(end)..end];
+            offset += zone.led_count;
+
+            if !self.ports[target.port].valid || zone_colors.is_empty() {
+                continue;
+            }
+
+            self.link
+                .send_custom_colors(port_mask(target.port), target.subtarget, zone_colors)?;
+        }
+        Ok(())
+    }
+
+    /// OpenRGB's `ApplyModeToZone()`.
+    fn apply_zone_mode(
+        &mut self,
+        zone: usize,
+        value: u32,
+        settings: &ModeSettings,
+    ) -> Result<(), Error> {
+        let Some(&target) = self.targets.get(zone) else {
+            return Ok(());
+        };
+        if !self.ports[target.port].valid {
+            return Ok(());
+        }
+        self.set_effect(
+            port_mask(target.port),
+            target.subtarget,
+            value,
+            settings.speed,
+            settings.brightness,
+            effect_color(settings),
+            settings.color_mode == ColorMode::Random,
+        )
+    }
+
+    /// OpenRGB's `PrepareMultilayerModes()` and `ApplyMultilayerModes()`.
+    fn apply_multilayer(&mut self) -> Result<(), Error> {
+        let zone_modes = zone_mode_list();
+        self.zone_settings.resize(self.info.zones.len(), None);
+
+        for zone in 0..self.info.zones.len() {
+            let (value, settings) = match &self.zone_settings[zone] {
+                Some(remembered) => remembered.clone(),
+                None => {
+                    let mode = zone_modes
+                        .iter()
+                        .find(|mode| mode.value == self.last_global_effect)
+                        .or_else(|| zone_modes.iter().find(|m| m.value == MODE_VALUE_STATIC))
+                        .cloned()
+                        .ok_or_else(|| Error::protocol("no static zone mode"))?;
+                    (mode.value, mode.defaults.clone())
+                }
+            };
+            self.zone_settings[zone] = Some((value, settings.clone()));
+            self.apply_zone_mode(zone, value, &settings)?;
+        }
         Ok(())
     }
 }
@@ -416,6 +704,109 @@ impl Device for Gen2A1Device {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        device_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = device_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+        if settings.color_mode == ColorMode::PerLed {
+            check_color_count(&self.info, colors)?;
+        }
+        self.active_mode = None;
+
+        match mode.value {
+            MODE_VALUE_DIRECT => {
+                self.custom_mode_set = false;
+                self.set_colors(colors)?;
+            }
+            MODE_VALUE_CUSTOM => {
+                self.custom_mode_set = false;
+                self.ensure_multilayer(MULTILAYER_GLOBAL)?;
+                self.set_effect(
+                    CHANNEL_ALL,
+                    CHANNEL_ALL,
+                    MODE_VALUE_CUSTOM,
+                    u32::from(SPEED_HALF),
+                    BRIGHTNESS_MAX,
+                    Rgb::WHITE,
+                    false,
+                )?;
+                self.send_zone_colors(colors)?;
+                let (enabled, interval) = self.overlay();
+                self.apply_overlay_gate(enabled, interval)?;
+                self.custom_mode_set = true;
+            }
+            value => {
+                self.custom_mode_set = false;
+                let (_, interval) = self.overlay();
+                self.apply_overlay_gate(false, interval)?;
+
+                if value == MODE_VALUE_MULTILAYER {
+                    self.ensure_multilayer(MULTILAYER_INDEPENDENT)?;
+                    self.apply_multilayer()?;
+                } else {
+                    self.ensure_multilayer(MULTILAYER_GLOBAL)?;
+                    self.set_effect(
+                        CHANNEL_ALL,
+                        CHANNEL_ALL,
+                        value,
+                        settings.speed,
+                        settings.brightness,
+                        effect_color(settings),
+                        settings.color_mode == ColorMode::Random,
+                    )?;
+                    if value <= MODE_VALUE_OFF {
+                        self.last_global_effect = value;
+                    }
+                }
+            }
+        }
+
+        self.active_mode = Some(mode.value);
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone < self.info.zones.len() {
+            zone_mode_list()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = self
+            .zone_modes(zone)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no lighting mode {index}")))?;
+
+        // OpenRGB applies zone modes only while "Multilayer" runs
+        if self.active_mode != Some(MODE_VALUE_MULTILAYER) {
+            return Ok(());
+        }
+
+        self.ensure_multilayer(MULTILAYER_INDEPENDENT)?;
+        self.zone_settings.resize(self.info.zones.len(), None);
+        self.zone_settings[zone] = Some((mode.value, settings.clone()));
+        self.apply_zone_mode(zone, mode.value, settings)
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -587,5 +978,236 @@ mod tests {
         );
         assert_eq!(&writes[2][..7], &[0, 0x80, 0x08, 0x02, 0x01, 0x00, 9]);
         assert!(!writes.iter().any(|w| w[2] == 0xB0), "no save");
+    }
+
+    fn scripted_device(recorder: &Recorder) -> Gen2A1Device {
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            // port 1: Gen1 with geometry 1 x 12
+            replies.push(answer(&[0x80, 0x0B, 0x03, 0x01, 0x01]));
+            replies.push(answer(&[0x80, 0x06, 0x03, 0x01, 0x01, 12]));
+        }
+        let info = node(PID_ARGB_GEN2_A1, Some(1), (0xFF01, 1), "");
+        let (device, _) = detect_device(Box::new(recorder.clone()), &info, "A1", "id".into());
+        recorder.writes.lock().unwrap().clear();
+        device
+    }
+
+    fn mode_settings(modes: &[ModeInfo], name: &str) -> (usize, ModeSettings) {
+        let index = crate::mode::find_mode(modes, name).unwrap();
+        let mode = &modes[index];
+        (index, mode.settings(&crate::mode::ModeChoice::new(name)))
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        let modes = device_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 13);
+        let zone_modes = zone_mode_list();
+        assert!(crate::mode::check_modes(&zone_modes).is_empty());
+        assert_eq!(zone_modes.len(), 10);
+        assert!(zone_modes
+            .iter()
+            .all(|m| !m.requires_entire_device() && !m.saves_automatically()));
+        assert!(zone_modes[3].has(ModeFlags::RANDOM_COLOR));
+    }
+
+    #[test]
+    fn global_effect_packets() {
+        let recorder = Recorder::default();
+        let mut device = scripted_device(&recorder);
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00, 0x14]));
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0x03, 0x03]));
+        }
+        let modes = device.modes();
+        let (index, mut settings) = mode_settings(&modes, "Breathing");
+        settings.speed = 4;
+        settings.brightness = 0x80;
+        settings.colors = vec![Rgb::new(1, 2, 3)];
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let writes = recorder.writes.lock().unwrap();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(&writes[0][..4], &[0, 0x80, 0x11, 0x01]);
+        assert_eq!(&writes[1][..6], &[0, 0x80, 0x11, 0x02, 0x00, 0x14]);
+        assert_eq!(&writes[2][..4], &[0, 0x80, 0xC0, 0x01]);
+        assert_eq!(
+            &writes[3][..14],
+            &[0, 0x80, 0x03, 0x02, 0xFF, 0xFF, 0x04, 4, 0x80, 1, 2, 3, 0, 0]
+        );
+        assert!(!writes.iter().any(|w| w[2] == 0xB0), "no save");
+    }
+
+    #[test]
+    fn random_colours_and_multilayer_zone_modes() {
+        let recorder = Recorder::default();
+        let mut device = scripted_device(&recorder);
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            // Reload with random colours: overlay read and write, multilayer
+            // read, effect
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x01, 0x32]));
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0x03, 0x03]));
+        }
+        let modes = device.modes();
+        let (index, mut settings) = mode_settings(&modes, "Reload");
+        settings.color_mode = ColorMode::Random;
+        device.set_mode(index, &settings, &[]).unwrap();
+        {
+            let writes = recorder.writes.lock().unwrap();
+            assert_eq!(&writes[1][..6], &[0, 0x80, 0x11, 0x02, 0x00, 0x32]);
+            // white, random flag set
+            assert_eq!(
+                &writes[3][..14],
+                &[0, 0x80, 0x03, 0x02, 0xFF, 0xFF, 0x02, 2, 0xFF, 0xFF, 0xFF, 0xFF, 1, 0]
+            );
+        }
+
+        // Zone modes do nothing until "Multilayer" runs
+        recorder.writes.lock().unwrap().clear();
+        let zone_modes = device.zone_modes(0);
+        let (zone_index, mut zone_settings) = mode_settings(&zone_modes, "Static");
+        zone_settings.colors = vec![Rgb::new(7, 7, 7)];
+        device
+            .set_zone_mode(0, zone_index, &zone_settings, &[])
+            .unwrap();
+        assert!(recorder.writes.lock().unwrap().is_empty());
+
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x01]));
+            replies.push(answer(&[0x80, 0x03, 0x03]));
+        }
+        let (index, settings) = mode_settings(&modes, "Multilayer");
+        device.set_mode(index, &settings, &[]).unwrap();
+        {
+            let writes = recorder.writes.lock().unwrap();
+            // ports 2 and 3 did not answer: one zone effect
+            assert_eq!(writes.len(), 3);
+            assert_eq!(&writes[0][..6], &[0, 0x80, 0x11, 0x02, 0x00, 0x32]);
+            assert_eq!(&writes[1][..5], &[0, 0x80, 0xC0, 0x02, 0x01]);
+            // port 1 zone with the last global effect (Reload, defaults)
+            assert_eq!(
+                &writes[2][..14],
+                &[0, 0x80, 0x03, 0x02, 0x01, 0x00, 0x02, 2, 0xFF, 0, 0, 0, 0, 0]
+            );
+        }
+
+        recorder.writes.lock().unwrap().clear();
+        recorder
+            .replies
+            .lock()
+            .unwrap()
+            .push(answer(&[0x80, 0x03, 0x03]));
+        device
+            .set_zone_mode(0, zone_index, &zone_settings, &[])
+            .unwrap();
+        let writes = recorder.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            &writes[0][..14],
+            &[0, 0x80, 0x03, 0x02, 0x01, 0x00, 0x01, 0, 0xFF, 7, 7, 7, 0, 0]
+        );
+    }
+
+    /// The controller's answers to the first `set_colors` of a device.
+    fn push_custom_mode_answers(recorder: &Recorder, multilayer: u8, colour_packets: usize) {
+        let mut replies = recorder.replies.lock().unwrap();
+        replies.push(answer(&[0x80, 0xC0, 0x03, multilayer]));
+        if multilayer != MULTILAYER_GLOBAL {
+            replies.push(answer(&[0x80, 0xC0, 0x03, MULTILAYER_GLOBAL]));
+        }
+        replies.push(answer(&[0x80, 0x03, 0x03, 0xFF, 0xFF]));
+        for _ in 0..colour_packets {
+            replies.push(answer(&[0x80, 0x08, 0x03, 0x01, 0x00]));
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = vec![Rgb::new(9, 8, 7); 24];
+
+        let fresh_recorder = Recorder::default();
+        let mut fresh = scripted_device(&fresh_recorder);
+        push_custom_mode_answers(&fresh_recorder, MULTILAYER_GLOBAL, 1);
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_recorder.writes.lock().unwrap().clone();
+        assert_eq!(expected.len(), 3);
+
+        let recorder = Recorder::default();
+        let mut device = scripted_device(&recorder);
+        let modes = device.modes();
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00, 0x14]));
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0x03, 0x03]));
+        }
+        let (index, settings) = mode_settings(&modes, "Breathing");
+        device.set_mode(index, &settings, &colors).unwrap();
+        recorder.writes.lock().unwrap().clear();
+
+        // The controller is told to run the custom effect again, then the
+        // colours follow
+        push_custom_mode_answers(&recorder, MULTILAYER_GLOBAL, 1);
+        device.set_colors(&colors).unwrap();
+        assert_eq!(*recorder.writes.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_leaves_the_multilayer_mode() {
+        let colors = vec![Rgb::new(9, 8, 7); 24];
+        let recorder = Recorder::default();
+        let mut device = scripted_device(&recorder);
+        let modes = device.modes();
+
+        {
+            let mut replies = recorder.replies.lock().unwrap();
+            // overlay read and write, multilayer read and write, zone effect
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00, 0x14]));
+            replies.push(answer(&[0x80, 0x11, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x00]));
+            replies.push(answer(&[0x80, 0xC0, 0x03, 0x01]));
+            replies.push(answer(&[0x80, 0x03, 0x03]));
+        }
+        let (index, settings) = mode_settings(&modes, "Multilayer");
+        device.set_mode(index, &settings, &colors).unwrap();
+
+        let zone_modes = device.zone_modes(0);
+        let (zone_index, zone_settings) = mode_settings(&zone_modes, "Breathing");
+        recorder
+            .replies
+            .lock()
+            .unwrap()
+            .push(answer(&[0x80, 0x03, 0x03]));
+        device
+            .set_zone_mode(0, zone_index, &zone_settings, &colors)
+            .unwrap();
+        recorder.writes.lock().unwrap().clear();
+
+        // The controller still reports independent layers: the colour path
+        // switches back to global, selects the custom effect on every
+        // channel and sends the colours
+        push_custom_mode_answers(&recorder, MULTILAYER_INDEPENDENT, 1);
+        device.set_colors(&colors).unwrap();
+
+        let writes = recorder.writes.lock().unwrap();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(&writes[0][..4], &[0, 0x80, 0xC0, 0x01]);
+        assert_eq!(&writes[1][..5], &[0, 0x80, 0xC0, 0x02, 0x00]);
+        assert_eq!(
+            &writes[2][..14],
+            &[0, 0x80, 0x03, 0x02, 0xFF, 0xFF, 0xC0, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]
+        );
+        assert_eq!(&writes[3][..7], &[0, 0x80, 0x08, 0x02, 0x01, 0x00, 9]);
     }
 }

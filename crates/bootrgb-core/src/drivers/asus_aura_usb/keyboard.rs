@@ -23,10 +23,14 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::scope_tkl::SCOPE_TKL_BASE;
-use super::{detect_nodes, device_info, import_hid, ip, open, write, Entry, Transport};
+use super::{
+    detect_nodes, device_info, direct_only_modes, import_hid, ip, no_such_mode, open, write, Entry,
+    Transport,
+};
 
 const NAME: &str = "asus_aura_usb_keyboard";
 
@@ -119,6 +123,23 @@ impl<T: Transport> Device for AuraKeyboard<T> {
         let mut answer = [0u8; PACKET_LEN];
         let _ = self.io.read_timeout(&mut answer, READ_TIMEOUT);
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        direct_only_modes(0)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(no_such_mode(index));
+        }
+
+        self.set_colors(colors)
     }
 }
 

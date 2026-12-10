@@ -60,8 +60,24 @@
 //!   update.
 //! - The 6x23 matrix of the UI is not ported; the keyboard is one zone of
 //!   126 LEDs named `Keyboard LED <n>` like in OpenRGB.
-//! - The hardware effect modes (colour wave, breathing, ...) are not
-//!   ported, bootrgb only shows static colours.
+//!
+//! # Lighting modes
+//!
+//! The 17 modes of OpenRGB's `RGBController_EVisionKeyboard` are ported in
+//! its order with its names, values, flags and ranges: "Custom" (per-LED
+//! colours, the path of [`Device::set_colors`]) and the hardware effects
+//! (colour waves, breathing, reactive, ...). Choosing a mode sends what
+//! OpenRGB's `DeviceUpdateMode` sends: one `SendKeyboardModeEx` block
+//! `[mode, brightness, speed, direction, random flag, r, g, b]` (the first
+//! mode colour, black when the mode has none), followed for "Custom" by the
+//! per-LED colours of `DeviceUpdateLEDs`. Every mode carries OpenRGB's
+//! `MODE_FLAG_AUTOMATIC_SAVE`: the keyboard stores its mode itself, see
+//! "Persistence" above. A hardware effect, or a Custom mode with other
+//! parameters than [`Device::set_colors`] selects (brightness below the
+//! highest), makes the next [`Device::set_colors`] select the Custom mode
+//! again.
+//! The initial brightness is the highest and the initial speed the normal
+//! one, exactly like OpenRGB's constructor.
 
 use std::collections::HashSet;
 use std::io;
@@ -72,6 +88,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "evision_keyboard";
@@ -114,8 +131,30 @@ const COMMAND_WRITE_CUSTOM_COLORS: u8 = 0x11;
 /// The parameter that selects mode, brightness, speed, direction, random
 /// flag and mode colour in one 8-byte block.
 const PARAMETER_MODE_BLOCK: u8 = 0x00;
-const MODE_CUSTOM: u8 = 0x14;
+const BRIGHTNESS_LOWEST: u8 = 0x00;
 const BRIGHTNESS_HIGHEST: u8 = 0x04;
+const SPEED_SLOWEST: u8 = 0x05;
+const SPEED_NORMAL: u8 = 0x03;
+const SPEED_FASTEST: u8 = 0x00;
+
+// Hardware modes (OpenRGB `EVISION_KB_MODE_*`)
+const MODE_COLOR_WAVE_SHORT: u8 = 0x01;
+const MODE_COLOR_WAVE_LONG: u8 = 0x02;
+const MODE_COLOR_WHEEL: u8 = 0x03;
+const MODE_SPECTRUM_CYCLE: u8 = 0x04;
+const MODE_BREATHING: u8 = 0x05;
+const MODE_STATIC: u8 = 0x06;
+const MODE_REACTIVE: u8 = 0x07;
+const MODE_REACTIVE_RIPPLE: u8 = 0x08;
+const MODE_REACTIVE_LINE: u8 = 0x09;
+const MODE_STARLIGHT_FAST: u8 = 0x0A;
+const MODE_BLOOMING: u8 = 0x0B;
+const MODE_RAINBOW_WAVE_VERTICAL: u8 = 0x0C;
+const MODE_HURRICANE: u8 = 0x0D;
+const MODE_ACCUMULATE: u8 = 0x0E;
+const MODE_VISOR: u8 = 0x10;
+const MODE_RAINBOW_WAVE_CIRCLE: u8 = 0x12;
+const MODE_CUSTOM: u8 = 0x14;
 
 /// LEDs of the keyboard zone (OpenRGB `SetupZones`).
 pub const LED_COUNT: usize = 126;
@@ -171,13 +210,142 @@ pub fn parameter_packet(parameter: u8, data: &[u8]) -> [u8; PACKET_LEN] {
     packet
 }
 
-/// OpenRGB `SendKeyboardModeEx` with the values its Custom mode sends.
-pub fn custom_mode_packet() -> [u8; PACKET_LEN] {
-    // mode, brightness, speed, direction, random flag, red, green, blue
+/// OpenRGB `SendKeyboardModeEx`: the mode block with every parameter.
+fn mode_packet(
+    mode: u8,
+    brightness: u8,
+    speed: u8,
+    direction: u8,
+    random: bool,
+    color: Rgb,
+) -> [u8; PACKET_LEN] {
     parameter_packet(
         PARAMETER_MODE_BLOCK,
-        &[MODE_CUSTOM, BRIGHTNESS_HIGHEST, 0, 0, 0, 0, 0, 0],
+        &[
+            mode,
+            brightness,
+            speed,
+            direction,
+            u8::from(random),
+            color.r,
+            color.g,
+            color.b,
+        ],
     )
+}
+
+/// OpenRGB `SendKeyboardModeEx` with the values its Custom mode sends.
+pub fn custom_mode_packet() -> [u8; PACKET_LEN] {
+    mode_packet(MODE_CUSTOM, BRIGHTNESS_HIGHEST, 0, 0, false, Rgb::BLACK)
+}
+
+/// The packet that `DeviceUpdateMode` sends for the mode `mode` with
+/// `settings`: the first mode colour (black when there is none) and the
+/// random flag of the colour mode.
+fn settings_packet(mode: &ModeInfo, settings: &ModeSettings) -> [u8; PACKET_LEN] {
+    mode_packet(
+        mode.value as u8,
+        settings.brightness as u8,
+        settings.speed as u8,
+        settings.direction.openrgb_value() as u8,
+        settings.color_mode == ColorMode::Random,
+        settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+/// Brightness range and initial value shared by every mode.
+fn with_brightness(mode: ModeInfo) -> ModeInfo {
+    mode.with_brightness(
+        u32::from(BRIGHTNESS_LOWEST),
+        u32::from(BRIGHTNESS_HIGHEST),
+        u32::from(BRIGHTNESS_HIGHEST),
+    )
+}
+
+fn with_speed(mode: ModeInfo) -> ModeInfo {
+    mode.with_speed(
+        u32::from(SPEED_SLOWEST),
+        u32::from(SPEED_FASTEST),
+        u32::from(SPEED_NORMAL),
+    )
+}
+
+/// One (black) mode colour plus random colours, starting in `initial`.
+fn with_one_color(mode: ModeInfo, initial: ColorMode) -> ModeInfo {
+    mode.with_mode_colors(1, 1, &[Rgb::BLACK])
+        .with_random_colors()
+        .with_color_mode(initial)
+}
+
+/// An effect with speed, brightness, one mode colour and random colours,
+/// saved by the keyboard.
+fn colored_effect(name: &str, value: u8) -> ModeInfo {
+    with_one_color(
+        with_brightness(with_speed(ModeInfo::new(name, u32::from(value)))),
+        ColorMode::ModeSpecific,
+    )
+    .with_flags(ModeFlags::AUTOMATIC_SAVE)
+}
+
+/// The modes of OpenRGB's `RGBController_EVisionKeyboard`, in its order.
+fn keyboard_modes() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+    let wave = |name: &str, value: u8| {
+        colored_effect(name, value).with_directions(ModeFlags::DIRECTION_LR, Direction::Left)
+    };
+
+    vec![
+        with_brightness(ModeInfo::new("Custom", u32::from(MODE_CUSTOM)))
+            .with_per_led_colors()
+            .with_flags(save),
+        wave("Color Wave", MODE_COLOR_WAVE_LONG),
+        wave("Color Wave (Short)", MODE_COLOR_WAVE_SHORT),
+        wave("Color Wheel", MODE_COLOR_WHEEL),
+        with_brightness(with_speed(ModeInfo::new(
+            "Spectrum Cycle",
+            u32::from(MODE_SPECTRUM_CYCLE),
+        )))
+        .with_flags(save),
+        colored_effect("Breathing", MODE_BREATHING),
+        colored_effect("Hurricane", MODE_HURRICANE),
+        colored_effect("Accumulate", MODE_ACCUMULATE),
+        colored_effect("Starlight", MODE_STARLIGHT_FAST),
+        with_one_color(
+            with_brightness(ModeInfo::new("Visor", u32::from(MODE_VISOR))),
+            ColorMode::ModeSpecific,
+        )
+        .with_flags(save),
+        with_one_color(
+            with_brightness(ModeInfo::new("Static", u32::from(MODE_STATIC))),
+            ColorMode::ModeSpecific,
+        )
+        .with_flags(save),
+        with_brightness(ModeInfo::new(
+            "Rainbow Circle",
+            u32::from(MODE_RAINBOW_WAVE_CIRCLE),
+        ))
+        .with_random_colors()
+        .with_flags(save),
+        colored_effect("Vertical Rainbow", MODE_RAINBOW_WAVE_VERTICAL)
+            .with_directions(ModeFlags::DIRECTION_UD, Direction::Up),
+        // OpenRGB offers mode-specific colours here but gives the mode
+        // none, so the colour list stays empty
+        with_brightness(with_speed(ModeInfo::new(
+            "Blooming",
+            u32::from(MODE_BLOOMING),
+        )))
+        .with_mode_colors(0, 0, &[])
+        .with_random_colors()
+        .with_color_mode(ColorMode::Random)
+        .with_flags(save),
+        colored_effect("Reactive", MODE_REACTIVE),
+        colored_effect("Reactive Ripple", MODE_REACTIVE_RIPPLE),
+        colored_effect("Reactive Line", MODE_REACTIVE_LINE),
+    ]
 }
 
 /// The packets that write `colors` (one per LED): the colour bytes in LED
@@ -266,6 +434,49 @@ impl<T: Transport> Device for Keyboard<T> {
 
         for packet in color_packets(colors) {
             self.send(&packet)?;
+        }
+
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        keyboard_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let modes = keyboard_modes();
+        let mode = modes
+            .get(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let per_led = settings.color_mode == ColorMode::PerLed;
+
+        if per_led && colors.len() != LED_COUNT {
+            return Err(Error::config(format!(
+                "{} takes {LED_COUNT} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        // DeviceUpdateMode, then DeviceUpdateLEDs
+        let packet = settings_packet(mode, settings);
+        // `set_colors` skips the mode packet only while the keyboard runs
+        // exactly the Custom mode it would select: a dimmed Custom mode or
+        // an effect has to be replaced. Cleared before the write, so that a
+        // failed send does not leave it set.
+        self.custom_mode_selected = false;
+        self.send(&packet)?;
+        self.custom_mode_selected = packet == custom_mode_packet();
+
+        if per_led {
+            for packet in color_packets(colors) {
+                self.send(&packet)?;
+            }
         }
 
         Ok(())
@@ -412,6 +623,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::OpenRgbMode;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -622,5 +834,249 @@ mod tests {
         assert!(import_with(&unlisted, &nodes).is_none());
 
         assert!(import_with(&controller("Custom", Vec::new()), &nodes).is_none());
+    }
+
+    fn mode_named(name: &str) -> (usize, ModeInfo) {
+        let modes = keyboard_modes();
+        let index = find_mode(&modes, name).unwrap();
+        (index, modes[index].clone())
+    }
+
+    #[test]
+    fn mode_list_follows_openrgb() {
+        let modes = keyboard_modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+        assert_eq!(
+            names,
+            [
+                "Custom",
+                "Color Wave",
+                "Color Wave (Short)",
+                "Color Wheel",
+                "Spectrum Cycle",
+                "Breathing",
+                "Hurricane",
+                "Accumulate",
+                "Starlight",
+                "Visor",
+                "Static",
+                "Rainbow Circle",
+                "Vertical Rainbow",
+                "Blooming",
+                "Reactive",
+                "Reactive Ripple",
+                "Reactive Line",
+            ]
+        );
+        assert!(modes.iter().all(ModeInfo::saves_automatically));
+        assert!(modes.iter().all(ModeInfo::has_brightness));
+
+        let (_, wave) = mode_named("Color Wave");
+        assert_eq!(wave.value, 0x02);
+        assert_eq!((wave.speed_min, wave.speed_max), (5, 0));
+        assert_eq!(wave.defaults.speed, 3);
+        assert_eq!(wave.defaults.brightness, 4);
+        assert_eq!(wave.defaults.direction, Direction::Left);
+        assert_eq!(wave.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(wave.defaults.colors, vec![Rgb::BLACK]);
+        assert_eq!(mode_named("Color Wave (Short)").1.value, 0x01);
+        assert_eq!(
+            mode_named("Vertical Rainbow").1.defaults.direction,
+            Direction::Up
+        );
+        assert_eq!(
+            mode_named("Rainbow Circle").1.defaults.color_mode,
+            ColorMode::Random
+        );
+        assert!(mode_named("Visor")
+            .1
+            .flags
+            .contains(ModeFlags::MODE_SPECIFIC_COLOR));
+        assert!(!mode_named("Visor").1.has_speed());
+        assert!(mode_named("Spectrum Cycle").1.color_modes() == [ColorMode::None]);
+
+        // Blooming offers mode colours but has none of its own
+        let (_, blooming) = mode_named("Blooming");
+        assert_eq!(blooming.defaults.color_mode, ColorMode::Random);
+        assert!(blooming.defaults.colors.is_empty());
+        assert_eq!((blooming.colors_min, blooming.colors_max), (0, 0));
+    }
+
+    #[test]
+    fn sends_speed_brightness_direction_and_color() {
+        let (mut device, written) = keyboard();
+        let (index, mode) = mode_named("Color Wave");
+        let settings = mode.settings(&ModeChoice {
+            name: mode.name.clone(),
+            speed: Some(0),
+            brightness: Some(2),
+            direction: Some(Direction::Right),
+            color_mode: None,
+            colors: Some(vec![Rgb::new(0x11, 0x22, 0x33)]),
+        });
+
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(&written[0][..1], &[0x04]);
+        assert_eq!(&written[0][3..5], &[COMMAND_SET_PARAMETER, 8]);
+        // mode 0x02, brightness 2, speed 0, direction 1, random 0, colour
+        assert_eq!(&written[0][8..16], &[0x02, 2, 0, 1, 0, 0x11, 0x22, 0x33]);
+        let sum: u16 = written[0][3..].iter().map(|&b| u16::from(b)).sum();
+        assert_eq!(
+            u16::from(written[0][1]) | u16::from(written[0][2]) << 8,
+            sum
+        );
+        assert_eq!(sum, 0x06 + 0x08 + 0x02 + 2 + 1 + 0x11 + 0x22 + 0x33);
+    }
+
+    #[test]
+    fn sends_the_random_flag_and_vertical_direction() {
+        let (mut device, written) = keyboard();
+        let (index, mode) = mode_named("Vertical Rainbow");
+        let settings = mode.settings(&ModeChoice {
+            name: mode.name.clone(),
+            direction: Some(Direction::Down),
+            color_mode: Some(ColorMode::Random),
+            colors: Some(vec![Rgb::new(9, 9, 9)]),
+            ..ModeChoice::default()
+        });
+
+        device.set_mode(index, &settings, &[]).unwrap();
+
+        let written = written.lock().unwrap();
+        // mode 0x0C, brightness 4, speed 3, direction Down = 3, random 1,
+        // the colour is sent although the keyboard picks its own
+        assert_eq!(&written[0][8..16], &[0x0C, 4, 3, 3, 1, 9, 9, 9]);
+    }
+
+    #[test]
+    fn modes_without_parameters_send_zeros() {
+        let (mut device, written) = keyboard();
+        let (index, mode) = mode_named("Spectrum Cycle");
+
+        device
+            .set_mode(
+                index,
+                &mode.settings(&ModeChoice::new("Spectrum Cycle")),
+                &[],
+            )
+            .unwrap();
+
+        // No colour mode: black colour, random 0, direction 0
+        assert_eq!(
+            &written.lock().unwrap()[0][8..16],
+            &[0x04, 4, 3, 0, 0, 0, 0, 0]
+        );
+
+        let (index, mode) = mode_named("Blooming");
+        device
+            .set_mode(index, &mode.settings(&ModeChoice::new("Blooming")), &[])
+            .unwrap();
+
+        // Blooming starts in random colours and has no colour of its own
+        assert_eq!(
+            &written.lock().unwrap()[1][8..16],
+            &[0x0B, 4, 3, 0, 1, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn custom_mode_sends_the_mode_then_the_led_colors() {
+        let (mut device, written) = keyboard();
+        let (index, mode) = mode_named("Custom");
+        let settings = mode.settings(&ModeChoice {
+            name: mode.name.clone(),
+            brightness: Some(1),
+            ..ModeChoice::default()
+        });
+        let colors = vec![Rgb::new(1, 2, 3); LED_COUNT];
+
+        assert_eq!(settings.color_mode, ColorMode::PerLed);
+        device.set_mode(index, &settings, &colors).unwrap();
+
+        {
+            let written = written.lock().unwrap();
+            assert_eq!(written.len(), 1 + 7);
+            assert_eq!(&written[0][8..16], &[0x14, 1, 0, 0, 0, 0, 0, 0]);
+            assert!(written[1..]
+                .iter()
+                .all(|p| p[3] == COMMAND_WRITE_CUSTOM_COLORS));
+            assert_eq!(&written[1][8..11], &[1, 2, 3]);
+        }
+
+        // The dimmed Custom mode is not what set_colors selects, so it
+        // sends the mode block again
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(written.lock().unwrap().len(), 1 + 7);
+
+        // With the initial parameters the Custom mode is already selected
+        let initial = mode.settings(&ModeChoice::new("Custom"));
+        device.set_mode(index, &initial, &colors).unwrap();
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+        assert_eq!(written.lock().unwrap().len(), 7);
+
+        assert!(device.set_mode(index, &settings, &colors[..5]).is_err());
+    }
+
+    #[test]
+    fn an_effect_makes_set_colors_select_custom_again() {
+        let (mut device, written) = keyboard();
+        let colors = vec![Rgb::new(1, 2, 3); LED_COUNT];
+        let (index, mode) = mode_named("Breathing");
+
+        device.set_colors(&colors).unwrap();
+        device
+            .set_mode(index, &mode.settings(&ModeChoice::new("Breathing")), &[])
+            .unwrap();
+        written.lock().unwrap().clear();
+        device.set_colors(&colors).unwrap();
+
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1 + 7);
+        assert_eq!(&written[0][8..11], &[0x14, 4, 0]);
+    }
+
+    #[test]
+    fn set_colors_after_mode_selects_custom_with_the_set_colors_packets() {
+        let colors = vec![Rgb::new(1, 2, 3); LED_COUNT];
+        let (mut fresh, fresh_written) = keyboard();
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_written.lock().unwrap().clone();
+
+        for name in [
+            "Breathing",
+            "Static",
+            "Spectrum Cycle",
+            "Blooming",
+            "Custom",
+        ] {
+            let (index, mode) = mode_named(name);
+            let (mut device, written) = keyboard();
+            let mut settings = mode.settings(&ModeChoice::new(name));
+            // A dimmed mode must not leave the colours dim
+            settings.brightness = 1;
+
+            device.set_mode(index, &settings, &colors).unwrap();
+            written.lock().unwrap().clear();
+            device.set_colors(&colors).unwrap();
+
+            assert_eq!(*written.lock().unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_modes() {
+        let (mut device, written) = keyboard();
+
+        assert!(device.set_mode(99, &ModeSettings::default(), &[]).is_err());
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(device.modes().len(), 17);
+        assert!(device.zone_modes(0).is_empty());
     }
 }

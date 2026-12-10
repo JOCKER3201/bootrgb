@@ -22,6 +22,12 @@
 //! (0x0B), Right (0x1B), Wall Left (0x2B), Wall Center (0x3B) and Wall
 //! Right (0x4B). Colours are plain R, G, B.
 //!
+//! # Modes
+//!
+//! OpenRGB has a single "Direct" mode (value 0, per-LED colours). Its
+//! `DeviceUpdateMode` sends the colours, so [`Device::set_mode`] does what
+//! [`Device::set_colors`] does. No hardware effects, no zone modes.
+//!
 //! Differences from OpenRGB: the lights are not switched off when the
 //! device is closed (OpenRGB does that on exit), so the colours stay.
 //! Failed transfers are reported as errors after all lights were tried.
@@ -35,6 +41,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x0471;
@@ -254,13 +261,46 @@ impl Device for Ambx {
         let port = self.port()?;
         write_lights(port, colors).map_err(|err| Error::io("writing the amBX lights", err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
+    }
+}
+
+/// OpenRGB's constructor list: "Direct" only.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", 0).with_per_led_colors()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeFlags};
     use crate::openrgb;
     use std::path::PathBuf;
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+    }
 
     #[derive(Default)]
     struct Fake {

@@ -17,8 +17,10 @@ GUI's driver list use; one module can register several drivers. The tables
 below are generated from the registry (`drivers::all()`), in detection
 order, with the first paragraph of each module's documentation.
 
-Only the static colour per LED is set (OpenRGB's Direct or Static mode);
-effects are not supported. These drivers exist but are disabled by
+Besides the static colour per LED (OpenRGB's Direct or Static mode), every
+driver offers the hardware lighting modes (effects such as Breathing,
+Spectrum Cycle or Wave) that its OpenRGB 1.1 controller has, with OpenRGB's
+names and parameters (see "Lighting modes" below). These drivers exist but are disabled by
 default (`drivers::DEFAULT_DISABLED`): `wooting`, `corsair_commander_core`, `corsair_icue_link`, `arctic` and `skydimo_serial` (the owner
 uses Wootility; the Corsair hubs also run fans and pumps and stay in
 software mode after detection; the two serial drivers probe every CH340
@@ -284,6 +286,14 @@ bootrgb import-openrgb PROFILE.json [-o FILE]
                                  build a configuration from an OpenRGB profile
 bootrgb set-option ID KEY VALUE [-n]
                                  change a device option right away
+bootrgb modes ID                 show a device's lighting modes (hardware
+                                 effects) and their parameters
+bootrgb set-mode ID NAME [--zone N] [--speed N] [--brightness N]
+        [--direction D] [--color-mode M] [--colors RRGGBB[,RRGGBB...]] [-n]
+                                 run a lighting mode right away
+bootrgb set-mode ID --clear [--zone N] [-n]
+                                 back to the configured colours (or, with
+                                 --zone, to the device mode on that zone)
 bootrgb detect-leds ID           ask a device for the LED counts of its
                                  headers (ARGB Gen2), print them and show
                                  the configured colours again
@@ -292,7 +302,8 @@ bootrgb sync [-o FILE]           copy the user's configuration to
 ```
 
 `-n` (dry run) writes nothing that changes device state: no address
-remapping, no options and no colours. `-v` prints detection messages. See
+remapping, no options, no modes and no colours. `-v` prints detection
+messages and, for `list`, the parameters of every mode. See
 `config.example.json` for the configuration format and `bootrgb --help` for
 all options.
 
@@ -304,8 +315,9 @@ all options.
 - Keys (see `config.example.json` and `ARCHITECTURE.md`):
   - `devices`: per device id (as `bootrgb list` shows it) `enabled`,
     `colors` (one hex colour per LED, the last one repeats),
-    `zone_sizes` (LED counts of resizable zones) and `options` (wanted
-    values of device settings, see below).
+    `zone_sizes` (LED counts of resizable zones), `options` (wanted
+    values of device settings, see below), `mode` and `zone_modes`
+    (lighting modes, see below).
   - `disabled_drivers`: drivers that are not run. A missing key means
     the default-disabled list above.
   - `enabled_drivers`: default-disabled drivers that are switched on.
@@ -334,6 +346,68 @@ all options.
     card's sync cable, ZOTAC SPECTRA LINK), the switch that otherwise needs
     ZOTAC's FireStorm on Windows. Example:
     `bootrgb set-option i2c-pci:10de:2b85:19da:1761:0x4b lighting_source card`.
+- Lighting modes: devices whose OpenRGB controller has hardware effects
+  (Static, Breathing, Spectrum Cycle, Rainbow Wave, ...) list them under
+  `modes:` in `bootrgb list`; `bootrgb modes ID` shows each mode's speed
+  range (slow to fast), brightness range, directions, colour modes and
+  mode colours, and the modes of single zones where the device has them.
+  The names are OpenRGB's. A device entry picks one with `mode`; every
+  parameter is optional and falls back to the mode's default; values out of
+  range are clamped and parameters the mode does not have are ignored, and
+  both are reported as warnings by `bootrgb apply`, `bootrgb apply -n` and
+  the GUI, as are keys of a `mode` object this version does not know (they
+  stay in the file). `config.example.json` has an entry with `mode` and one
+  with `zone_modes`:
+
+  ```json
+  { "id": "hid:048d:5711:usb-0000:0d:00.0-6", "name": "X870 AORUS ELITE WIFI7",
+    "enabled": true, "colors": ["0000ff"], "zone_sizes": [],
+    "mode": { "name": "Breathing", "speed": 2, "brightness": 100,
+              "color_mode": "per-led" },
+    "zone_modes": [null, null, null, { "name": "Static", "colors": ["ffffff"] }] }
+  ```
+
+  (On this board zones 0 to 2 are ARGB headers with 0 LEDs until
+  `zone_sizes` gives them some; zone 3 is the fixed Chipset Accent LED.)
+
+  `direction` is one of `left`, `right`, `up`, `down`, `horizontal`,
+  `vertical`, `up-left`, `up-right`, `down-left`, `down-right`;
+  `color_mode` one of `none`, `per-led` (the entry's `colors`, one per
+  LED), `mode-specific` (the mode's own `colors`) or `random`. A mode with
+  colours of its own whose `colors` are left out takes the entry's
+  `colors` (each once, as many as the mode takes; for a zone mode that
+  zone's colours), or white when the entry has none, instead of OpenRGB's
+  black defaults; `set-mode` writes them into the JSON it prints.
+  `zone_modes` has one entry per zone, `null` for zones that follow the
+  device. `apply` runs the device mode first, then the zone modes (unless
+  the device mode always covers the whole device); a mode name the device
+  does not have is reported as a failure and the device shows its colours
+  instead. Without `mode` the colours are shown as before.
+  `bootrgb set-mode` runs a mode at once, checks every parameter against the
+  device (no clamping) and prints the JSON to keep it, without touching the
+  configuration files, like `set-option`. Modes the firmware itself saves
+  to flash on every change are marked in `bootrgb modes`; `set-mode` writes
+  them only with `--force`. BootRGB never sends a save-to-flash command.
+  At boot, `bootrgb apply` leaves an entry whose configured mode the
+  firmware keeps itself alone (nothing is sent, so the stored mode stays
+  and its flash is not rewritten at every start) and says so;
+  `bootrgb apply --force` sends it again.
+  Plain colours end an effect: an entry without `mode`, `set-mode --clear`
+  and the GUI's colours and its Off switch put the device back into the
+  mode its colours need (as OpenRGB's Direct does), also when an earlier
+  `set-mode` left the effect running. After an effect that lowered the
+  brightness, a few devices get the brightness of fresh colours back
+  (Realtek bridge, Valve Steam Machine, Razer Kraken V4, Corsair Lighting
+  Node, Robobloq, Mad Catz Cyborg, ASUS Aura Core laptops), which OpenRGB
+  does not do. Where OpenRGB has no such switch, the firmware decides: the
+  HyperX Alloy Elite returns to its stored effect a few seconds after the
+  last colours, and on devices such as the Roccat Sense Aimo the sure way
+  back to colours is the Static mode (`ARCHITECTURE.md`, "Lighting modes",
+  lists them). The Logitech G522's "Off" makes the earcups black (OpenRGB's
+  leaves them lit), and the MSI GPU v1 "Off" writes the mode register
+  (OpenRGB's writes nothing).
+  Example:
+  `bootrgb set-mode hid:048d:5711:usb-0000:0d:00.0-6 "Color Cycle" --speed 3`.
 - LED counts of ARGB headers: plain (Gen1) ARGB fans and strips cannot
   report how many LEDs they have, so their count is set by hand (the
   zone's "LED count"). Gigabyte RGB Fusion 2 USB boards whose controller
@@ -411,9 +485,16 @@ network lamps last), and a driver that panics is skipped.
   and never enters or leaves the configuration mode of the ITE chips the
   Linux it87 driver marks as unsafe (0x8733, 0x8695, 0x8790).
 - The GUI sends colours to devices that store every write in flash
-  (`drivers::PERSISTENT_WRITE_DRIVERS`) at most every 2 s.
-- Only direct/static modes are used; nothing is ever saved to a device's
-  flash.
+  (`drivers::PERSISTENT_WRITE_DRIVERS`), and modes the firmware saves on
+  every change (OpenRGB `MODE_FLAG_AUTOMATIC_SAVE`), at most every 2 s, and
+  warns about such modes.
+- No save, flash, EEPROM or onboard-profile command of OpenRGB
+  (`DeviceSaveMode()`, `MODE_FLAG_MANUAL_SAVE`) is ever sent. Some
+  firmware stores a mode by itself whenever it is set (OpenRGB
+  `MODE_FLAG_AUTOMATIC_SAVE`, for example every ZOTAC Blackwell mode, and
+  the Roccat, Corsair keyboard and HyperX Alloy Elite modes, which rewrite
+  the onboard profile): `bootrgb modes` marks these, `set-mode` sends them
+  only with `--force`, and the boot service does not send them again.
 - ENE modules are only remapped from 0x77 when the device there carries the
   ENE register signature.
 
@@ -422,9 +503,16 @@ network lamps last), and a driver that panics is skipped.
 `bootrgb-gtk` (GTK 4 / libadwaita) detects the devices, changes their
 colours live and saves the user configuration
 (`~/.config/bootrgb/config.json`, plus GUI-only state in `gtk-state.json`).
-Each device has an on/off switch, one colour, a brightness slider and,
-under Zones, per-zone and per-LED colours and the LED count of addressable
-headers. "All devices" sets every included device at once. The menu offers
+Each device has an on/off switch, one colour, a brightness slider, an
+Effect group (the device's hardware lighting modes, with only the speed,
+brightness, direction and colour controls the chosen mode offers, and the
+modes of single zones) and, under Zones, per-zone and per-LED colours and
+the LED count of addressable headers. Switching a device off makes it
+black and pauses its effect, which runs again when the device is switched
+on (also after a restart of the window); the boot configuration of a
+device saved while off holds black, so it stays off at boot. An effect's
+own colours start from the device's colours. Warnings about effect settings
+show up like errors. "All devices" sets every included device at once. The menu offers
 detecting again, importing an OpenRGB profile and switching drivers off.
 Saved colours reach the boot configuration through `bootrgb sync`.
 

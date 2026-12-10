@@ -15,12 +15,19 @@
 //! `set_colors` sends OpenRGB's "Static" mode: one 63 byte output report
 //! (report id 0x10) with the static effect (mode byte 0x01 at offset 12,
 //! speed 0) and the colour at offsets 16 to 18. The device has one colour
-//! for the whole Loop Connect; the effect modes (breathing, fading,
-//! marquee, covering marquee, pulse, spectrum wave, alternating, candle)
-//! are not ported: bootrgb only needs a colour. Nothing is stored.
+//! for the whole Loop Connect. The other lighting modes (Breathing, Fading,
+//! Marquee, Covering Marquee, Pulse, Spectrum_Wave, Alternating, Candle)
+//! are the same report with another mode byte and a speed byte from
+//! OpenRGB's `ek_speed_mode_data`; `set_mode` sends the first LED colour
+//! with it (OpenRGB resends the last colour it set). Nothing is stored.
+//!
+//! One deviation from OpenRGB's flags: its "Alternating" starts in the
+//! per-LED colour mode without `MODE_FLAG_HAS_PER_LED_COLOR`; the flag is
+//! set here so that the mode list is consistent (the packet is the same).
 //!
 //! Device id: `hid:0483:5750:<serial or port path>`.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::DeviceConfig;
@@ -28,6 +35,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "ek_loop_connect";
@@ -43,16 +51,68 @@ const USAGE: u16 = 1;
 
 const PACKET_LEN: usize = 0x3F;
 
-/// `ek_colour_mode_data[EK_MODE_STATIC]`.
-const STATIC_MODE_DATA: [u8; 16] = [
-    0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x01, 0x00, 0xFF, 0x64,
+/// `EK_MODE_STATIC` ... `EK_MODE_CANDLE`: the index into the tables.
+const MODE_STATIC: u32 = 0x00;
+const MODE_BREATHING: u32 = 0x01;
+const MODE_FADING: u32 = 0x02;
+const MODE_MARQUEE: u32 = 0x03;
+const MODE_COVERING_MARQUEE: u32 = 0x04;
+const MODE_PULSE: u32 = 0x05;
+const MODE_SPECTRUM_WAVE: u32 = 0x06;
+const MODE_ALTERNATING: u32 = 0x07;
+const MODE_CANDLE: u32 = 0x08;
+
+/// `EK_SPEED_SLOWEST`, `EK_SPEED_NORMAL` and `EK_SPEED_FASTEST`.
+const SPEED_SLOWEST: u32 = 0x00;
+const SPEED_NORMAL: u32 = 0x04;
+const SPEED_FASTEST: u32 = 0x08;
+
+/// `ek_colour_mode_data`: the 16 byte header of every mode, in mode order.
+const MODE_DATA: [[u8; 16]; 9] = [
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x01, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x02, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x03, 0xFF, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x04, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x05, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x06, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x07, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x08, 0x00, 0xFF,
+        0x64,
+    ],
+    [
+        0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x20, 0x01, 0x09, 0x00, 0xFF,
+        0x64,
+    ],
 ];
+/// `ek_speed_mode_data`: the speed byte of a speed step. Static ignores
+/// the speed (all zero), every other mode uses the same steps.
+const SPEED_DATA: [u8; 9] = [0x00, 0x0C, 0x19, 0x25, 0x32, 0x3E, 0x4B, 0x57, 0x64];
 const SPEED_BYTE: usize = 14;
 const RED_BYTE: usize = 16;
 const GREEN_BYTE: usize = 17;
 const BLUE_BYTE: usize = 18;
-/// `ek_speed_mode_data[EK_MODE_STATIC][EK_SPEED_NORMAL]`.
-const STATIC_SPEED: u8 = 0x00;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(EkLoopConnectDriver)]
@@ -64,19 +124,50 @@ fn is_supported(info: &HidDeviceInfo) -> bool {
         && info.has_usage(USAGE_PAGE, USAGE)
 }
 
-/// `EKController::SendUpdate` in static mode.
-fn static_packet(color: Rgb) -> [u8; PACKET_LEN] {
+/// `EKController::SendUpdate` for `mode` (an `EK_MODE_*` value) at speed
+/// step `speed`. `None` for a mode or speed the tables do not have.
+fn packet(mode: u32, speed: u32, color: Rgb) -> Option<[u8; PACKET_LEN]> {
+    let header = MODE_DATA.get(usize::try_from(mode).ok()?)?;
     let mut buffer = [0u8; PACKET_LEN];
 
-    buffer[..STATIC_MODE_DATA.len()].copy_from_slice(&STATIC_MODE_DATA);
+    buffer[..header.len()].copy_from_slice(header);
     buffer[RED_BYTE] = color.r;
     buffer[GREEN_BYTE] = color.g;
     buffer[BLUE_BYTE] = color.b;
-    buffer[SPEED_BYTE] = STATIC_SPEED;
+    buffer[SPEED_BYTE] = if mode == MODE_STATIC {
+        0x00
+    } else {
+        *SPEED_DATA.get(usize::try_from(speed).ok()?)?
+    };
     buffer[10] = 0x10;
     buffer[47] = 0xFF;
     buffer[48] = 0x00;
-    buffer
+    Some(buffer)
+}
+
+/// `EKController::SendUpdate` in static mode.
+fn static_packet(color: Rgb) -> [u8; PACKET_LEN] {
+    packet(MODE_STATIC, SPEED_NORMAL, color).unwrap_or([0; PACKET_LEN])
+}
+
+/// The `RGBController_EKController` constructor. Every mode but Fading,
+/// Covering Marquee and Spectrum_Wave shows the LED colour.
+fn mode_list() -> Vec<ModeInfo> {
+    let timed = |name: &str, value: u32| {
+        ModeInfo::new(name, value).with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL)
+    };
+
+    vec![
+        ModeInfo::new("Static", MODE_STATIC).with_per_led_colors(),
+        timed("Breathing", MODE_BREATHING).with_per_led_colors(),
+        timed("Fading", MODE_FADING),
+        timed("Marquee", MODE_MARQUEE).with_per_led_colors(),
+        timed("Covering Marquee", MODE_COVERING_MARQUEE),
+        timed("Pulse", MODE_PULSE).with_per_led_colors(),
+        timed("Spectrum_Wave", MODE_SPECTRUM_WAVE),
+        timed("Alternating", MODE_ALTERNATING).with_per_led_colors(),
+        timed("Candle", MODE_CANDLE).with_per_led_colors(),
+    ]
 }
 
 /// OpenRGB's `<manufacturer> <product>`.
@@ -91,12 +182,26 @@ fn device_name(info: &HidDeviceInfo) -> String {
     }
 }
 
-struct EkLoopConnect {
-    info: DeviceInfo,
-    device: HidDevice,
+/// Output report writes, so the packet sequences can be tested.
+trait Sink {
+    fn write_output(&mut self, data: &[u8]) -> io::Result<()>;
 }
 
-impl Device for EkLoopConnect {
+impl Sink for HidDevice {
+    fn write_output(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write(data).map(|_| ())
+    }
+}
+
+/// The controller keeps no host-side state: every packet carries the mode,
+/// speed and colour, so the next `set_colors` after an effect mode sends
+/// the static packet again.
+struct EkLoopConnect<S = HidDevice> {
+    info: DeviceInfo,
+    device: S,
+}
+
+impl<S: Sink + Send> Device for EkLoopConnect<S> {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -111,9 +216,35 @@ impl Device for EkLoopConnect {
         };
 
         self.device
-            .write(&static_packet(*color))
-            .map(|_| ())
+            .write_output(&static_packet(*color))
             .map_err(|err| Error::io(format!("{}: sending the colour", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{}: no mode {index}", self.info.name)))?;
+        let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+        let packet = packet(mode.value, settings.speed, color).ok_or_else(|| {
+            Error::config(format!(
+                "{}: speed {} is out of range",
+                self.info.name, settings.speed
+            ))
+        })?;
+
+        self.device
+            .write_output(&packet)
+            .map_err(|err| Error::io(format!("{}: sending the mode", self.info.name), err))
     }
 }
 
@@ -208,6 +339,7 @@ impl Driver for EkLoopConnectDriver {
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
 
     fn node(interface: Option<u8>, page: u16, usage: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -250,6 +382,125 @@ mod tests {
         assert!(packet[19..47].iter().all(|byte| *byte == 0));
         assert_eq!(packet[47], 0xFF);
         assert!(packet[48..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn mode_list_is_consistent() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(
+            modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            [
+                "Static",
+                "Breathing",
+                "Fading",
+                "Marquee",
+                "Covering Marquee",
+                "Pulse",
+                "Spectrum_Wave",
+                "Alternating",
+                "Candle"
+            ]
+        );
+        for (value, mode) in modes.iter().enumerate() {
+            assert_eq!(mode.value as usize, value);
+        }
+        assert!(!modes[0].has_speed());
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[1].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(
+            (
+                modes[1].speed_min,
+                modes[1].speed_max,
+                modes[1].defaults.speed
+            ),
+            (0, 8, 4)
+        );
+    }
+
+    #[test]
+    fn effect_packets_follow_the_openrgb_tables() {
+        let modes = mode_list();
+        let color = Rgb::new(1, 2, 3);
+
+        // Breathing at the default speed (step 4 = 0x32)
+        let settings = modes[1].settings(&ModeChoice::new("Breathing"));
+        let breathing = packet(modes[1].value, settings.speed, color).unwrap();
+        assert_eq!(
+            &breathing[..19],
+            &[
+                0x10, 0x12, 0x29, 0xAA, 0x01, 0x10, 0xA2, 0x60, 0x00, 0x10, 0x10, 0x01, 0x02, 0x00,
+                0x32, 0x64, 1, 2, 3
+            ]
+        );
+
+        // Candle (index 8) at the fastest step (0x64)
+        let candle = packet(8, 8, color).unwrap();
+        assert_eq!(candle[12], 0x09);
+        assert_eq!(candle[14], 0x64);
+        assert_eq!(candle[47], 0xFF);
+
+        // Fading keeps 0xFF at 13; the speed byte replaces the 0xFF at 14
+        let fading = packet(2, 0, Rgb::BLACK).unwrap();
+        assert_eq!(&fading[11..16], &[0x01, 0x03, 0xFF, 0x00, 0x64]);
+
+        // Static ignores the speed
+        assert_eq!(packet(0, 8, color).unwrap(), static_packet(color));
+        assert!(packet(9, 0, color).is_none());
+        assert!(packet(1, 9, color).is_none());
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Sink for Recorder {
+        fn write_output(&mut self, data: &[u8]) -> io::Result<()> {
+            self.sent.push(data.to_vec());
+            Ok(())
+        }
+    }
+
+    fn controller() -> EkLoopConnect<Recorder> {
+        EkLoopConnect {
+            info: device_info(&node(Some(0), 0xFFA0, 1), "hid:test".into()),
+            device: Recorder::default(),
+        }
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = [Rgb::new(9, 8, 7)];
+        let mut fresh = controller();
+        fresh.set_colors(&color).unwrap();
+
+        for index in 1..mode_list().len() {
+            let mut loop_connect = controller();
+            let modes = loop_connect.modes();
+            let settings = modes[index].settings(&ModeChoice::new(modes[index].name.clone()));
+
+            loop_connect
+                .set_mode(index, &settings, &[Rgb::WHITE])
+                .unwrap();
+            assert_ne!(loop_connect.device.sent, fresh.device.sent);
+
+            loop_connect.device.sent.clear();
+            loop_connect.set_colors(&color).unwrap();
+            assert_eq!(
+                loop_connect.device.sent, fresh.device.sent,
+                "after {}",
+                modes[index].name
+            );
+        }
+
+        // "Static" is the colour path itself
+        let mut loop_connect = controller();
+        let modes = loop_connect.modes();
+        let settings = modes[0].settings(&ModeChoice::new("Static"));
+        loop_connect.set_mode(0, &settings, &color).unwrap();
+        assert_eq!(loop_connect.device.sent, fresh.device.sent);
     }
 
     #[test]

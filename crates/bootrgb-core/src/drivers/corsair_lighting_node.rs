@@ -32,9 +32,24 @@
 //! - otherwise OpenRGB's Direct mode: port state software, the colours in
 //!   packets of up to 50 LEDs (one packet per colour channel), commit.
 //!
-//! then, once, brightness 100 on both channels (OpenRGB's `SetBrightness`
-//! after a mode update). Nothing is ever saved: this protocol has no save
+//! then, once per instance (and again after `set_mode` dimmed the device),
+//! brightness 100 on both channels (OpenRGB's `SetBrightness` after a mode
+//! update). Nothing is ever saved: this protocol has no save
 //! command, and the effect packets only configure the running controller.
+//!
+//! Lighting modes. `modes()` is OpenRGB's mode list (Direct plus the ten
+//! firmware effects, brightness shared by the whole device) and
+//! `zone_modes()` the per-header list (the same effects without Direct and
+//! without brightness). `set_mode` is `DeviceUpdateMode`: Direct sends the
+//! colours of every header (software port state, no hardware "Static"
+//! shortcut), an effect configures every header (reset, begin, port state
+//! hardware, effect config, commit), then the brightness (the mode's, or
+//! 100 for modes without one). `set_zone_mode` is `DeviceUpdateZoneMode`:
+//! the same effect packets for one header, without brightness. As in
+//! `set_colors`, a header with 0 LEDs is never touched, and nothing is
+//! written when every header is empty. OpenRGB marks the effects
+//! `MODE_FLAG_AUTOMATIC_SAVE`; the protocol has no save command and none
+//! is sent.
 //!
 //! Keepalive. The Lighting Node Pro reverts to its rainbow effect unless it
 //! receives a packet within about 20 seconds, so OpenRGB commits every 5
@@ -54,6 +69,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "corsair_lighting_node";
@@ -95,7 +111,24 @@ const DIRECT_CHANNEL_BLUE: u8 = 0x02;
 const PORT_STATE_HARDWARE: u8 = 0x01;
 const PORT_STATE_SOFTWARE: u8 = 0x02;
 
+const MODE_RAINBOW_WAVE: u32 = 0x00;
+const MODE_COLOR_SHIFT: u32 = 0x01;
+const MODE_COLOR_PULSE: u32 = 0x02;
+const MODE_COLOR_WAVE: u32 = 0x03;
 const MODE_STATIC: u8 = 0x04;
+const MODE_TEMPERATURE: u32 = 0x05;
+const MODE_VISOR: u32 = 0x06;
+const MODE_MARQUEE: u32 = 0x07;
+const MODE_BLINK: u32 = 0x08;
+const MODE_SEQUENTIAL: u32 = 0x09;
+const MODE_RAINBOW: u32 = 0x0A;
+/// OpenRGB's dummy mode id of its Direct mode.
+const MODE_DIRECT: u32 = 0xFFFF;
+
+const SPEED_FAST: u32 = 0x00;
+const SPEED_MEDIUM: u32 = 0x01;
+const SPEED_SLOW: u32 = 0x02;
+const BRIGHTNESS_MAX: u32 = 100;
 
 const NUM_CHANNELS: usize = 2;
 const MAX_LEDS: usize = 204;
@@ -104,6 +137,90 @@ const LEDS_PER_PACKET: usize = 50;
 const BRIGHTNESS_FULL: u8 = 100;
 
 type Packet = [u8; WRITE_PACKET_SIZE];
+
+/// One firmware effect of OpenRGB's `SetupModes`.
+struct Effect {
+    name: &'static str,
+    value: u32,
+    speed: bool,
+    direction: bool,
+    /// Number of mode colours (0 = the effect has none).
+    colors: usize,
+    random: bool,
+}
+
+const fn effect(
+    name: &'static str,
+    value: u32,
+    speed: bool,
+    direction: bool,
+    colors: usize,
+    random: bool,
+) -> Effect {
+    Effect {
+        name,
+        value,
+        speed,
+        direction,
+        colors,
+        random,
+    }
+}
+
+const EFFECTS: [Effect; 11] = [
+    effect("Rainbow Wave", MODE_RAINBOW_WAVE, true, true, 0, false),
+    effect("Color Shift", MODE_COLOR_SHIFT, true, false, 2, true),
+    effect("Color Pulse", MODE_COLOR_PULSE, true, false, 2, true),
+    effect("Color Wave", MODE_COLOR_WAVE, true, true, 2, true),
+    effect("Static", MODE_STATIC as u32, false, false, 1, false),
+    effect("Temperature", MODE_TEMPERATURE, false, false, 3, false),
+    effect("Visor", MODE_VISOR, true, false, 2, true),
+    effect("Marquee", MODE_MARQUEE, true, true, 1, true),
+    effect("Blink", MODE_BLINK, true, false, 2, true),
+    effect("Sequential", MODE_SEQUENTIAL, true, true, 1, true),
+    effect("Rainbow", MODE_RAINBOW, true, false, 0, false),
+];
+
+/// What `SetChannelEffect` takes besides the header and its LED count.
+struct EffectParams {
+    mode: u32,
+    speed: u32,
+    right: bool,
+    random: bool,
+    colors: [Rgb; 3],
+}
+
+/// The mode OpenRGB builds for `effect`: with brightness for the device
+/// list, without it for the zone lists (brightness is global).
+fn effect_mode(effect: &Effect, brightness: bool) -> ModeInfo {
+    let mut mode = ModeInfo::new(effect.name, effect.value).with_flags(ModeFlags::AUTOMATIC_SAVE);
+
+    if effect.speed {
+        mode = mode.with_speed(SPEED_SLOW, SPEED_FAST, SPEED_MEDIUM);
+    }
+
+    if effect.direction {
+        mode = mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Right);
+    }
+
+    if effect.colors > 0 {
+        mode = mode.with_mode_colors(
+            effect.colors,
+            effect.colors,
+            &vec![Rgb::BLACK; effect.colors],
+        );
+    }
+
+    if effect.random {
+        mode = mode.with_random_colors();
+    }
+
+    if brightness {
+        mode = mode.with_brightness(0, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    }
+
+    mode
+}
 
 fn blank_packet(id: u8) -> Packet {
     let mut packet = [0u8; WRITE_PACKET_SIZE];
@@ -324,6 +441,20 @@ impl<T: Transport + 'static> CorsairNode<T> {
 
     /// One header showing one colour: OpenRGB's hardware Static effect.
     fn write_static(&self, channel: u8, leds: usize, color: Rgb) -> Result<(), Error> {
+        let effect = EffectParams {
+            mode: u32::from(MODE_STATIC),
+            speed: 0,
+            right: false,
+            random: false,
+            colors: [color, Rgb::BLACK, Rgb::BLACK],
+        };
+
+        self.write_effect(channel, leds, &effect)
+    }
+
+    /// OpenRGB `SetChannelEffect`: reset, begin, port state hardware, effect
+    /// config, commit.
+    fn write_effect(&self, channel: u8, leds: usize, effect: &EffectParams) -> Result<(), Error> {
         self.send(&reset_packet(channel), "reset")?;
         self.send(&begin_packet(channel), "begin")?;
         self.send(
@@ -334,15 +465,42 @@ impl<T: Transport + 'static> CorsairNode<T> {
             &effect_config_packet(
                 channel,
                 leds as u8,
-                MODE_STATIC,
-                0,
-                0,
-                false,
-                [color, Rgb::BLACK, Rgb::BLACK],
+                effect.mode as u8,
+                effect.speed as u8,
+                u8::from(effect.right),
+                effect.random,
+                effect.colors,
             ),
             "effect config",
         )?;
         self.commit()
+    }
+
+    /// `DeviceUpdateZoneMode` for header `zone`: the effect with the
+    /// parameters of `settings`.
+    fn write_mode_effect(
+        &self,
+        zone: usize,
+        mode: &ModeInfo,
+        settings: &ModeSettings,
+    ) -> Result<(), Error> {
+        let mut colors = [Rgb::BLACK; 3];
+
+        if settings.color_mode == ColorMode::ModeSpecific {
+            for (slot, color) in colors.iter_mut().zip(&settings.colors) {
+                *slot = *color;
+            }
+        }
+
+        let effect = EffectParams {
+            mode: mode.value,
+            speed: settings.speed,
+            right: settings.direction == Direction::Right,
+            random: settings.color_mode == ColorMode::Random,
+            colors,
+        };
+
+        self.write_effect(zone as u8, self.info.zones[zone].led_count, &effect)
     }
 
     /// OpenRGB `SetChannelLEDs`: Direct mode, 50 LEDs per packet.
@@ -438,6 +596,122 @@ impl<T: Transport + 'static> Device for CorsairNode<T> {
         }
 
         Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        let mut modes = vec![ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_flags(ModeFlags::REQUIRES_ENTIRE_DEVICE)];
+        modes.extend(EFFECTS.iter().map(|effect| effect_mode(effect, true)));
+        modes
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+        let expected = self.info.led_count();
+
+        if colors.len() != expected {
+            return Err(Error::config(format!(
+                "{} takes {expected} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        let direct = mode.value == MODE_DIRECT;
+        let mut touched = false;
+        let mut offset = 0;
+
+        for zone in 0..self.info.zones.len() {
+            let leds = self.info.zones[zone].led_count;
+            let zone_colors = &colors[offset..offset + leds];
+            offset += leds;
+
+            if leds == 0 {
+                continue;
+            }
+
+            if !touched {
+                touched = true;
+                self.start_keepalive();
+            }
+
+            if direct {
+                self.write_direct(zone as u8, zone_colors)?;
+            } else {
+                self.write_mode_effect(zone, &mode, settings)?;
+            }
+        }
+
+        if touched {
+            let brightness = if mode.has_brightness() {
+                settings.brightness
+            } else {
+                BRIGHTNESS_MAX
+            };
+
+            // `set_colors` sends brightness 100 once; a dimmer effect must
+            // not make it skip that, or the colours would stay dim. Cleared
+            // first, so that a write failing after one channel was dimmed
+            // does not leave the flag set.
+            self.brightness_sent = false;
+            for channel in 0..NUM_CHANNELS as u8 {
+                self.send(
+                    &brightness_packet(channel, brightness.min(BRIGHTNESS_MAX) as u8),
+                    "brightness",
+                )?;
+            }
+            self.brightness_sent = brightness >= BRIGHTNESS_MAX;
+        }
+
+        Ok(())
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone >= self.info.zones.len() {
+            return Vec::new();
+        }
+
+        EFFECTS
+            .iter()
+            .map(|effect| effect_mode(effect, false))
+            .collect()
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        _colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(info) = self.info.zones.get(zone) else {
+            return Err(Error::NotFound(format!(
+                "{} has no zone {zone}",
+                self.info.name
+            )));
+        };
+        let leds = info.led_count;
+        let mode =
+            self.zone_modes(zone).get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no zone mode {index}", info.name))
+            })?;
+
+        // An empty header is never touched
+        if leds == 0 {
+            return Ok(());
+        }
+
+        self.start_keepalive();
+        self.write_mode_effect(zone, &mode, settings)
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -581,6 +855,7 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
 mod tests {
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::check_modes;
     use crate::openrgb::OpenRgbZone;
     use std::path::PathBuf;
 
@@ -728,6 +1003,247 @@ mod tests {
         // Chunk 2: start 100, 20 LEDs
         assert_eq!(&packets[7][2..6], &[1, 100, 20, 0]);
         assert_eq!(packets[7][6 + 19], 119);
+    }
+
+    fn effect_settings(mode: &ModeInfo) -> ModeSettings {
+        mode.settings(&crate::mode::ModeChoice::new(mode.name.clone()))
+    }
+
+    #[test]
+    fn mode_lists_follow_openrgb() {
+        let (node, _) = node_with([1, 0]);
+        let modes = node.modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 12);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert!(modes[0].has(ModeFlags::REQUIRES_ENTIRE_DEVICE));
+        assert!(!modes[0].has_brightness());
+        assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Rainbow Wave",
+                "Color Shift",
+                "Color Pulse",
+                "Color Wave",
+                "Static",
+                "Temperature",
+                "Visor",
+                "Marquee",
+                "Blink",
+                "Sequential",
+                "Rainbow"
+            ]
+        );
+
+        let shift = &modes[2];
+        assert_eq!(shift.value, 1);
+        assert_eq!((shift.speed_min, shift.speed_max), (2, 0));
+        assert_eq!(shift.defaults.speed, 1);
+        assert_eq!((shift.brightness_min, shift.brightness_max), (0, 100));
+        assert_eq!(shift.defaults.brightness, 100);
+        assert_eq!((shift.colors_min, shift.colors_max), (2, 2));
+        assert_eq!(shift.defaults.colors, vec![Rgb::BLACK; 2]);
+        assert_eq!(shift.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(
+            shift.color_modes(),
+            [ColorMode::ModeSpecific, ColorMode::Random]
+        );
+        assert!(shift.saves_automatically());
+
+        let wave = &modes[1];
+        assert_eq!(wave.defaults.color_mode, ColorMode::None);
+        assert_eq!(wave.directions(), [Direction::Left, Direction::Right]);
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert_eq!(modes[5].name, "Static");
+        assert!(!modes[5].has_speed());
+        assert_eq!(modes[6].colors_max, 3);
+
+        for zone in 0..2 {
+            let zone_modes = node.zone_modes(zone);
+            assert!(check_modes(&zone_modes).is_empty());
+            assert_eq!(zone_modes.len(), 11);
+            assert_eq!(zone_modes[0].name, "Rainbow Wave");
+            assert!(zone_modes.iter().all(|mode| !mode.has_brightness()));
+            assert!(zone_modes.iter().all(ModeInfo::saves_automatically));
+            assert!(zone_modes
+                .iter()
+                .zip(&modes[1..])
+                .all(|(zone_mode, mode)| zone_mode.name == mode.name
+                    && zone_mode.value == mode.value));
+        }
+
+        assert!(node.zone_modes(2).is_empty());
+    }
+
+    #[test]
+    fn effect_mode_sends_every_header_then_brightness() {
+        let (mut node, written) = node_with([3, 5]);
+        let modes = node.modes();
+        let wave = modes[4].clone();
+        assert_eq!(wave.name, "Color Wave");
+        let mut settings = effect_settings(&wave);
+        settings.speed = SPEED_FAST;
+        settings.brightness = 40;
+        settings.direction = Direction::Right;
+        settings.colors = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        node.set_mode(4, &settings, &[Rgb::WHITE; 8]).unwrap();
+
+        // Two headers: reset, begin, port state, effect config, commit;
+        // then brightness on both channels
+        assert_eq!(
+            ids(&written),
+            [0x37, 0x34, 0x38, 0x35, 0x33, 0x37, 0x34, 0x38, 0x35, 0x33, 0x39, 0x39]
+        );
+
+        let packets = written.lock().unwrap();
+        assert_eq!(packets[2][3], PORT_STATE_HARDWARE);
+        // channel, count, LEDs, mode, speed, direction, random
+        assert_eq!(&packets[3][2..9], &[0, 0, 3, 3, 0, 1, 0]);
+        assert_eq!(&packets[3][10..19], &[1, 2, 3, 4, 5, 6, 0, 0, 0]);
+        assert_eq!(&packets[8][2..9], &[1, 0, 5, 3, 0, 1, 0]);
+        assert_eq!((packets[10][2], packets[10][3]), (0, 40));
+        assert_eq!((packets[11][2], packets[11][3]), (1, 40));
+    }
+
+    #[test]
+    fn random_colours_and_left_direction() {
+        let (mut node, written) = node_with([2, 0]);
+        let modes = node.modes();
+        let marquee = modes[8].clone();
+        assert_eq!(marquee.name, "Marquee");
+        let mut settings = effect_settings(&marquee);
+        settings.color_mode = ColorMode::Random;
+        settings.direction = Direction::Left;
+        settings.speed = SPEED_SLOW;
+        settings.colors = vec![Rgb::new(9, 9, 9)];
+        node.set_mode(8, &settings, &[Rgb::BLACK; 2]).unwrap();
+
+        let packets = written.lock().unwrap();
+        // Random: change style 1, mode colours not sent
+        assert_eq!(&packets[3][2..9], &[0, 0, 2, 7, 2, 0, 1]);
+        assert!(packets[3][10..19].iter().all(|&byte| byte == 0));
+        // Brightness defaults to 100 for the mode's own value
+        assert_eq!(packets[5][3], 100);
+    }
+
+    #[test]
+    fn direct_mode_sends_colours_without_the_static_shortcut() {
+        let (mut node, written) = node_with([2, 0]);
+        let modes = node.modes();
+        let settings = effect_settings(&modes[0]);
+        node.set_mode(0, &settings, &[Rgb::new(5, 5, 5); 2])
+            .unwrap();
+
+        // Software port state, red, green and blue plane, commit, then
+        // brightness 100 on both channels (Direct has no brightness)
+        assert_eq!(ids(&written), [0x38, 0x32, 0x32, 0x32, 0x33, 0x39, 0x39]);
+
+        let packets = written.lock().unwrap();
+        assert_eq!(packets[0][3], PORT_STATE_SOFTWARE);
+        assert_eq!(&packets[1][2..8], &[0, 0, 2, 0, 5, 5]);
+        assert_eq!(packets[5][3], 100);
+    }
+
+    #[test]
+    fn zone_mode_configures_one_header_without_brightness() {
+        let (mut node, written) = node_with([2, 4]);
+        let zone_modes = node.zone_modes(1);
+        let static_mode = zone_modes[4].clone();
+        assert_eq!(static_mode.name, "Static");
+        let mut settings = effect_settings(&static_mode);
+        settings.colors = vec![Rgb::new(10, 20, 30)];
+        node.set_zone_mode(1, 4, &settings, &[Rgb::BLACK; 4])
+            .unwrap();
+
+        assert_eq!(ids(&written), [0x37, 0x34, 0x38, 0x35, 0x33]);
+
+        let packets = written.lock().unwrap();
+        assert!(packets
+            .iter()
+            .all(|packet| packet[2] == 1 || packet[1] == 0x33));
+        assert_eq!(&packets[3][2..9], &[1, 0, 4, 4, 0, 0, 0]);
+        assert_eq!(&packets[3][10..13], &[10, 20, 30]);
+        drop(packets);
+
+        // Empty headers are never touched, bad indices are refused
+        let (mut node, written) = node_with([2, 0]);
+        node.set_zone_mode(1, 4, &settings, &[]).unwrap();
+        assert!(written.lock().unwrap().is_empty());
+        assert!(node.set_zone_mode(1, 11, &settings, &[]).is_err());
+        assert!(node.set_zone_mode(2, 0, &settings, &[]).is_err());
+        assert!(node.set_mode(12, &settings, &[Rgb::BLACK; 2]).is_err());
+        assert!(node.set_mode(1, &settings, &[Rgb::BLACK]).is_err());
+    }
+
+    #[test]
+    fn mode_without_leds_writes_nothing() {
+        let (mut node, written) = node_with([0, 0]);
+        let modes = node.modes();
+        node.set_mode(5, &effect_settings(&modes[5]), &[]).unwrap();
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    fn traffic(written: &Written) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *written.lock().unwrap())
+    }
+
+    #[test]
+    fn set_colors_after_mode_restores_brightness_and_ends_the_effect() {
+        let colors = [Rgb::new(9, 8, 7), Rgb::new(9, 8, 7), Rgb::new(1, 2, 3)];
+
+        let (mut fresh, fresh_written) = node_with([3, 0]);
+        fresh.set_colors(&colors).unwrap();
+        let expected = traffic(&fresh_written);
+
+        // A dim effect: set_colors must send brightness 100 again
+        let (mut node, written) = node_with([3, 0]);
+        let modes = node.modes();
+        let mut settings = effect_settings(&modes[2]);
+        settings.brightness = 10;
+        node.set_mode(2, &settings, &[Rgb::BLACK; 3]).unwrap();
+        let after_mode = traffic(&written);
+        assert_eq!(after_mode.last().unwrap()[3], 10);
+
+        node.set_colors(&colors).unwrap();
+        assert_eq!(traffic(&written), expected);
+
+        // A full-brightness effect needs no second brightness write, but
+        // the header goes back to software control all the same
+        let mut settings = effect_settings(&modes[2]);
+        settings.brightness = BRIGHTNESS_MAX;
+        node.set_mode(2, &settings, &[Rgb::BLACK; 3]).unwrap();
+        traffic(&written);
+        node.set_colors(&colors).unwrap();
+        let ids = ids(&written);
+        assert_eq!(ids[0], 0x38);
+        assert_eq!(ids.last(), Some(&0x33));
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_ends_the_effect() {
+        let colors = [Rgb::new(9, 8, 7); 3];
+
+        let (mut fresh, fresh_written) = node_with([3, 2]);
+        fresh
+            .set_colors(&[colors.as_slice(), &[Rgb::WHITE; 2]].concat())
+            .unwrap();
+        let expected = traffic(&fresh_written);
+
+        let (mut node, written) = node_with([3, 2]);
+        let zone_modes = node.zone_modes(0);
+        let settings = effect_settings(&zone_modes[1]);
+        node.set_zone_mode(0, 1, &settings, &[Rgb::BLACK; 3])
+            .unwrap();
+        traffic(&written);
+
+        node.set_colors(&[colors.as_slice(), &[Rgb::WHITE; 2]].concat())
+            .unwrap();
+        assert_eq!(traffic(&written), expected);
     }
 
     #[test]

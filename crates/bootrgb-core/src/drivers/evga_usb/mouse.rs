@@ -52,7 +52,39 @@
 //! static mode, once per device the mode packet is sent for the three
 //! LEDs, then one colour packet per LED with brightness 100 and speed 100.
 //!
+//! # Lighting modes
+//!
+//! The five modes of OpenRGB's `RGBController_EVGAMouse`: Static (per-LED
+//! colours, brightness), Breathing (two colours, speed, brightness),
+//! Spectrum Cycle (speed, brightness), Pulse (2 to 7 colours, speed,
+//! brightness) and Trigger (7 colours, brightness), all
+//! `MODE_FLAG_AUTOMATIC_SAVE`. There is no Direct or Off mode. OpenRGB's
+//! `DeviceUpdateMode` sends, in this order:
+//!
+//! 1. the mode packet for LED 0, 1 and 2 (`SetMode`, each followed by one
+//!    read);
+//! 2. one colour packet per LED (`SetAllLeds`), every one carrying the
+//!    whole colour list: the mode's colours for modes that have their own
+//!    and for Spectrum Cycle (OpenRGB passes its seven default colours, the
+//!    effect restarts early with another count), otherwise the three
+//!    per-LED colours. Breathing sends each of the three packets twice, the
+//!    second one with the "activate" byte (`SetAllLedsAndActivate`);
+//! 3. for Static (per-LED colours), `DeviceUpdateLEDs`: one packet per LED
+//!    with that LED's own colour.
+//!
+//! Brightness and speed are the mode's settings (0 to 100). Static and
+//! Trigger have no speed, so the speed byte is 0 as in OpenRGB.
+//! [`MouseDevice::set_colors`] keeps showing the static mode with its own
+//! fixed brightness and speed; after a mode other than Static it switches
+//! the LEDs back to Static first. OpenRGB's named colours (`COLOR_GREEN`,
+//! ...) are `0xRRGGBB` constants used as `0x00BBGGRR` values, so its default
+//! effect colours come out with red and blue swapped; the named colours are
+//! used here, as intended.
+//!
 //! # Persistence
+//!
+//! Every mode keeps `MODE_FLAG_AUTOMATIC_SAVE`, as in OpenRGB: the firmware
+//! stores each change.
 //!
 //! The X20 stores every lighting change in its onboard profile by itself
 //! (OpenRGB: `MODE_FLAG_AUTOMATIC_SAVE`). The protocol has no volatile
@@ -65,6 +97,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use std::time::Duration;
 
@@ -101,6 +134,11 @@ pub const LED_NAMES: [&str; LED_COUNT] = ["Front LED", "Scroll Wheel LED", "Back
 const ZONE_NAMES: [&str; LED_COUNT] = ["Front", "Scroll Wheel", "Logo"];
 
 pub const MODE_STATIC: u8 = 1;
+pub const MODE_BREATHING: u8 = 2;
+pub const MODE_RAINBOW: u8 = 3;
+pub const MODE_PULSE: u8 = 4;
+/// Pulse to Trigger skips from 4 to 6.
+pub const MODE_TRIGGER: u8 = 6;
 pub const CONNECTION_WIRED: u8 = 0;
 pub const CONNECTION_WIRELESS: u8 = 2;
 
@@ -118,6 +156,67 @@ const SPEED_BYTE: usize = 11;
 const COLOR_COUNT_BYTE: usize = 14;
 const COLORS_BYTE: usize = 15;
 const MAX_COLORS: usize = 7;
+
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 100;
+const SPEED_SLOWEST: u32 = 0;
+const SPEED_FASTEST: u32 = 100;
+
+/// `COLOR_RED`, `COLOR_YELLOW`, `COLOR_GREEN`, `COLOR_CYAN`, `COLOR_BLUE`, `COLOR_MAGENTA`,
+/// `COLOR_WHITE`: the default colours of Spectrum Cycle, Pulse and Trigger.
+const SPECTRUM: [Rgb; 7] = [
+    Rgb::new(0xFF, 0x00, 0x00),
+    Rgb::new(0xFF, 0xFF, 0x00),
+    Rgb::new(0x00, 0x80, 0x00),
+    Rgb::new(0x00, 0xFF, 0xFF),
+    Rgb::new(0x00, 0x00, 0xFF),
+    Rgb::new(0xFF, 0x00, 0xFF),
+    Rgb::new(0xFF, 0xFF, 0xFF),
+];
+
+/// OpenRGB's mode list, in its order.
+pub fn mouse_modes() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX);
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_FASTEST);
+
+    // Static takes one colour per LED; OpenRGB still gives it the range of
+    // one mode colour (and one black initial colour)
+    let mut static_mode =
+        brightness(ModeInfo::new("Static", u32::from(MODE_STATIC)).with_per_led_colors());
+    static_mode.colors_min = 1;
+    static_mode.colors_max = 1;
+    static_mode.defaults.colors = vec![Rgb::BLACK];
+
+    // Spectrum Cycle offers no colours but still needs them in the packet
+    let mut rainbow = speed(brightness(ModeInfo::new(
+        "Spectrum Cycle",
+        u32::from(MODE_RAINBOW),
+    )));
+    rainbow.defaults.colors = SPECTRUM.to_vec();
+
+    vec![
+        static_mode.with_flags(save),
+        speed(brightness(
+            ModeInfo::new("Breathing", u32::from(MODE_BREATHING)).with_mode_colors(
+                2,
+                2,
+                &[Rgb::new(0x00, 0x80, 0x00), Rgb::new(0x00, 0x00, 0xFF)],
+            ),
+        ))
+        .with_flags(save),
+        rainbow.with_flags(save),
+        speed(brightness(
+            ModeInfo::new("Pulse", u32::from(MODE_PULSE)).with_mode_colors(2, 7, &SPECTRUM),
+        ))
+        .with_flags(save),
+        brightness(
+            ModeInfo::new("Trigger", u32::from(MODE_TRIGGER)).with_mode_colors(7, 7, &SPECTRUM),
+        )
+        .with_flags(save),
+    ]
+}
 
 /// What the device reported for one LED.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,6 +527,70 @@ impl<T: Transport> Device for MouseDevice<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mouse_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mouse_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", self.info.name)))?;
+        let value = mode.value as u8;
+        let per_led = mode.has(ModeFlags::PER_LED_COLOR);
+
+        if per_led && colors.len() != LED_COUNT {
+            return Err(Error::config(format!(
+                "{} takes {LED_COUNT} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+
+        // Modes with colours of their own, and Spectrum Cycle, send those;
+        // the others send the per-LED colours
+        let list: Vec<Rgb> = if value == MODE_RAINBOW {
+            SPECTRUM.to_vec()
+        } else if mode.has_mode_colors() {
+            settings.colors.clone()
+        } else {
+            colors.to_vec()
+        };
+        let brightness = settings.brightness as u8;
+        let speed = settings.speed as u8;
+
+        for index in 0..LED_COUNT as u8 {
+            self.controller.set_mode(value, index)?;
+        }
+
+        for index in 0..LED_COUNT as u8 {
+            self.controller
+                .set_led(index, value, brightness, speed, &list, false)?;
+
+            if value == MODE_BREATHING {
+                self.controller
+                    .set_led(index, value, brightness, speed, &list, true)?;
+            }
+        }
+
+        // `DeviceUpdateLEDs`
+        if per_led {
+            for (index, color) in colors.iter().enumerate() {
+                self.controller
+                    .set_led(index as u8, value, brightness, speed, &[*color], false)?;
+            }
+        }
+
+        // `set_colors` needs the static mode again after an effect
+        self.switch_mode = value != MODE_STATIC;
+        Ok(())
+    }
 }
 
 pub fn is_supported(info: &HidDeviceInfo) -> bool {
@@ -527,6 +690,7 @@ mod tests {
     use super::super::test_support::Recorder;
     use super::*;
     use crate::hid::HidUsage;
+    use crate::mode::{check_modes, find_mode, ColorMode, ModeChoice};
     use std::path::PathBuf;
 
     fn reply(prefix: &[u8]) -> Vec<u8> {
@@ -745,6 +909,295 @@ mod tests {
         let mut mouse = device(false, CONNECTION_WIRED);
         assert!(mouse.set_colors(&[Rgb::WHITE; 2]).is_err());
         assert!(mouse.controller().transport().sent.is_empty());
+    }
+
+    /// Runs mode `choice` on a wired mouse that already shows Static and
+    /// returns the packets sent.
+    fn run_mode(choice: ModeChoice, colors: &[Rgb]) -> Vec<Vec<u8>> {
+        let mut mouse = device(false, CONNECTION_WIRED);
+        let modes = mouse.modes();
+        let index = find_mode(&modes, &choice.name).unwrap();
+        let settings = modes[index].settings(&choice);
+
+        mouse.set_mode(index, &settings, colors).unwrap();
+        mouse.controller().transport().sent.clone()
+    }
+
+    const LEDS: [Rgb; 3] = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mouse_modes();
+
+        assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Static", "Breathing", "Spectrum Cycle", "Pulse", "Trigger"]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [1, 2, 3, 4, 6]);
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+        assert!(modes.iter().all(|mode| mode.has_brightness()));
+        assert!(modes
+            .iter()
+            .all(|mode| (mode.brightness_min, mode.brightness_max) == (0, 100)));
+        assert!(modes.iter().all(|mode| mode.defaults.brightness == 100));
+
+        assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+        assert_eq!((modes[0].colors_min, modes[0].colors_max), (1, 1));
+        assert!(!modes[0].has_speed());
+        assert_eq!(
+            modes[1].defaults.colors,
+            vec![Rgb::new(0, 128, 0), Rgb::new(0, 0, 255)]
+        );
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (0, 100));
+        assert_eq!(modes[1].defaults.speed, 100);
+        assert_eq!(modes[2].color_modes(), [ColorMode::None]);
+        assert_eq!(modes[2].defaults.colors, SPECTRUM);
+        assert_eq!((modes[3].colors_min, modes[3].colors_max), (2, 7));
+        assert_eq!(modes[3].defaults.colors, SPECTRUM);
+        assert!(!modes[4].has_speed());
+        assert_eq!((modes[4].colors_min, modes[4].colors_max), (7, 7));
+        assert!(modes.iter().all(|mode| mode.directions().is_empty()));
+        assert!(device(false, CONNECTION_WIRED).zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn static_mode_packets() {
+        let sent = run_mode(
+            ModeChoice {
+                brightness: Some(60),
+                ..ModeChoice::new("Static")
+            },
+            &LEDS,
+        );
+
+        // 3 mode packets, SetAllLeds with the 3 colours, DeviceUpdateLEDs
+        assert_eq!(sent.len(), 9);
+        for (index, packet) in sent[..3].iter().enumerate() {
+            assert_eq!(
+                &packet[..10],
+                &[0, 0, 0, 0, 0x1D, 0x02, 0x81, 0x01, index as u8, 1]
+            );
+        }
+        for (index, packet) in sent[3..6].iter().enumerate() {
+            assert_eq!(&packet[..8], &[0, 0, 0, 0, 0x1D, 0x02, 0x00, 0x02]);
+            assert_eq!((packet[8], packet[9]), (index as u8, 1));
+            // Brightness 60, no speed in Static mode, all three colours
+            assert_eq!((packet[10], packet[11], packet[14]), (60, 0, 3));
+            assert_eq!(&packet[15..24], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert!(packet[24..].iter().all(|&b| b == 0));
+        }
+        for (index, packet) in sent[6..].iter().enumerate() {
+            assert_eq!((packet[8], packet[9], packet[10]), (index as u8, 1, 60));
+            assert_eq!(packet[14], 1);
+            assert_eq!(
+                &packet[15..18],
+                &[LEDS[index].r, LEDS[index].g, LEDS[index].b]
+            );
+            assert!(packet[18..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn breathing_activates_every_led() {
+        let sent = run_mode(
+            ModeChoice {
+                speed: Some(40),
+                brightness: Some(70),
+                colors: Some(vec![Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]),
+                ..ModeChoice::new("Breathing")
+            },
+            &LEDS,
+        );
+
+        // 3 mode packets, then two identical colour packets per LED
+        assert_eq!(sent.len(), 9);
+        assert!(sent[..3].iter().all(|packet| packet[9] == 2));
+        for led in 0..3 {
+            let plain = &sent[3 + led * 2];
+            let activate = &sent[4 + led * 2];
+
+            assert_eq!(plain[1], 0x00);
+            assert_eq!(activate[1], 0xA1);
+            assert_eq!(&plain[2..], &activate[2..]);
+            assert_eq!(
+                (plain[8], plain[9], plain[10], plain[11]),
+                (led as u8, 2, 70, 40)
+            );
+            assert_eq!(plain[14], 2);
+            assert_eq!(&plain[15..21], &[10, 20, 30, 40, 50, 60]);
+        }
+    }
+
+    #[test]
+    fn spectrum_cycle_sends_its_seven_colours() {
+        let sent = run_mode(ModeChoice::new("Spectrum Cycle"), &LEDS);
+
+        assert_eq!(sent.len(), 6);
+        for (index, packet) in sent[3..].iter().enumerate() {
+            assert_eq!(
+                (packet[8], packet[9], packet[10], packet[11]),
+                (index as u8, 3, 100, 100)
+            );
+            assert_eq!(packet[14], 7);
+            assert_eq!(&packet[15..18], &[255, 0, 0]);
+            assert_eq!(&packet[18..21], &[255, 255, 0]);
+            assert_eq!(&packet[21..24], &[0, 128, 0]);
+            assert_eq!(&packet[33..36], &[255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn pulse_and_trigger_use_their_own_colours() {
+        let sent = run_mode(
+            ModeChoice {
+                speed: Some(25),
+                colors: Some(vec![
+                    Rgb::new(1, 1, 1),
+                    Rgb::new(2, 2, 2),
+                    Rgb::new(3, 3, 3),
+                ]),
+                ..ModeChoice::new("Pulse")
+            },
+            &LEDS,
+        );
+
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..3].iter().all(|packet| packet[9] == 4));
+        assert_eq!((sent[3][9], sent[3][10], sent[3][11]), (4, 100, 25));
+        assert_eq!(sent[3][14], 3);
+        assert_eq!(&sent[3][15..24], &[1, 1, 1, 2, 2, 2, 3, 3, 3]);
+
+        // Trigger has no speed: the byte stays 0
+        let sent = run_mode(
+            ModeChoice {
+                speed: Some(25),
+                ..ModeChoice::new("Trigger")
+            },
+            &[],
+        );
+
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..3].iter().all(|packet| packet[9] == 6));
+        assert_eq!((sent[3][9], sent[3][10], sent[3][11]), (6, 100, 0));
+        assert_eq!(sent[3][14], 7);
+    }
+
+    #[test]
+    fn wireless_mode_packets_carry_the_connection_type() {
+        let mut mouse = device(false, CONNECTION_WIRELESS);
+        let modes = mouse.modes();
+
+        mouse
+            .set_mode(
+                2,
+                &modes[2].settings(&ModeChoice::new("Spectrum Cycle")),
+                &LEDS,
+            )
+            .unwrap();
+
+        let transport = mouse.controller().transport();
+        // The mode packets have a 0 there, as in OpenRGB; the colour packets
+        // use the connection type
+        assert!(transport.sent[..3].iter().all(|packet| packet[3] == 0));
+        assert!(transport.sent[3..].iter().all(|packet| packet[3] == 2));
+        assert!(!transport.pauses.is_empty());
+    }
+
+    #[test]
+    fn set_colors_switches_back_after_an_effect() {
+        let mut mouse = device(false, CONNECTION_WIRED);
+        let modes = mouse.modes();
+
+        mouse
+            .set_mode(1, &modes[1].settings(&ModeChoice::new("Breathing")), &LEDS)
+            .unwrap();
+        mouse.controller.transport.sent.clear();
+        mouse.set_colors(&LEDS).unwrap();
+
+        // Mode switch for the three LEDs, then the colours
+        let sent = &mouse.controller().transport().sent;
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..3].iter().all(|packet| packet[6] == 0x81));
+
+        // Static mode needs no switch afterwards
+        mouse.controller.transport.sent.clear();
+        mouse
+            .set_mode(0, &modes[0].settings(&ModeChoice::new("Static")), &LEDS)
+            .unwrap();
+        mouse.controller.transport.sent.clear();
+        mouse.set_colors(&LEDS).unwrap();
+        assert_eq!(mouse.controller().transport().sent.len(), 3);
+    }
+
+    /// After any effect `set_colors` switches the three LEDs back to Static
+    /// first and then writes the colours: the same traffic as on a fresh
+    /// device that found the logo LED outside Static mode.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let mut fresh = device(true, CONNECTION_WIRED);
+        fresh.set_colors(&LEDS).unwrap();
+        let expected = fresh.controller().transport().sent.clone();
+        assert_eq!(expected.len(), 6);
+        assert!(expected[..3].iter().all(|packet| packet[6] == 0x81));
+        assert!(expected[..3].iter().all(|packet| packet[9] == MODE_STATIC));
+
+        for (index, mode) in mouse_modes().iter().enumerate() {
+            if mode.value == u32::from(MODE_STATIC) {
+                continue;
+            }
+
+            let mut mouse = device(false, CONNECTION_WIRED);
+            mouse.set_mode(index, &mode.defaults, &LEDS).unwrap();
+            mouse.controller.transport.sent.clear();
+            mouse.set_colors(&LEDS).unwrap();
+
+            assert_eq!(
+                mouse.controller().transport().sent,
+                expected,
+                "{} must be ended by the next colour write",
+                mode.name
+            );
+        }
+    }
+
+    #[test]
+    fn static_mode_needs_three_colours() {
+        let mut mouse = device(false, CONNECTION_WIRED);
+        let modes = mouse.modes();
+
+        assert!(mouse
+            .set_mode(
+                0,
+                &modes[0].settings(&ModeChoice::new("Static")),
+                &LEDS[..2]
+            )
+            .is_err());
+        assert!(mouse.set_mode(5, &ModeSettings::default(), &LEDS).is_err());
+        assert!(mouse.controller().transport().sent.is_empty());
+    }
+
+    #[test]
+    fn a_sleeping_mouse_fails_an_effect() {
+        let mut mouse = device(false, CONNECTION_WIRELESS);
+        let modes = mouse.modes();
+        // The mode packets read, then the first colour packet reads "asleep"
+        for _ in 0..3 {
+            mouse.controller.transport.replies.push_back(reply(&[]));
+        }
+        mouse
+            .controller
+            .transport
+            .replies
+            .push_back(reply(&[0x00, 0xA4, 0x00, 0x02, 0x1D, 0x02, 0x80, 0x02]));
+
+        assert!(matches!(
+            mouse.set_mode(3, &modes[3].settings(&ModeChoice::new("Pulse")), &LEDS),
+            Err(Error::Protocol(_))
+        ));
     }
 
     fn node(pid: u16, interface: u8, page: u16, usage: u16) -> HidDeviceInfo {

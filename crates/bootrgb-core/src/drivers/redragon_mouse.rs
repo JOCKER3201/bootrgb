@@ -33,8 +33,13 @@
 //! before the first colour write, not while the node is opened during
 //! detection, so detection sends nothing.
 //!
-//! Not ported: the other modes (Wave, Breathing, random Breathing, Rainbow,
-//! Flashing), because bootrgb only sets static colours.
+//! Modes (OpenRGB's five, in its order, all flagged "automatic save"):
+//! Static (0x02), Wave (0x00), Breathing (0x04, with a random colour option
+//! that sends mode 0x01), Rainbow (0x08) and Flashing (0x10). None has a
+//! speed, brightness or direction. `set_mode` ports `DeviceUpdateMode`
+//! exactly: the colour/mode write of step 2 with the LED's colour (every
+//! mode sends it, Rainbow too) and speed 0, then the apply report. The
+//! profile selection of step 1 runs before the first write of any kind.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,6 +49,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "redragon_mouse";
@@ -58,7 +64,12 @@ const REPORT_SIZE: usize = 16;
 const ADDRESS_PROFILE: u16 = 0x002C;
 const ADDRESS_COLOR_MODE: u16 = 0x0449;
 
+const MODE_WAVE: u8 = 0x00;
+const MODE_RANDOM_BREATHING: u8 = 0x01;
 const MODE_STATIC: u8 = 0x02;
+const MODE_BREATHING: u8 = 0x04;
+const MODE_RAINBOW: u8 = 0x08;
+const MODE_FLASHING: u8 = 0x10;
 const SPEED_NONE: u8 = 0x00;
 
 /// One mouse the OpenRGB detector registers.
@@ -186,6 +197,53 @@ fn show(sink: &mut dyn Sink, color: Rgb) -> io::Result<()> {
     sink.send_feature(&apply_report())
 }
 
+/// OpenRGB's mode list (`RGBController_RedragonMouse`).
+fn mode_list() -> Vec<ModeInfo> {
+    let save = ModeFlags::AUTOMATIC_SAVE;
+
+    vec![
+        ModeInfo::new("Static", u32::from(MODE_STATIC))
+            .with_per_led_colors()
+            .with_flags(save),
+        ModeInfo::new("Wave", u32::from(MODE_WAVE))
+            .with_per_led_colors()
+            .with_flags(save),
+        ModeInfo::new("Breathing", u32::from(MODE_BREATHING))
+            .with_per_led_colors()
+            .with_random_colors()
+            .with_flags(save),
+        ModeInfo::new("Rainbow", u32::from(MODE_RAINBOW)).with_flags(save),
+        ModeInfo::new("Flashing", u32::from(MODE_FLASHING))
+            .with_per_led_colors()
+            .with_flags(save),
+    ]
+}
+
+/// OpenRGB `DeviceUpdateMode` for the mode `index` of [`mode_list`]: the
+/// mode write with the LED's colour, then the apply report.
+fn send_mode(
+    sink: &mut dyn Sink,
+    index: usize,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> Result<(), Error> {
+    let modes = mode_list();
+    let mode = modes
+        .get(index)
+        .ok_or_else(|| Error::unsupported(format!("no mode number {index}")))?;
+    let mut value = mode.value as u8;
+
+    if value == MODE_BREATHING && settings.color_mode == ColorMode::Random {
+        value = MODE_RANDOM_BREATHING;
+    }
+
+    let color = colors.first().copied().unwrap_or(Rgb::BLACK);
+
+    sink.send_feature(&color_mode_report(value, SPEED_NONE, color))
+        .and_then(|()| sink.send_feature(&apply_report()))
+        .map_err(|err| Error::io(format!("setting the {} mode", mode.name), err))
+}
+
 fn build_info(node: &HidDeviceInfo, model: &Model) -> DeviceInfo {
     DeviceInfo {
         id: node.stable_id(),
@@ -297,12 +355,34 @@ impl Device for Mouse {
         show(&mut self.io, color)
             .map_err(|err| Error::io(format!("writing the colour to {name}"), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let name = &self.info.name;
+
+        if !self.profile_selected {
+            select_profile(&mut self.io)
+                .map_err(|err| Error::io(format!("selecting the profile of {name}"), err))?;
+            self.profile_selected = true;
+        }
+
+        send_mode(&mut self.io, index, settings, colors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::check_modes;
     use crate::openrgb;
 
     #[derive(Default)]
@@ -419,5 +499,124 @@ mod tests {
 
         // The node belongs to another model
         assert!(import_with(&controllers[1], &mouse).is_none());
+    }
+
+    fn sent(index: usize, color_mode: Option<ColorMode>, colors: &[Rgb]) -> Vec<Vec<u8>> {
+        let mut settings = mode_list()[index].defaults.clone();
+
+        if let Some(color_mode) = color_mode {
+            settings.color_mode = color_mode;
+        }
+
+        let mut recorder = Recorder::default();
+        send_mode(&mut recorder, index, &settings, colors).unwrap();
+        recorder.reports
+    }
+
+    #[test]
+    fn mode_list_matches_openrgb() {
+        let modes = mode_list();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Static", "Wave", "Breathing", "Rainbow", "Flashing"]
+        );
+        let values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        assert_eq!(values, [0x02, 0x00, 0x04, 0x08, 0x10]);
+        assert!(modes.iter().all(|mode| mode.saves_automatically()));
+        assert!(modes
+            .iter()
+            .all(|mode| !mode.has_speed() && !mode.has_brightness()));
+
+        // Per-LED colour except Rainbow; random colours only for Breathing
+        assert_eq!(modes[0].color_modes(), [ColorMode::PerLed]);
+        assert_eq!(
+            modes[2].color_modes(),
+            [ColorMode::PerLed, ColorMode::Random]
+        );
+        assert_eq!(modes[2].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[3].color_modes(), [ColorMode::None]);
+    }
+
+    #[test]
+    fn static_mode_equals_the_colour_path() {
+        let mut recorder = Recorder::default();
+        show(&mut recorder, Rgb::new(1, 2, 3)).unwrap();
+
+        assert_eq!(sent(0, None, &[Rgb::new(1, 2, 3)]), recorder.reports);
+    }
+
+    #[test]
+    fn modes_send_their_value_with_the_led_colour() {
+        let color = [Rgb::new(0x11, 0x22, 0x33)];
+
+        for (index, value) in [(1, 0x00u8), (2, 0x04), (3, 0x08), (4, 0x10)] {
+            let reports = sent(index, None, &color);
+
+            assert_eq!(
+                reports,
+                [
+                    vec![
+                        0x02, 0xF3, 0x49, 0x04, 6, 0, 0, 0, 0x11, 0x22, 0x33, 0x01, 0x00, value, 0,
+                        0
+                    ],
+                    apply_report().to_vec(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn random_breathing_is_mode_one() {
+        let reports = sent(2, Some(ColorMode::Random), &[Rgb::new(5, 6, 7)]);
+
+        assert_eq!(reports[0][13], 0x01);
+        assert_eq!(&reports[0][8..11], [5, 6, 7]);
+        assert_eq!(reports[1], apply_report());
+
+        // Random colours only change Breathing
+        assert_eq!(sent(4, Some(ColorMode::Random), &[Rgb::WHITE])[0][13], 0x10);
+    }
+
+    /// The colour path keeps no mode state: after any mode, `show` sends the
+    /// same Static write and apply as on a fresh device (the profile selection
+    /// of the first write is not a mode switch). `Mouse` wraps a hidraw node,
+    /// so the sink-level functions it calls are tested.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let color = Rgb::new(1, 2, 3);
+        let mut fresh = Recorder::default();
+        show(&mut fresh, color).unwrap();
+        assert_eq!(fresh.reports.len(), 2);
+        assert_eq!(fresh.reports[0][0x0D], MODE_STATIC);
+
+        for (index, mode) in mode_list().iter().enumerate() {
+            if mode.value == u32::from(MODE_STATIC) {
+                continue;
+            }
+
+            let mut recorder = Recorder::default();
+            let settings = mode_list()[index].defaults.clone();
+            send_mode(&mut recorder, index, &settings, &[color]).unwrap();
+            let before = recorder.reports.len();
+            show(&mut recorder, color).unwrap();
+
+            assert_eq!(
+                recorder.reports[before..],
+                fresh.reports[..],
+                "{} must be ended by the next colour write",
+                mode.name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_mode_is_unsupported() {
+        let mut recorder = Recorder::default();
+        let settings = mode_list()[0].defaults.clone();
+        assert!(send_mode(&mut recorder, 5, &settings, &[]).is_err());
+        assert!(recorder.reports.is_empty());
     }
 }

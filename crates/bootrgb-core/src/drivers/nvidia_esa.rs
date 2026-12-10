@@ -12,6 +12,10 @@
 //! no direct mode in OpenRGB either: the "Static" mode simply writes one
 //! 4-byte output report per zone (`0x42 + zone`, then the inverted 4-bit
 //! red, green and blue levels; 0x0F is off). There is no save command.
+//!
+//! Modes: OpenRGB offers only "Static" (value 0, per-LED colours, `MODE_FLAG_AUTOMATIC_SAVE`: the
+//! firmware keeps the colours itself); `DeviceUpdateMode()` sends the zone colours, so [`Device::set_mode`]
+//! does what [`Device::set_colors`] does.
 
 use std::io;
 
@@ -20,6 +24,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x0955;
@@ -158,6 +163,14 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(DeviceConfig::new(node.stable_id(), NAME, colors))
 }
 
+/// OpenRGB's only mode for this controller, `Static` (value 0), with per-LED
+/// colours.
+fn mode_list() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Static", 0)
+        .with_per_led_colors()
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)]
+}
+
 struct Esa<T: Transport> {
     info: DeviceInfo,
     io: T,
@@ -189,11 +202,32 @@ impl<T: Transport> Device for Esa<T> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            // OpenRGB's DeviceUpdateMode() sends the LED colours, like set_colors
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -324,5 +358,48 @@ mod tests {
         let config = import_with(&controller, &nodes).unwrap();
         assert_eq!(config.id, "hid:0955:000a:ABC");
         assert_eq!(config.colors.len(), 5);
+    }
+
+    #[test]
+    fn the_only_mode_is_static_and_saves_automatically() {
+        let modes = mode_list();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Static");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(
+            modes[0].flags,
+            ModeFlags::PER_LED_COLOR | ModeFlags::AUTOMATIC_SAVE
+        );
+        assert!(modes[0].saves_automatically());
+    }
+
+    #[test]
+    fn static_mode_writes_one_report_per_zone() {
+        let mut esa = device(Fake::default());
+        let modes = esa.modes();
+        let colors = [
+            Rgb::new(255, 0, 0),
+            Rgb::new(0, 255, 0),
+            Rgb::new(0, 0, 255),
+            Rgb::WHITE,
+            Rgb::BLACK,
+        ];
+
+        esa.set_mode(0, &modes[0].defaults, &colors).unwrap();
+
+        assert_eq!(
+            esa.io.writes,
+            vec![
+                vec![0x42, 0, 15, 15],
+                vec![0x43, 15, 0, 15],
+                vec![0x44, 15, 15, 0],
+                vec![0x45, 0, 0, 0],
+                vec![0x46, 15, 15, 15],
+            ]
+        );
+        assert!(esa.set_mode(1, &modes[0].defaults, &colors).is_err());
+        assert_eq!(esa.io.writes.len(), 5);
     }
 }

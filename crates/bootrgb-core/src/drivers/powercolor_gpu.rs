@@ -31,6 +31,16 @@
 //! OpenRGB reads the current mode and colours of the card while it builds the
 //! device. bootrgb does not, since nothing needs them and the V2 read-back
 //! alone takes more than a second.
+//!
+//! Lighting modes (OpenRGB `RGBController_PowerColorRedDevilV1` and
+//! `...V2`, every one flagged automatic save): [`Device::set_mode`] ports
+//! `DeviceUpdateMode`, then `DeviceUpdateLEDs` for the per-LED colour
+//! modes. V1 writes the mode colour (register 0x0F, only when it is not
+//! black) of Meteor and Ripple, then the motherboard-sync register and the
+//! mode, brightness and speed bytes (register 0x01), or only "sync on" for
+//! "Sync with Motherboard", which OpenRGB lists for V1 cards newer than the
+//! RX 5700 (PCI device id above 0x731F) and V2 always lists. V2 switches the
+//! sync register (0x04) and writes the same three bytes.
 
 use std::io;
 use std::thread;
@@ -41,6 +51,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::id;
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::pci::ATI_VEN;
 use crate::smbus::{self, Adapter, AdapterInfo, Bus, SharedBus};
@@ -86,6 +97,7 @@ const MAGIC_V2: [u8; 3] = [0x01, 0x32, 0x00];
 // V1 registers (OpenRGB `RED_DEVIL_V1_REG_*`)
 const V1_REG_MODE: u8 = 0x01;
 const V1_REG_LED_ALL: u8 = 0x0E;
+const V1_REG_MODE_COLOR: u8 = 0x0F;
 const V1_REG_MB_SYNC: u8 = 0x12;
 const V1_REG_MAGIC: u8 = 0x90;
 
@@ -98,6 +110,8 @@ const V2_REG_RGB2: u8 = 0x31;
 const V2_REG_MAGIC: u8 = 0x82;
 
 const MODE_STATIC: u8 = 0x01;
+/// "Sync with motherboard": the card follows the board, no mode is written.
+const MODE_SYNC: u32 = 0xFF;
 const BRIGHTNESS_MAX: u8 = 0xFF;
 /// The Static mode has no speed setting; OpenRGB leaves it at 0.
 const SPEED_NONE: u8 = 0x00;
@@ -260,6 +274,12 @@ impl Model {
         )
     }
 
+    /// OpenRGB `PowerColorRedDevilV1Controller::has_sync_mode`: only cards
+    /// newer than the Navi 10 have the motherboard-sync mode.
+    fn has_sync_mode(&self) -> bool {
+        self.device > AMD_NAVI10_DEV
+    }
+
     fn device_id(&self, address: u8) -> String {
         format!(
             "i2c-pci:{:04x}:{:04x}:{:04x}:{:04x}:0x{address:02x}",
@@ -360,6 +380,12 @@ fn write_v2(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
         [MODE_STATIC, BRIGHTNESS_MAX, SPEED_NONE],
     )?;
 
+    write_v2_leds(port, colors)
+}
+
+/// OpenRGB `RGBController_PowerColorRedDevilV2::DeviceUpdateLEDs`.
+fn write_v2_leds(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
+    let generation = Generation::V2;
     let all_same = colors.windows(2).all(|pair| pair[0] == pair[1]);
 
     if all_same {
@@ -375,6 +401,143 @@ fn write_v2(port: &mut dyn Port, colors: &[Rgb]) -> io::Result<()> {
 
         Ok(())
     }
+}
+
+/// The mode, brightness and speed bytes of a mode register.
+fn mode_bytes(mode: &ModeInfo, settings: &ModeSettings) -> [u8; 3] {
+    [
+        mode.value as u8,
+        settings.brightness as u8,
+        settings.speed as u8,
+    ]
+}
+
+/// OpenRGB `RGBController_PowerColorRedDevilV1::DeviceUpdateMode`
+/// (`PowerColorRedDevilV1Controller::SetMode`), then `DeviceUpdateLEDs`
+/// (`SetLEDColorAll`) for the per-LED colour modes.
+fn write_mode_v1(
+    port: &mut dyn Port,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    let generation = Generation::V1;
+
+    if mode.has_mode_colors() {
+        // OpenRGB skips a mode colour of 0
+        if let Some(&color) = settings
+            .colors
+            .first()
+            .filter(|&&color| color != Rgb::BLACK)
+        {
+            write_register(port, generation, V1_REG_MODE_COLOR, bytes(color))?;
+        }
+    }
+
+    if mode.value == MODE_SYNC {
+        write_register(port, generation, V1_REG_MB_SYNC, [1, 0, 1])?;
+    } else {
+        write_register(port, generation, V1_REG_MB_SYNC, [0, 0, 0])?;
+        write_register(port, generation, V1_REG_MODE, mode_bytes(mode, settings))?;
+    }
+
+    if settings.color_mode == ColorMode::PerLed {
+        if let Some(&color) = colors.first() {
+            write_register(port, generation, V1_REG_LED_ALL, bytes(color))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// OpenRGB `RGBController_PowerColorRedDevilV2::DeviceUpdateMode`
+/// (`PowerColorRedDevilV2Controller::SetMode`), then `DeviceUpdateLEDs` for
+/// the per-LED colour modes.
+fn write_mode_v2(
+    port: &mut dyn Port,
+    mode: &ModeInfo,
+    settings: &ModeSettings,
+    colors: &[Rgb],
+) -> io::Result<()> {
+    let generation = Generation::V2;
+
+    if mode.value == MODE_SYNC {
+        write_register(port, generation, V2_REG_SYNC, [1, 1, 1])?;
+    } else {
+        write_register(port, generation, V2_REG_SYNC, [0, 0, 0])?;
+        write_register(port, generation, V2_REG_MODE, mode_bytes(mode, settings))?;
+    }
+
+    if settings.color_mode == ColorMode::PerLed {
+        write_v2_leds(port, colors)?;
+    }
+
+    Ok(())
+}
+
+/// A timed effect of both generations: brightness and speed, flagged
+/// automatic save like every mode of these controllers.
+fn effect(name: &str, value: u32, speed: (u32, u32, u32)) -> ModeInfo {
+    ModeInfo::new(name, value)
+        .with_speed(speed.0, speed.1, speed.2)
+        .with_brightness(0x00, 0xFF, 0xFF)
+        .with_flags(ModeFlags::AUTOMATIC_SAVE)
+}
+
+/// V1 speed: slowest 0x64, fastest 0, initially 0x32.
+const V1_SPEED: (u32, u32, u32) = (0x64, 0x00, 0x32);
+/// V2 speed: slowest 0xFF, fastest 0, initially 0x32.
+const V2_SPEED: (u32, u32, u32) = (0xFF, 0x00, 0x32);
+
+/// The modes of `RGBController_PowerColorRedDevilV1`; `has_sync_mode` is
+/// `PowerColorRedDevilV1Controller::has_sync_mode`.
+fn v1_modes(has_sync_mode: bool) -> Vec<ModeInfo> {
+    let speed = V1_SPEED;
+    let auto_save = ModeFlags::AUTOMATIC_SAVE;
+    let mut modes = vec![
+        ModeInfo::new("Off", 0x00).with_flags(auto_save),
+        ModeInfo::new("Static", 0x01)
+            .with_per_led_colors()
+            .with_brightness(0x00, 0xFF, 0xFF)
+            .with_flags(auto_save),
+        effect("Breathing", 0x02, speed).with_per_led_colors(),
+        effect("Neon", 0x03, speed),
+        effect("Blink", 0x04, speed).with_per_led_colors(),
+        effect("Double Blink", 0x05, speed).with_per_led_colors(),
+        effect("Color Shift", 0x06, speed),
+        effect("Meteor", 0x07, speed).with_mode_colors(1, 1, &[Rgb::BLACK]),
+        effect("Ripple", 0x08, speed).with_mode_colors(1, 1, &[Rgb::BLACK]),
+        effect("Seven Colors", 0x09, speed),
+    ];
+
+    if has_sync_mode {
+        modes.push(ModeInfo::new("Sync with Motherboard", MODE_SYNC).with_flags(auto_save));
+    }
+
+    modes
+}
+
+/// The modes of `RGBController_PowerColorRedDevilV2`.
+fn v2_modes() -> Vec<ModeInfo> {
+    let speed = V2_SPEED;
+    let auto_save = ModeFlags::AUTOMATIC_SAVE;
+
+    vec![
+        ModeInfo::new("Off", 0x00).with_flags(auto_save),
+        ModeInfo::new("Custom", 0x01)
+            .with_per_led_colors()
+            .with_brightness(0x00, 0xFF, 0xFF)
+            .with_flags(auto_save),
+        effect("Breathing", 0x02, speed).with_per_led_colors(),
+        effect("Secret Rainbow", 0x03, speed),
+        effect("Radiance", 0x04, speed),
+        effect("Diffuse", 0x05, speed),
+        effect("Color Shift", 0x06, speed),
+        effect("Meteor", 0x07, speed).with_per_led_colors(),
+        effect("Ripple", 0x08, speed).with_per_led_colors(),
+        effect("Rainbow", 0x09, speed),
+        ModeInfo::new("Sync with motherboard", MODE_SYNC).with_flags(auto_save),
+    ]
 }
 
 struct PowerColorGpu;
@@ -414,6 +577,7 @@ impl PowerColorGpu {
                 zones: model.generation.zones(),
             },
             generation: model.generation,
+            has_sync_mode: model.has_sync_mode(),
             bus: adapter.bus.clone(),
         })
     }
@@ -518,6 +682,9 @@ fn resolve_model<'a>(name: &str, adapters: &[AdapterInfo]) -> Option<&'a Model> 
 struct RedDevil {
     info: DeviceInfo,
     generation: Generation,
+    /// OpenRGB `has_sync_mode`: a PCI device id above the Navi 10's. Only the
+    /// V1 mode list depends on it.
+    has_sync_mode: bool,
     bus: SharedBus,
 }
 
@@ -549,11 +716,58 @@ impl Device for RedDevil {
 
         result.map_err(|err| Error::io(format!("writing the colours to {}", self.info.name), err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        match self.generation {
+            Generation::V1 => v1_modes(self.has_sync_mode),
+            Generation::V2 => v2_modes(),
+        }
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode =
+            self.modes().get(index).cloned().ok_or_else(|| {
+                Error::unsupported(format!("{} has no mode {index}", self.info.name))
+            })?;
+
+        if settings.color_mode == ColorMode::PerLed && colors.len() != self.info.led_count() {
+            return Err(Error::protocol(format!(
+                "{} takes {} colours, got {}",
+                self.info.name,
+                self.info.led_count(),
+                colors.len()
+            )));
+        }
+
+        let mut bus = smbus::lock(&self.bus);
+        let mut port = BusPort {
+            bus: &mut bus,
+            address: ADDRESS,
+        };
+
+        let result = match self.generation {
+            Generation::V1 => write_mode_v1(&mut port, &mode, settings, colors),
+            Generation::V2 => write_mode_v2(&mut port, &mode, settings, colors),
+        };
+
+        result.map_err(|err| {
+            Error::io(
+                format!("writing the {} mode to {}", mode.name, self.info.name),
+                err,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::check_modes;
     use crate::openrgb;
     use std::path::PathBuf;
 
@@ -815,6 +1029,420 @@ mod tests {
             .writes
             .iter()
             .all(|&(register, _)| allowed.contains(&register)));
+    }
+
+    /// Runs the mode called `name` with its initial settings after `adjust`
+    /// has changed them, through the V1 or V2 write path.
+    fn run_mode(
+        generation: Generation,
+        modes: &[ModeInfo],
+        name: &str,
+        colors: &[Rgb],
+        adjust: impl FnOnce(&mut ModeSettings),
+    ) -> Fake {
+        let index = crate::mode::find_mode(modes, name).unwrap();
+        let mut settings = modes[index].defaults.clone();
+        adjust(&mut settings);
+
+        let mut fake = Fake::default();
+        match generation {
+            Generation::V1 => write_mode_v1(&mut fake, &modes[index], &settings, colors),
+            Generation::V2 => write_mode_v2(&mut fake, &modes[index], &settings, colors),
+        }
+        .unwrap();
+        fake
+    }
+
+    /// `RedDevil::set_colors` needs a real bus, so its write sequence is
+    /// tested through [`write_v1`] and [`write_v2`]: the colour path keeps no
+    /// state and switches sync off and the Static mode before every write.
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+
+        for (generation, modes) in [
+            (Generation::V1, v1_modes(true)),
+            (Generation::V2, v2_modes()),
+        ] {
+            let leds = if generation == Generation::V1 { 1 } else { 3 };
+            let colors = &colors[..leds];
+            let write_colors = |fake: &mut Fake| match generation {
+                Generation::V1 => write_v1(fake, colors[0]),
+                Generation::V2 => write_v2(fake, colors),
+            };
+
+            let mut fresh = Fake::default();
+            write_colors(&mut fresh).unwrap();
+            assert!(!fresh.writes.is_empty());
+
+            for mode in &modes {
+                let mut fake = run_mode(generation, &modes, &mode.name, colors, |_| {});
+                fake.writes.clear();
+
+                write_colors(&mut fake).unwrap();
+
+                assert_eq!(
+                    fake.writes, fresh.writes,
+                    "{generation:?} after {}",
+                    mode.name
+                );
+            }
+
+            // The sequence starts with sync off, then the Static mode
+            let sync = match generation {
+                Generation::V1 => V1_REG_MB_SYNC,
+                Generation::V2 => V2_REG_SYNC,
+            };
+            assert_eq!(fresh.writes[0], (sync, [0, 0, 0]));
+            assert_eq!(
+                fresh.writes[1],
+                (V1_REG_MODE, [MODE_STATIC, BRIGHTNESS_MAX, SPEED_NONE])
+            );
+        }
+    }
+
+    #[test]
+    fn mode_lists_are_consistent() {
+        for modes in [v1_modes(false), v1_modes(true), v2_modes()] {
+            assert!(check_modes(&modes).is_empty(), "{:?}", check_modes(&modes));
+            assert!(modes.iter().all(ModeInfo::saves_automatically));
+            assert!(modes.iter().all(|mode| !mode.requires_entire_device()));
+        }
+    }
+
+    #[test]
+    fn v1_modes_match_openrgb() {
+        let names = |modes: &[ModeInfo]| -> Vec<String> {
+            modes.iter().map(|mode| mode.name.clone()).collect()
+        };
+        let old = v1_modes(false);
+        let new = v1_modes(true);
+
+        assert_eq!(
+            names(&old),
+            [
+                "Off",
+                "Static",
+                "Breathing",
+                "Neon",
+                "Blink",
+                "Double Blink",
+                "Color Shift",
+                "Meteor",
+                "Ripple",
+                "Seven Colors"
+            ]
+        );
+        assert_eq!(new.len(), 11);
+        assert_eq!(new[10].name, "Sync with Motherboard");
+        assert_eq!(new[10].value, 0xFF);
+        assert_eq!(new[10].flags, ModeFlags::AUTOMATIC_SAVE);
+        assert_eq!(
+            old.iter().map(|mode| mode.value).collect::<Vec<_>>(),
+            (0..10).collect::<Vec<u32>>()
+        );
+
+        let off = &old[0];
+        assert!(!off.has_speed() && !off.has_brightness());
+
+        let statik = &old[1];
+        assert!(!statik.has_speed());
+        assert_eq!(
+            (
+                statik.brightness_min,
+                statik.brightness_max,
+                statik.defaults.brightness
+            ),
+            (0, 0xFF, 0xFF)
+        );
+        assert_eq!(statik.color_modes(), [ColorMode::PerLed]);
+
+        let breathing = &old[2];
+        assert_eq!(
+            (
+                breathing.speed_min,
+                breathing.speed_max,
+                breathing.defaults.speed
+            ),
+            (0x64, 0, 0x32)
+        );
+        assert_eq!(breathing.color_modes(), [ColorMode::PerLed]);
+        assert_eq!(old[3].color_modes(), [ColorMode::None]);
+        assert_eq!(old[6].color_modes(), [ColorMode::None]);
+        assert_eq!(old[9].color_modes(), [ColorMode::None]);
+
+        for index in [7, 8] {
+            let mode = &old[index];
+            assert_eq!(mode.color_modes(), [ColorMode::ModeSpecific]);
+            assert_eq!((mode.colors_min, mode.colors_max), (1, 1));
+            assert_eq!(mode.defaults.colors, [Rgb::BLACK]);
+        }
+    }
+
+    #[test]
+    fn v2_modes_match_openrgb() {
+        let modes = v2_modes();
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "Off",
+                "Custom",
+                "Breathing",
+                "Secret Rainbow",
+                "Radiance",
+                "Diffuse",
+                "Color Shift",
+                "Meteor",
+                "Ripple",
+                "Rainbow",
+                "Sync with motherboard"
+            ]
+        );
+        assert_eq!(modes[10].value, 0xFF);
+
+        // Every effect: speed 0xFF (slowest) to 0, initially 0x32
+        for mode in &modes[2..10] {
+            assert_eq!(
+                (mode.speed_min, mode.speed_max, mode.defaults.speed),
+                (0xFF, 0, 0x32),
+                "{}",
+                mode.name
+            );
+            assert!(mode.has_brightness());
+        }
+        for (index, per_led) in [(2, true), (3, false), (7, true), (8, true), (9, false)] {
+            assert_eq!(
+                modes[index].color_modes() == [ColorMode::PerLed],
+                per_led,
+                "{}",
+                modes[index].name
+            );
+        }
+        assert!(!modes[1].has_speed());
+        assert!(!modes[0].has_brightness());
+    }
+
+    #[test]
+    fn the_sync_mode_depends_on_the_pci_device() {
+        // The two RX 5700 cards (Navi 10) lack it
+        assert!(!MODELS[0].has_sync_mode());
+        assert!(!MODELS[1].has_sync_mode());
+        assert!(MODELS[2..8].iter().all(Model::has_sync_mode));
+    }
+
+    #[test]
+    fn v1_breathing_writes_sync_off_mode_bytes_and_colour() {
+        let modes = v1_modes(true);
+        let fake = run_mode(
+            Generation::V1,
+            &modes,
+            "Breathing",
+            &[Rgb::new(1, 2, 3)],
+            |settings| {
+                settings.speed = 0x10;
+                settings.brightness = 0x80;
+            },
+        );
+
+        assert_eq!(
+            fake.writes,
+            [
+                (0x12, [0, 0, 0]),
+                (0x01, [2, 0x80, 0x10]),
+                (0x0E, [1, 2, 3]),
+            ]
+        );
+        assert_eq!(fake.pauses, [V1_DELAY; 3]);
+    }
+
+    #[test]
+    fn v1_static_matches_the_colour_path() {
+        let modes = v1_modes(false);
+        let fake = run_mode(Generation::V1, &modes, "Static", &[Rgb::WHITE], |_| {});
+        let mut plain = Fake::default();
+        write_v1(&mut plain, Rgb::WHITE).unwrap();
+
+        assert_eq!(fake.writes, plain.writes);
+    }
+
+    #[test]
+    fn v1_mode_colour_comes_first_and_black_is_skipped() {
+        let modes = v1_modes(true);
+        let fake = run_mode(
+            Generation::V1,
+            &modes,
+            "Meteor",
+            &[Rgb::WHITE],
+            |settings| {
+                settings.colors = vec![Rgb::new(9, 8, 7)];
+                settings.speed = 0;
+            },
+        );
+
+        // No LED colour: the mode has mode-specific colours
+        assert_eq!(
+            fake.writes,
+            [(0x0F, [9, 8, 7]), (0x12, [0, 0, 0]), (0x01, [7, 0xFF, 0]),]
+        );
+
+        let fake = run_mode(Generation::V1, &modes, "Ripple", &[Rgb::WHITE], |_| {});
+        assert_eq!(fake.writes, [(0x12, [0, 0, 0]), (0x01, [8, 0xFF, 0x32])]);
+    }
+
+    #[test]
+    fn v1_off_and_effects_without_parameters_write_zeros() {
+        let modes = v1_modes(true);
+        let off = run_mode(Generation::V1, &modes, "Off", &[Rgb::WHITE], |_| {});
+        assert_eq!(off.writes, [(0x12, [0, 0, 0]), (0x01, [0, 0, 0])]);
+
+        let neon = run_mode(Generation::V1, &modes, "Neon", &[Rgb::WHITE], |settings| {
+            settings.brightness = 0;
+        });
+        assert_eq!(neon.writes, [(0x12, [0, 0, 0]), (0x01, [3, 0, 0x32])]);
+    }
+
+    #[test]
+    fn v1_sync_only_switches_the_sync_register() {
+        let modes = v1_modes(true);
+        let fake = run_mode(
+            Generation::V1,
+            &modes,
+            "Sync with Motherboard",
+            &[Rgb::WHITE],
+            |_| {},
+        );
+
+        assert_eq!(fake.writes, [(0x12, [1, 0, 1])]);
+    }
+
+    #[test]
+    fn v2_effects_write_sync_off_and_the_mode_bytes() {
+        let modes = v2_modes();
+        let fake = run_mode(
+            Generation::V2,
+            &modes,
+            "Radiance",
+            &[Rgb::WHITE; V2_LEDS],
+            |settings| {
+                settings.speed = 0xFF;
+                settings.brightness = 0x40;
+            },
+        );
+
+        // No colours for a mode without per-LED colours
+        assert_eq!(fake.writes, [(0x04, [0, 0, 0]), (0x01, [4, 0x40, 0xFF])]);
+        assert_eq!(fake.pauses, [V2_DELAY; 2]);
+
+        let off = run_mode(Generation::V2, &modes, "Off", &[], |_| {});
+        assert_eq!(off.writes, [(0x04, [0, 0, 0]), (0x01, [0, 0, 0])]);
+    }
+
+    #[test]
+    fn v2_per_led_modes_send_the_colours() {
+        let modes = v2_modes();
+
+        let fake = run_mode(
+            Generation::V2,
+            &modes,
+            "Breathing",
+            &[Rgb::new(1, 2, 3); V2_LEDS],
+            |settings| settings.speed = 0x20,
+        );
+        assert_eq!(
+            fake.writes,
+            [
+                (0x04, [0, 0, 0]),
+                (0x01, [2, 0xFF, 0x20]),
+                (0x30, [1, 2, 3]),
+                (0x31, [1, 2, 3]),
+            ]
+        );
+
+        let colors: Vec<Rgb> = (0..V2_LEDS as u8).map(|i| Rgb::new(i, 1, 2)).collect();
+        let fake = run_mode(Generation::V2, &modes, "Meteor", &colors, |_| {});
+        assert_eq!(fake.writes.len(), 2 + V2_LEDS);
+        assert_eq!(fake.writes[1], (0x01, [7, 0xFF, 0x32]));
+        assert_eq!(fake.writes[2], (0x10, [0, 1, 2]));
+        assert_eq!(fake.writes[25], (0x27, [23, 1, 2]));
+
+        // "Custom" is the colour path
+        let fake = run_mode(Generation::V2, &modes, "Custom", &colors, |_| {});
+        let mut plain = Fake::default();
+        write_v2(&mut plain, &colors).unwrap();
+        assert_eq!(fake.writes, plain.writes);
+    }
+
+    #[test]
+    fn v2_sync_switches_the_sync_register_on() {
+        let modes = v2_modes();
+        let fake = run_mode(Generation::V2, &modes, "Sync with motherboard", &[], |_| {});
+
+        assert_eq!(fake.writes, [(0x04, [1, 1, 1])]);
+    }
+
+    #[test]
+    fn modes_only_touch_the_known_registers() {
+        let colors = [Rgb::new(5, 5, 5); V2_LEDS];
+
+        for (generation, modes, allowed) in [
+            (
+                Generation::V1,
+                v1_modes(true),
+                vec![
+                    V1_REG_MODE_COLOR,
+                    V1_REG_MB_SYNC,
+                    V1_REG_MODE,
+                    V1_REG_LED_ALL,
+                ],
+            ),
+            (
+                Generation::V2,
+                v2_modes(),
+                vec![V2_REG_SYNC, V2_REG_MODE, V2_REG_RGB1, V2_REG_RGB2],
+            ),
+        ] {
+            for mode in &modes {
+                let mut settings = mode.defaults.clone();
+                settings.colors = vec![Rgb::WHITE];
+
+                let mut fake = Fake::default();
+                match generation {
+                    Generation::V1 => write_mode_v1(&mut fake, mode, &settings, &colors[..1]),
+                    Generation::V2 => write_mode_v2(&mut fake, mode, &settings, &colors),
+                }
+                .unwrap();
+
+                assert!(
+                    fake.writes
+                        .iter()
+                        .all(|&(register, _)| allowed.contains(&register)),
+                    "{}: {:?}",
+                    mode.name,
+                    fake.writes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_mode_write_stops_the_sequence() {
+        let modes = v1_modes(true);
+        let index = 2;
+        let mut fake = Fake {
+            fail_write_at: Some(1),
+            ..Fake::default()
+        };
+
+        assert!(write_mode_v1(
+            &mut fake,
+            &modes[index],
+            &modes[index].defaults,
+            &[Rgb::WHITE]
+        )
+        .is_err());
+        assert_eq!(fake.writes.len(), 1);
     }
 
     #[test]

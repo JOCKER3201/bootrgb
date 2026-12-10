@@ -29,14 +29,30 @@
 //! with up to 20 LEDs per report, 0x80 (apply) on the last report and the
 //! 8-bit overflow flag 0x10 past LED 255.
 //!
+//! Modes (OpenRGB `RGBController_AuraUSB`, 19 for every class): Direct does
+//! what the colours do. The effects are sent per non-empty zone, as
+//! `DeviceUpdateMode` does: mainboard-type controllers (after `SetGen1`,
+//! once) get `[0xEC, 0x35, effect channel, 0x00, 0x00, mode]` and the
+//! effect colour `[0xEC, 0x36, mask >> 8, mask & 0xFF, 0x00, R, G, B x
+//! zone LEDs]` with the colour bytes at `5 + 3 * start LED` and `mask =
+//! ((1 << zone LEDs) - 1) << start LED` (16 bits); addressable controllers
+//! get `[0xEC, 0x3B, zone, 0x00, mode, R, G, B]`. The colour is the mode's
+//! colour for Static, Breathing, Flashing, Chase Fade and Chase, black
+//! otherwise. Colour bytes that would run past the 65-byte report (where
+//! OpenRGB writes past its buffer) are left out. After an effect the next
+//! colour write selects Direct again.
+//!
 //! Never sent: the commit `[0xEC, 0x3F, 0x55]` and shutdown effects (both
-//! only on OpenRGB's "Save to device").
+//! only on OpenRGB's "Save to device"). OpenRGB's `RGBController_AuraMainboard`
+//! adds `MODE_FLAG_MANUAL_SAVE` to every mode but Direct; that flag is not
+//! ported.
 
 use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::HidDeviceInfo;
+use crate::mode::{ColorMode, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use super::{any, detect_nodes, device_info, import_hid, open, pu, query, write, Entry, Transport};
@@ -48,6 +64,7 @@ const REQUEST_FIRMWARE_VERSION: u8 = 0x82;
 const REQUEST_CONFIG_TABLE: u8 = 0xB0;
 const CONTROL_MODE_DIRECT: u8 = 0x40;
 const MAINBOARD_CONTROL_MODE_EFFECT: u8 = 0x35;
+const MAINBOARD_CONTROL_MODE_EFFECT_COLOR: u8 = 0x36;
 const ADDRESSABLE_CONTROL_MODE_EFFECT: u8 = 0x3B;
 const DIRECT_CMD_APPLY: u8 = 0x80;
 const DIRECT_CMD_8BIT_OVERFLOW: u8 = 0x10;
@@ -55,6 +72,55 @@ const MODE_DIRECT: u8 = 0xFF;
 const LEDS_PER_PACKET: usize = 0x14;
 const ADDRESSABLE_MAX_LEDS: usize = 500;
 const PACKET_LEN: usize = 65;
+
+// OpenRGB `AURA_MODE_*` (`AURA_MODE_MUSIC`, 14, is not offered).
+const MODE_OFF: u32 = 0;
+const MODE_STATIC: u32 = 1;
+const MODE_BREATHING: u32 = 2;
+const MODE_FLASHING: u32 = 3;
+const MODE_SPECTRUM_CYCLE: u32 = 4;
+const MODE_RAINBOW: u32 = 5;
+const MODE_SPECTRUM_CYCLE_BREATHING: u32 = 6;
+const MODE_CHASE_FADE: u32 = 7;
+const MODE_SPECTRUM_CYCLE_CHASE_FADE: u32 = 8;
+const MODE_CHASE: u32 = 9;
+const MODE_SPECTRUM_CYCLE_CHASE: u32 = 10;
+const MODE_SPECTRUM_CYCLE_WAVE: u32 = 11;
+const MODE_CHASE_RAINBOW_PULSE: u32 = 12;
+const MODE_RANDOM_FLICKER: u32 = 13;
+const MODE_GENTLE_TRANSITION: u32 = 16;
+const MODE_WAVE_PROPAGATION: u32 = 17;
+const MODE_WAVE_PROPAGATION_PAUSE: u32 = 18;
+const MODE_RED_PULSE: u32 = 19;
+
+/// The modes of `RGBController_AuraUSB` (also used by
+/// `RGBController_AuraMainboard`, minus its manual-save flag).
+fn aura_modes() -> Vec<ModeInfo> {
+    let colored =
+        |name: &str, value: u32| ModeInfo::new(name, value).with_mode_colors(1, 1, &[Rgb::BLACK]);
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_DIRECT)).with_per_led_colors(),
+        ModeInfo::new("Off", MODE_OFF),
+        colored("Static", MODE_STATIC),
+        colored("Breathing", MODE_BREATHING),
+        colored("Flashing", MODE_FLASHING),
+        ModeInfo::new("Spectrum Cycle", MODE_SPECTRUM_CYCLE),
+        ModeInfo::new("Rainbow", MODE_RAINBOW),
+        colored("Chase Fade", MODE_CHASE_FADE),
+        colored("Chase", MODE_CHASE),
+        ModeInfo::new("Spectrum Cycle Breathing", MODE_SPECTRUM_CYCLE_BREATHING),
+        ModeInfo::new("Spectrum Cycle Chase Fade", MODE_SPECTRUM_CYCLE_CHASE_FADE),
+        ModeInfo::new("Spectrum Cycle Chase", MODE_SPECTRUM_CYCLE_CHASE),
+        ModeInfo::new("Spectrum Cycle Wave", MODE_SPECTRUM_CYCLE_WAVE),
+        ModeInfo::new("Chase Rainbow Pulse", MODE_CHASE_RAINBOW_PULSE),
+        ModeInfo::new("Random Flicker", MODE_RANDOM_FLICKER),
+        ModeInfo::new("Gentle Transition", MODE_GENTLE_TRANSITION),
+        ModeInfo::new("Wave Propagation", MODE_WAVE_PROPAGATION),
+        ModeInfo::new("Wave Propagation Pause", MODE_WAVE_PROPAGATION_PAUSE),
+        ModeInfo::new("Red Pulse", MODE_RED_PULSE),
+    ]
+}
 
 /// Which controller class OpenRGB builds for a registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +268,61 @@ fn direct_effect_packet(channel: &Channel, mainboard: bool, index: usize) -> [u8
     }
 }
 
+/// An effect for one zone (OpenRGB `SetMode` of the controller class,
+/// without the shutdown-effect variant): the effect report and, for
+/// mainboard-type controllers, the effect colour report.
+fn effect_packets(
+    channels: &[Channel],
+    zone: usize,
+    mainboard: bool,
+    mode: u8,
+    color: Rgb,
+) -> Vec<[u8; PACKET_LEN]> {
+    let channel = &channels[zone];
+
+    if !mainboard {
+        // AuraAddressableController::SendEffect(channel index, ...)
+        let mut packet = request(ADDRESSABLE_CONTROL_MODE_EFFECT);
+        packet[2] = zone as u8;
+        packet[3] = 0x00;
+        packet[4] = mode;
+        packet[5] = color.r;
+        packet[6] = color.g;
+        packet[7] = color.b;
+        return vec![packet];
+    }
+
+    // AuraMainboardController::SendEffect
+    let mut effect = request(MAINBOARD_CONTROL_MODE_EFFECT);
+    effect[2] = channel.effect_channel;
+    effect[3] = 0x00;
+    effect[4] = 0x00;
+    effect[5] = mode;
+
+    // AuraMainboardController::SendColor; `start_led` is an unsigned char.
+    let start_led = channels[..zone]
+        .iter()
+        .fold(0u8, |sum, channel| sum.wrapping_add(channel.num_leds));
+    let led_count = channel.num_leds;
+    let mask = ((1u64 << led_count.min(63)) - 1).wrapping_shl(u32::from(start_led)) as u16;
+    let mut colors = request(MAINBOARD_CONTROL_MODE_EFFECT_COLOR);
+    colors[2] = (mask >> 8) as u8;
+    colors[3] = (mask & 0xFF) as u8;
+    colors[4] = 0x00;
+
+    for led in 0..usize::from(led_count) {
+        let at = 5 + 3 * (usize::from(start_led) + led);
+        if at + 3 > PACKET_LEN {
+            break;
+        }
+        colors[at] = color.r;
+        colors[at + 1] = color.g;
+        colors[at + 2] = color.b;
+    }
+
+    vec![effect, colors]
+}
+
 /// OpenRGB `AuraUSBController::SendDirect`, including its 8-bit offset
 /// arithmetic.
 fn direct_packets(device: u8, colors: &[Rgb]) -> Vec<[u8; PACKET_LEN]> {
@@ -252,14 +373,25 @@ struct AuraUsbDevice<T: Transport> {
     io: T,
     channels: Vec<Channel>,
     mainboard: bool,
+    /// `SetGen1` has been sent (mainboard-type controllers).
+    gen1_sent: bool,
+    /// The Direct effect is selected.
     initialized: bool,
 }
 
 impl<T: Transport> AuraUsbDevice<T> {
-    fn initialize(&mut self) -> Result<(), Error> {
-        if self.mainboard {
+    /// OpenRGB sends `SetGen1` once, in the controller's constructor.
+    fn send_gen1(&mut self) -> Result<(), Error> {
+        if self.mainboard && !self.gen1_sent {
             write(&mut self.io, &gen1_packet(), "ASUS Aura: SetGen1")?;
+            self.gen1_sent = true;
         }
+
+        Ok(())
+    }
+
+    fn initialize(&mut self) -> Result<(), Error> {
+        self.send_gen1()?;
 
         for (index, channel) in self.channels.iter().enumerate() {
             if self.info.zones[index].led_count > 0 {
@@ -329,6 +461,54 @@ impl<T: Transport> Device for AuraUsbDevice<T> {
             ))),
         }
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        aura_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = aura_modes()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no mode {index}")))?;
+
+        if mode.value == u32::from(MODE_DIRECT) {
+            // DeviceUpdateMode selects Direct on every non-empty zone.
+            self.initialized = false;
+            return self.set_colors(colors);
+        }
+
+        let color = match settings.color_mode {
+            ColorMode::ModeSpecific => settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+            _ => Rgb::BLACK,
+        };
+
+        self.send_gen1()?;
+        self.initialized = false;
+
+        for zone in 0..self.channels.len() {
+            if self.info.zones[zone].led_count == 0 {
+                continue;
+            }
+
+            for packet in effect_packets(
+                &self.channels,
+                zone,
+                self.mainboard,
+                mode.value as u8,
+                color,
+            ) {
+                write(&mut self.io, &packet, "ASUS Aura: effect")?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Reads the configuration table (and logs the firmware version).
@@ -387,6 +567,7 @@ fn build<T: Transport>(
         io,
         channels,
         mainboard,
+        gen1_sent: false,
         initialized: false,
     }
 }
@@ -433,6 +614,7 @@ pub(super) fn driver() -> Box<dyn Driver> {
 mod tests {
     use super::super::testing::{hid_info, Recorder};
     use super::*;
+    use crate::mode::{check_modes, ModeChoice};
 
     fn table(mainboard_leds: u8, headers: u8) -> [u8; 60] {
         let mut table = [0u8; 60];
@@ -543,6 +725,132 @@ mod tests {
     }
 
     #[test]
+    fn modes_follow_openrgb() {
+        let modes = aura_modes();
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 19);
+        assert_eq!(modes[0].value, 0xFF);
+        assert_eq!(modes[18].value, 19);
+        assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+    }
+
+    fn mainboard_device(io: &Recorder) -> AuraUsbDevice<Recorder> {
+        let node = hid_info(0x19AF, None, &[(0xFF72, 0xA1)]);
+        let mut device = build(
+            io.clone(),
+            &node,
+            "hid:test".into(),
+            "ASUS TEST".into(),
+            Class::Mainboard,
+            &table(3, 2),
+        );
+        device.resize_zone(2, 4).unwrap();
+        device
+    }
+
+    #[test]
+    fn mainboard_effects() {
+        let io = Recorder::default();
+        let mut device = mainboard_device(&io);
+        let modes = device.modes();
+        let leds = vec![Rgb::WHITE; device.info().led_count()];
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(1, 2, 3)]),
+            ..ModeChoice::default()
+        };
+
+        // Breathing: zones 0 (3 LEDs) and 2 (header 2), header 1 is empty.
+        device
+            .set_mode(3, &modes[3].settings(&choice), &leds)
+            .unwrap();
+        let writes = io.writes();
+        assert_eq!(writes.len(), 5);
+        assert_eq!(writes[0][..5], [0xEC, 0x52, 0x53, 0x00, 0x01]);
+        assert_eq!(writes[1][..6], [0xEC, 0x35, 0, 0, 0, 2]);
+        assert_eq!(
+            writes[2][..15],
+            [0xEC, 0x36, 0x00, 0x07, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 0]
+        );
+        assert_eq!(writes[3][..6], [0xEC, 0x35, 2, 0, 0, 2]);
+        // start LED 3 + 1 = 4, mask 1 << 4.
+        assert_eq!(writes[4][..5], [0xEC, 0x36, 0x00, 0x10, 0]);
+        assert_eq!(writes[4][5..17], [0; 12]);
+        assert_eq!(writes[4][17..20], [1, 2, 3]);
+        assert!(writes.iter().all(|packet| packet.len() == 65));
+
+        // Spectrum Cycle sends black; no second SetGen1.
+        device
+            .set_mode(5, &modes[5].settings(&ModeChoice::default()), &leds)
+            .unwrap();
+        let writes = io.writes();
+        assert_eq!(writes.len(), 9);
+        assert_eq!(writes[5][..6], [0xEC, 0x35, 0, 0, 0, 4]);
+        assert_eq!(writes[6][5..8], [0, 0, 0]);
+
+        // The next colour write selects Direct again.
+        device.set_colors(&leds).unwrap();
+        let writes = io.writes();
+        assert_eq!(writes[9][..6], [0xEC, 0x35, 0, 0, 0, 0xFF]);
+        assert_eq!(writes[10][..6], [0xEC, 0x35, 2, 0, 0, 0xFF]);
+        assert!(writes.iter().all(|packet| packet[1] != 0x3F));
+    }
+
+    #[test]
+    fn direct_mode_reselects_direct() {
+        let io = Recorder::default();
+        let mut device = mainboard_device(&io);
+        let modes = device.modes();
+        let leds = vec![Rgb::WHITE; device.info().led_count()];
+
+        device.set_colors(&leds).unwrap();
+        let before = io.writes().len();
+        device
+            .set_mode(0, &modes[0].settings(&ModeChoice::default()), &leds)
+            .unwrap();
+        let writes = io.writes();
+        assert_eq!(writes[before][..6], [0xEC, 0x35, 0, 0, 0, 0xFF]);
+        assert_eq!(writes[before + 1][..6], [0xEC, 0x35, 2, 0, 0, 0xFF]);
+        assert_eq!(writes[before + 2][1], 0x40);
+        assert_eq!(writes.iter().filter(|packet| packet[1] == 0x52).count(), 1);
+    }
+
+    #[test]
+    fn addressable_effects() {
+        let io = Recorder::default();
+        let node = hid_info(0x1867, None, &[]);
+        let mut device = build(
+            io.clone(),
+            &node,
+            "hid:test".into(),
+            "ASUS TEST Addressable".into(),
+            Class::Addressable,
+            &table(0, 3),
+        );
+        device.resize_zone(1, 10).unwrap();
+        let modes = device.modes();
+        let leds = vec![Rgb::WHITE; device.info().led_count()];
+        let choice = ModeChoice {
+            colors: Some(vec![Rgb::new(9, 8, 7)]),
+            ..ModeChoice::default()
+        };
+
+        device
+            .set_mode(2, &modes[2].settings(&choice), &leds)
+            .unwrap();
+        let writes = io.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0][..9], [0xEC, 0x3B, 1, 0, 1, 9, 8, 7, 0]);
+    }
+
+    #[test]
+    fn effect_colour_stays_inside_the_report() {
+        let channels = channels(&table(30, 0), true);
+        let packets = effect_packets(&channels, 0, true, 1, Rgb::WHITE);
+        assert_eq!(packets[1][2..4], [0xFF, 0xFF]);
+        assert_eq!(packets[1][62..65], [0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
     fn names_follow_openrgb() {
         assert_eq!(
             device_name(Class::Mainboard, &ENTRIES[5], "X570"),
@@ -554,5 +862,58 @@ mod tests {
         );
         assert_eq!(class(&ENTRIES[4]), Class::LiquidCooler);
         assert_eq!(class(&ENTRIES[10]), Class::Terminal);
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_effect() {
+        let leds = vec![Rgb::new(1, 2, 3); 3 + 4];
+
+        // Mainboard class: the effect clears `initialized`, so the next
+        // colour write selects Direct on every non-empty zone again. SetGen1
+        // went out with the effect and is not repeated.
+        let fresh_io = Recorder::default();
+        mainboard_device(&fresh_io).set_colors(&leds).unwrap();
+        let fresh = fresh_io.writes();
+        assert_eq!(fresh[0][..2], [0xEC, 0x52]);
+
+        let io = Recorder::default();
+        let mut device = mainboard_device(&io);
+        let modes = device.modes();
+        device
+            .set_mode(3, &modes[3].settings(&ModeChoice::default()), &leds)
+            .unwrap();
+        let after_mode = io.writes().len();
+        device.set_colors(&leds).unwrap();
+        assert_eq!(io.writes()[after_mode..], fresh[1..]);
+        assert_eq!(io.writes()[after_mode][..6], [0xEC, 0x35, 0, 0, 0, 0xFF]);
+
+        // Addressable class: the effect report names the zone, Direct is
+        // selected again with its own report.
+        let node = hid_info(0x1867, None, &[]);
+        let addressable = |io: &Recorder| {
+            let mut device = build(
+                io.clone(),
+                &node,
+                "hid:test".into(),
+                "ASUS TEST Addressable".into(),
+                Class::Addressable,
+                &table(0, 2),
+            );
+            device.resize_zone(0, 5).unwrap();
+            device
+        };
+        let leds = vec![Rgb::new(4, 5, 6); 5];
+        let fresh_io = Recorder::default();
+        addressable(&fresh_io).set_colors(&leds).unwrap();
+
+        let io = Recorder::default();
+        let mut device = addressable(&io);
+        device
+            .set_mode(3, &modes[3].settings(&ModeChoice::default()), &leds)
+            .unwrap();
+        let after_mode = io.writes().len();
+        device.set_colors(&leds).unwrap();
+        assert_eq!(io.writes()[after_mode..], fresh_io.writes());
+        assert_eq!(io.writes()[after_mode][..5], [0xEC, 0x3B, 0, 0, 0xFF]);
     }
 }

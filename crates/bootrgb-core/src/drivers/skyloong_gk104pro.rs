@@ -31,6 +31,12 @@
 //! left out ([`SEND_LE_DEFINE_SAVE`]). If the keyboard turns out to show
 //! nothing without it, that is a finding to report rather than a reason to
 //! save silently.
+//!
+//! Modes: OpenRGB has one, "Direct" (value 0xFFFF, per-LED colours,
+//! brightness 0 to 127, initially 127); its `DeviceUpdateMode` does
+//! nothing. The brightness is the fourth byte of each key in the table, so
+//! [`Device::set_mode`] sends the colour table with that brightness (and
+//! still no "LE define save" packet).
 
 use std::io;
 
@@ -39,6 +45,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR_ID: u16 = 0x1EA7;
@@ -62,8 +69,12 @@ const MODE_ONLINE: u8 = 0x05;
 const LE_DEFINE_SET: u8 = 0x01;
 const LE_DEFINE_SAVE: u8 = 0x02;
 
-/// The keyboard's maximum (OpenRGB `BRIGHTNESS_MAX`).
-const BRIGHTNESS: u8 = 127;
+/// OpenRGB's `BRIGHTNESS_MIN` and `BRIGHTNESS_MAX`, the keyboard's maximum.
+const BRIGHTNESS_MIN: u32 = 0;
+const BRIGHTNESS_MAX: u32 = 127;
+const BRIGHTNESS: u8 = BRIGHTNESS_MAX as u8;
+/// OpenRGB's value of the Direct mode.
+const DIRECT_MODE_VALUE: u32 = 0xFFFF;
 
 /// OpenRGB ends each update with an "LE define save" packet; bootrgb never
 /// saves to a device.
@@ -234,21 +245,21 @@ fn define_packet(address: usize, data: &[u8]) -> [u8; PACKET_SIZE] {
     packet
 }
 
-/// The LED table: R, G, B, brightness at `value * 4` for every key.
-fn led_table(colors: &[Rgb]) -> [u8; TOTAL_LED_BYTES] {
+/// The LED table: R, G, B, `brightness` at `value * 4` for every key.
+fn led_table(colors: &[Rgb], brightness: u8) -> [u8; TOTAL_LED_BYTES] {
     let mut table = [0u8; TOTAL_LED_BYTES];
 
     for ((_, value), color) in KEYS.iter().zip(colors) {
         let index = usize::from(*value) * 4;
-        table[index..index + 4].copy_from_slice(&[color.r, color.g, color.b, BRIGHTNESS]);
+        table[index..index + 4].copy_from_slice(&[color.r, color.g, color.b, brightness]);
     }
 
     table
 }
 
 /// Every packet a colour update sends, after the handshake.
-fn update_packets(colors: &[Rgb]) -> Vec<[u8; PACKET_SIZE]> {
-    let table = led_table(colors);
+fn update_packets(colors: &[Rgb], brightness: u8) -> Vec<[u8; PACKET_SIZE]> {
+    let table = led_table(colors, brightness);
     let mut packets: Vec<[u8; PACKET_SIZE]> = table
         .chunks(LED_BYTES_IN_CHUNK)
         .enumerate()
@@ -364,12 +375,17 @@ struct Keyboard<S: Sink> {
     online: bool,
 }
 
-impl<S: Sink + Send> Device for Keyboard<S> {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
+/// `RGBController_SkyloongGK104Pro`: "Direct" with per-LED colours and a
+/// brightness from 0 to 127, initially 127.
+fn keyboard_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", DIRECT_MODE_VALUE)
+        .with_brightness(BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_MAX)
+        .with_per_led_colors()]
+}
 
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+impl<S: Sink> Keyboard<S> {
+    /// The handshake (once) and one colour table update.
+    fn send_colors(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         if colors.len() != KEYS.len() {
             return Err(Error::protocol(format!(
                 "{NAME} takes {} colours, got {}",
@@ -388,11 +404,37 @@ impl<S: Sink + Send> Device for Keyboard<S> {
             self.online = true;
         }
 
-        for packet in update_packets(colors) {
+        for packet in update_packets(colors, brightness) {
             self.sink.write(&packet).map_err(context)?;
         }
 
         Ok(())
+    }
+}
+
+impl<S: Sink + Send> Device for Keyboard<S> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.send_colors(colors, BRIGHTNESS)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        keyboard_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.send_colors(colors, settings.brightness.min(BRIGHTNESS_MAX) as u8),
+            _ => Err(Error::unsupported(format!("{NAME} has no mode {index}"))),
+        }
     }
 }
 
@@ -506,7 +548,7 @@ mod tests {
         let last = KEYS.len() - 1;
         colors[last] = Rgb::new(9, 8, 7);
 
-        let table = led_table(&colors);
+        let table = led_table(&colors, BRIGHTNESS);
         assert_eq!(&table[0..4], [1, 2, 3, 127]);
         assert_eq!(&table[130 * 4..130 * 4 + 4], [9, 8, 7, 127]);
         // Unused slots stay zero, including brightness
@@ -515,7 +557,7 @@ mod tests {
 
     #[test]
     fn updates_send_ten_define_packets_and_no_save() {
-        let packets = update_packets(&[Rgb::WHITE; 106]);
+        let packets = update_packets(&[Rgb::WHITE; 106], BRIGHTNESS);
 
         assert_eq!(packets.len(), 10);
         assert!(packets.iter().all(|packet| packet[1] == COMMAND_LE_DEFINE));
@@ -551,6 +593,47 @@ mod tests {
                 .any(|packet| packet[1] == COMMAND_MODE && packet[2] == 0x04),
             "never leaves host mode"
         );
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        let modes = keyboard_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0xFFFF);
+        assert_eq!(
+            (
+                modes[0].brightness_min,
+                modes[0].brightness_max,
+                modes[0].defaults.brightness
+            ),
+            (0, 127, 127)
+        );
+        assert_eq!(modes[0].defaults.color_mode, crate::ColorMode::PerLed);
+        assert!(!modes[0].saves_automatically());
+    }
+
+    #[test]
+    fn direct_mode_sends_the_table_with_the_chosen_brightness() {
+        let mut keyboard = keyboard();
+        let mut settings = keyboard_modes()[0].defaults.clone();
+        settings.brightness = 40;
+        let colors = vec![Rgb::new(1, 2, 3); KEYS.len()];
+        keyboard.set_mode(0, &settings, &colors).unwrap();
+
+        let writes = &keyboard.sink.0;
+        assert_eq!(writes.len(), 3 + 10);
+        assert_eq!(writes[3], update_packets(&colors, 40)[0].to_vec());
+        // Escape sits at table offset 0: R, G, B, brightness
+        assert_eq!(&writes[3][9..13], [1, 2, 3, 40]);
+        assert!(!writes
+            .iter()
+            .any(|packet| packet[1] == COMMAND_LE_DEFINE && packet[2] == LE_DEFINE_SAVE));
+
+        assert!(keyboard.set_mode(1, &settings, &colors).is_err());
+        assert!(keyboard.set_mode(0, &settings, &colors[..5]).is_err());
+        assert_eq!(keyboard.sink.0.len(), 13);
     }
 
     #[test]

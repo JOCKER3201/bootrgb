@@ -55,6 +55,18 @@
 //! `(r + g + b) / 3`; with `Minimum` it is the smallest channel, which is
 //! subtracted from the colours when a white channel is enabled; otherwise it
 //! is 0.
+//!
+//! # Modes
+//!
+//! As in OpenRGB, "Direct" (value 0, the `setPilot` colour above, with the
+//! mode's brightness as `dimming`) is always offered. A bulb whose
+//! `moduleName` (from `getSystemConfig`) contains "RGB" also gets the 32
+//! built-in Wiz scenes as modes, in OpenRGB's order (Warm White, Daylight,
+//! Cool White, then Ocean to Bedtime, then Night light to Steampunk), each
+//! with a brightness of 10-100 (default 100). Choosing a scene sends
+//! `setPilot` with `sceneId` and `dimming`. A bulb that did not answer
+//! detection has no module name and only gets "Direct". Nothing is stored in
+//! the bulb by these commands. There are no zone modes.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -66,6 +78,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::json::{self, Value};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "philips_wiz";
@@ -74,6 +87,8 @@ const VENDOR: &str = "Philips";
 const DEFAULT_PORT: u16 = 38899;
 const BRIGHTNESS_MIN: u8 = 10;
 const BRIGHTNESS_MAX: u8 = 100;
+/// OpenRGB's `PHILLIPSWIZ_MODE_STATIC`, the value of the "Direct" mode.
+const MODE_STATIC: u32 = 0;
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// OpenRGB's mode list: Wiz scene id and mode name.
@@ -111,6 +126,36 @@ const SCENES: [(u32, &str); 32] = [
     (31, "Pulse"),
     (32, "Steampunk"),
 ];
+
+/// The scene ids in the order OpenRGB pushes them as modes.
+const SCENE_MODE_ORDER: [u32; 32] = [
+    11, 12, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32,
+];
+
+/// OpenRGB's mode list: "Direct", and the scenes for RGB bulbs.
+fn mode_list(module_name: &str) -> Vec<ModeInfo> {
+    let brightness = |name: &str, value: u32| {
+        ModeInfo::new(name, value)
+            .with_brightness(
+                u32::from(BRIGHTNESS_MIN),
+                u32::from(BRIGHTNESS_MAX),
+                u32::from(BRIGHTNESS_MAX),
+            )
+            .with_per_led_colors()
+    };
+    let mut modes = vec![brightness("Direct", MODE_STATIC)];
+
+    if module_name.contains("RGB") {
+        for id in SCENE_MODE_ORDER {
+            if let Some((_, name)) = SCENES.iter().find(|(scene, _)| *scene == id) {
+                modes.push(brightness(name, id));
+            }
+        }
+    }
+
+    modes
+}
 
 /// How the white channels are derived from a colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,11 +341,16 @@ fn pilot_for(endpoint: &WizEndpoint, color: Rgb) -> Pilot {
 
 /// The datagram of a colour, with OpenRGB's (sorted) key order.
 fn color_command(endpoint: &WizEndpoint, color: Rgb) -> String {
+    color_command_with(endpoint, color, endpoint.brightness)
+}
+
+/// [`color_command`] with an explicit `dimming` value.
+fn color_command_with(endpoint: &WizEndpoint, color: Rgb, brightness: u8) -> String {
     let pilot = pilot_for(endpoint, color);
 
     format!(
         "{{\"method\":\"setPilot\",\"params\":{{\"b\":{},\"c\":{},\"dimming\":{},\"g\":{},\"r\":{},\"state\":{},\"w\":{}}}}}",
-        pilot.b, pilot.c, endpoint.brightness, pilot.g, pilot.r, pilot.state, pilot.w
+        pilot.b, pilot.c, brightness, pilot.g, pilot.r, pilot.state, pilot.w
     )
 }
 
@@ -407,6 +457,8 @@ fn request_system_config(
 struct PhilipsWiz {
     info: DeviceInfo,
     endpoint: WizEndpoint,
+    /// `moduleName` from detection; empty when the bulb did not answer.
+    module_name: String,
     link: Box<dyn Link>,
 }
 
@@ -427,6 +479,39 @@ impl Device for PhilipsWiz {
 
         self.link.send(&command)
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mode_list(&self.module_name)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_list(&self.module_name)
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Error::unsupported(format!("no mode {index}")))?;
+        let brightness = settings
+            .brightness
+            .clamp(u32::from(BRIGHTNESS_MIN), u32::from(BRIGHTNESS_MAX))
+            as u8;
+
+        if mode.value == MODE_STATIC {
+            // DeviceUpdateLEDs(): SetColor(colors[0], brightness)
+            let Some(color) = colors.first() else {
+                return Err(Error::protocol("the Wiz light needs one colour"));
+            };
+
+            self.link
+                .send(&color_command_with(&self.endpoint, *color, brightness))
+        } else {
+            // DeviceUpdateMode(): SetScene(value, brightness)
+            self.link.send(&scene_command(mode.value, brightness))
+        }
+    }
 }
 
 fn build_info(endpoint: &WizEndpoint) -> DeviceInfo {
@@ -441,10 +526,11 @@ fn build_info(endpoint: &WizEndpoint) -> DeviceInfo {
     }
 }
 
-fn connect(endpoint: &WizEndpoint, link: Box<dyn Link>) -> PhilipsWiz {
+fn connect(endpoint: &WizEndpoint, module_name: &str, link: Box<dyn Link>) -> PhilipsWiz {
     PhilipsWiz {
         info: build_info(endpoint),
         endpoint: endpoint.clone(),
+        module_name: module_name.to_string(),
         link,
     }
 }
@@ -519,19 +605,25 @@ impl Driver for PhilipsWizDriver {
                 }
             };
 
-            match request_system_config(&mut link, ANSWER_TIMEOUT) {
-                Ok(Some(config)) => ctx.log(format!(
-                    "{}: {} firmware {} ({})",
-                    endpoint.host, config.module_name, config.firmware, config.mac
-                )),
-                Ok(None) => ctx.log(format!("{}: no answer to getSystemConfig", endpoint.host)),
+            let module_name = match request_system_config(&mut link, ANSWER_TIMEOUT) {
+                Ok(Some(config)) => {
+                    ctx.log(format!(
+                        "{}: {} firmware {} ({})",
+                        endpoint.host, config.module_name, config.firmware, config.mac
+                    ));
+                    config.module_name
+                }
+                Ok(None) => {
+                    ctx.log(format!("{}: no answer to getSystemConfig", endpoint.host));
+                    String::new()
+                }
                 Err(err) => {
                     ctx.log(format!("{}: {err}", endpoint.host));
                     continue;
                 }
-            }
+            };
 
-            devices.push(Box::new(connect(endpoint, Box::new(link))));
+            devices.push(Box::new(connect(endpoint, &module_name, Box::new(link))));
         }
 
         devices
@@ -774,7 +866,7 @@ mod tests {
     #[test]
     fn device_sends_colour_or_scene() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let mut device = connect(&endpoint(), Box::new(FakeLink(script.clone())));
+        let mut device = connect(&endpoint(), "", Box::new(FakeLink(script.clone())));
 
         assert_eq!(device.info().id, "net:philips_wiz:192.168.1.60");
         assert_eq!(device.info().led_count(), 1);
@@ -785,9 +877,154 @@ mod tests {
 
         let mut scene = endpoint();
         scene.scene = Some(1);
-        let mut device = connect(&scene, Box::new(FakeLink(script.clone())));
+        let mut device = connect(&scene, "", Box::new(FakeLink(script.clone())));
         device.set_colors(&[Rgb::new(1, 2, 3)]).unwrap();
         assert!(script.lock().unwrap().sent[1].contains("\"sceneId\":1"));
+    }
+
+    #[test]
+    fn plain_bulbs_only_have_direct() {
+        use crate::mode::{check_modes, ColorMode};
+
+        for name in ["", "ESP01_SHTW_01", "ESP20_SHTW_01"] {
+            let modes = mode_list(name);
+
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+            assert_eq!(
+                (
+                    modes[0].brightness_min,
+                    modes[0].brightness_max,
+                    modes[0].defaults.brightness
+                ),
+                (10, 100, 100)
+            );
+        }
+    }
+
+    #[test]
+    fn rgb_bulbs_have_the_scenes_in_openrgb_order() {
+        use crate::mode::check_modes;
+
+        let modes = mode_list("ESP01_SHRGB_03");
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+
+        assert!(check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 33);
+        assert_eq!(
+            names[..8],
+            [
+                "Direct",
+                "Warm White",
+                "Daylight",
+                "Cool White",
+                "Ocean",
+                "Romance",
+                "Sunset",
+                "Party"
+            ]
+        );
+        assert_eq!(names[11..14], ["Pastel Colors", "Wake up", "Bedtime"]);
+        assert_eq!(names[14], "Night light");
+        assert_eq!(names[32], "Steampunk");
+        assert_eq!(modes[4].value, 1);
+        assert_eq!(modes[14].value, 14);
+        assert_eq!(modes[32].value, 32);
+
+        let mut values: Vec<u32> = modes.iter().map(|mode| mode.value).collect();
+        values.sort_unstable();
+        assert_eq!(values, (0..=32).collect::<Vec<u32>>());
+
+        for mode in &modes {
+            assert_eq!(mode.brightness_min, 10);
+            assert_eq!(mode.brightness_max, 100);
+            assert_eq!(mode.defaults.brightness, 100);
+        }
+    }
+
+    #[test]
+    fn modes_send_what_openrgb_sends() {
+        use crate::mode::ColorMode;
+
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut bulb = endpoint();
+        bulb.brightness = 55;
+        let mut device = connect(&bulb, "ESP01_SHRGB_03", Box::new(FakeLink(script.clone())));
+        let modes = device.modes();
+        let settings = |brightness| ModeSettings {
+            brightness,
+            color_mode: ColorMode::PerLed,
+            ..ModeSettings::default()
+        };
+
+        // Direct: SetColor with the mode's brightness, not the configured one
+        device
+            .set_mode(0, &settings(40), &[Rgb::new(255, 128, 0)])
+            .unwrap();
+        // Ocean (index 4, scene 1): SetScene
+        device
+            .set_mode(4, &settings(70), &[Rgb::new(255, 128, 0)])
+            .unwrap();
+        // Night light (index 14, scene 14)
+        device.set_mode(14, &settings(10), &[Rgb::BLACK]).unwrap();
+
+        let sent = script.lock().unwrap().sent.clone();
+        assert_eq!(
+            sent[0],
+            r#"{"method":"setPilot","params":{"b":0,"c":0,"dimming":40,"g":128,"r":255,"state":true,"w":0}}"#
+        );
+        assert_eq!(
+            sent[1],
+            r#"{"method":"setPilot","params":{"dimming":70,"sceneId":1}}"#
+        );
+        assert_eq!(
+            sent[2],
+            r#"{"method":"setPilot","params":{"dimming":10,"sceneId":14}}"#
+        );
+        assert_eq!(sent.len(), 3);
+        assert_eq!(modes[14].name, "Night light");
+
+        assert!(device.set_mode(0, &settings(40), &[]).is_err());
+        assert!(device.set_mode(33, &settings(40), &[Rgb::BLACK]).is_err());
+        assert!(device.zone_modes(0).is_empty());
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_the_scene() {
+        let colors = [Rgb::new(255, 128, 0)];
+
+        let fresh_script = Arc::new(Mutex::new(Script::default()));
+        let mut fresh = connect(
+            &endpoint(),
+            "ESP01_SHRGB_03",
+            Box::new(FakeLink(fresh_script.clone())),
+        );
+        fresh.set_colors(&colors).unwrap();
+        let expected = fresh_script.lock().unwrap().sent.clone();
+        assert_eq!(expected.len(), 1);
+        assert!(!expected[0].contains("sceneId"));
+
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut device = connect(
+            &endpoint(),
+            "ESP01_SHRGB_03",
+            Box::new(FakeLink(script.clone())),
+        );
+        let modes = device.modes();
+        // Ocean is the first scene after the three white ones
+        let ocean = crate::mode::find_mode(&modes, "Ocean").unwrap();
+        device
+            .set_mode(ocean, &modes[ocean].defaults, &colors)
+            .unwrap();
+        assert!(script.lock().unwrap().sent[0].contains("\"sceneId\":1"));
+        script.lock().unwrap().sent.clear();
+
+        // A plain colour command (no scene id) takes the bulb out of the scene
+        device.set_colors(&colors).unwrap();
+        assert_eq!(script.lock().unwrap().sent, expected);
     }
 
     #[test]

@@ -83,11 +83,65 @@
 //! Plain (Gen1) ARGB devices cannot report anything, their header reads 0
 //! segments. The LEDs may stay dark until the next `set_colors`.
 //!
+//! # Lighting modes ([`Device::modes`], [`Device::zone_modes`])
+//!
+//! OpenRGB's mode list: Direct, Static, Breathing, Flashing, Color Cycle,
+//! Double Flash, Wave, Random, Wave 1, Wave 2, Wave 3 and Wave 4, culled
+//! by the effect bits of the board layout id (`layout_id & 0x1FF`, see
+//! `Init_Controller()`); Direct and Static always stay. Wave and Wave 1-4
+//! need the entire device. Every zone offers the device modes without the
+//! entire-device ones (OpenRGB `zones[i].modes`). The firmware does not
+//! store modes by itself; OpenRGB's `MODE_FLAG_MANUAL_SAVE` belongs to its
+//! "save to device", which is not ported.
+//!
+//! Before the first mode the controller is set up like the first
+//! `set_colors` (steps 1-4, then `CC 34` and `CC 32` as in steps 5-6);
+//! later only a changed length class is sent. Then, like OpenRGB
+//! `DeviceUpdateLEDs()` for the device mode:
+//!
+//! - Direct: the `set_colors` sequence above; the mode's brightness goes
+//!   into the static effect packets of the fixed zones (255 by default,
+//!   as in `set_colors`).
+//! - Wave, Wave 1-4: `CC 32` with the bits of all ARGB outputs cleared
+//!   (built-in effects on), a static black effect for every slot (`CC 20
+//!   <zone mask 0x7FF on IT5711, else 0xFF>`), `CC 28 <that mask>`, the
+//!   effect in slot 2 (`CC 22 04 ...`) and `CC 28 04`.
+//! - every other mode: after an entire-device mode first slot 2 back to
+//!   static black (`CC 22`, `CC 28 04`); then per fixed zone the effect
+//!   packet of its slot, per ARGB zone with LEDs its `CC 32` bit cleared
+//!   and the effect packet of its zone index; finally `CC 28 <mask>`.
+//!
+//! Colours end effects. In this process [`Device::set_colors`] sends `CC
+//! 32` again whenever a mode or zone mode turned an ARGB output's built-in
+//! effects on (the cached mask differs), takes slot 2 back to static black
+//! (`CC 22`, `CC 28 04`) while the entire-device flag is set, overwrites
+//! every fixed zone's slot with a static effect and sends the ARGB colours:
+//! OpenRGB's `DeviceUpdateLEDs()` after switching back to Direct. Its
+//! traffic after a mode equals a fresh instance's first `set_colors` minus
+//! steps 1-4 (and minus `CC 32` when the mode left the mask unchanged). An
+//! effect left running by an earlier process (another `bootrgb` command,
+//! the boot service) is ended by the first write of the new process:
+//! `ResetController()` (step 3) clears every slot, slot 2 included, and
+//! `CC 32` turns the built-in effects of every ARGB output off. The ARGB
+//! effect slots a mode used in this process keep their effect behind the
+//! disabled built-in effects, as in OpenRGB. Mode colours default to black
+//! as in OpenRGB; the driver sends whatever colour the settings carry and
+//! does not rely on that default.
+//!
+//! Effect packets (`SetLEDEffect`) carry the type at byte 11, brightness
+//! at 12, the colour (mode colour, or black) as B G R at 14-16, the
+//! periods (u16) at 22-29 and the parameters at 30-33, computed from the
+//! speed as OpenRGB does. A zone mode (`DeviceUpdateZoneLEDs()`) sends the
+//! same for one zone; an ARGB zone in Direct gets its `CC 32` bit set and
+//! its colour packets without `CC 28`, like OpenRGB. Zone modes are
+//! refused while an entire-device mode runs.
+//!
 //! Never sent: `CC 33` (calibration write, followed by a flash save in
 //! OpenRGB), `CC 47 01` and `CC 47` outside the Gen2 scan (persistent
-//! lighting), `CC 5E` (save to flash) and the hardware effect modes.
+//! lighting) and `CC 5E` (save to flash): OpenRGB's `DeviceSaveMode()` and
+//! its "persist lighting on exit" setting are not ported.
 //!
-//! Not ported: the calibration override setting and the effect modes.
+//! Not ported: the calibration override setting.
 
 mod layouts;
 
@@ -101,6 +155,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "gigabyte_fusion2_usb";
@@ -127,8 +182,46 @@ const PACKET_SIZE: usize = 64;
 
 /// LEDs per ARGB packet (`PktRGB::leds[19]`).
 const LEDS_PER_PACKET: usize = 19;
-const EFFECT_STATIC: u8 = 1;
 const BRIGHTNESS_MAX: u8 = 255;
+
+/// `EffectType`: the effect numbers of `SetLEDEffect`.
+const EFFECT_STATIC: u8 = 1;
+const EFFECT_PULSE: u8 = 2;
+const EFFECT_BLINKING: u8 = 3;
+const EFFECT_COLORCYCLE: u8 = 4;
+const EFFECT_WAVE: u8 = 6;
+const EFFECT_RANDOM: u8 = 8;
+const EFFECT_WAVE1: u8 = 9;
+const EFFECT_WAVE2: u8 = 10;
+const EFFECT_WAVE3: u8 = 11;
+const EFFECT_WAVE4: u8 = 12;
+const EFFECT_DFLASH: u8 = 15;
+
+/// The value of OpenRGB's "Direct" mode.
+const MODE_DIRECT: u32 = 0xFFFF;
+/// `RGBFUSION2_SPEED_MIN` (slowest), `_MAX` (fastest) and `_MID`.
+const SPEED_SLOWEST: u32 = 9;
+const SPEED_FASTEST: u32 = 0;
+const SPEED_NORMAL: u32 = 4;
+/// `RGBFUSION2_BRIGHTNESS_MIN` / `_MAX`.
+const MODE_BRIGHTNESS_MIN: u32 = 0;
+const MODE_BRIGHTNESS_MAX: u32 = 255;
+/// OpenRGB caps Breathing at 100 "due to controller quirks".
+const BREATHING_BRIGHTNESS_MAX: u32 = 100;
+
+/// `GB_EFF_*`: the effect bits of a layout id (`GB_EFF_CORE_MASK`).
+const GB_EFF_BREATH: u32 = 0x001;
+const GB_EFF_CYCLE: u32 = 0x004;
+const GB_EFF_FLASH: u32 = 0x008;
+const GB_EFF_RANDOM: u32 = 0x010;
+const GB_EFF_WAVE: u32 = 0x020;
+const GB_EFF_DFLASH: u32 = 0x040;
+const GB_EFF_WAVE1: u32 = 0x080;
+const GB_EFF_WAVE2: u32 = 0x100;
+const GB_EFF_CORE_MASK: u32 = 0x1FF;
+
+/// The effect slot entire-device modes run in.
+const ENTIRE_DEVICE_SLOT: u8 = 2;
 
 const CMD_APPLY: u8 = 0x28;
 const CMD_BEAT: u8 = 0x31;
@@ -476,30 +569,220 @@ fn cc_packet(a: u8, b: u8, c: u8) -> [u8; PACKET_SIZE] {
     packet
 }
 
-/// `PktEffect::Init` + `SetLEDEffect(led, EFFECT_STATIC, 0, 255, false,
-/// color)`. Returns the packet and its zone bit for the apply mask.
-fn static_effect_packet(led: u8, pid: u16, color: Rgb) -> ([u8; PACKET_SIZE], u32) {
-    let (header, zone0) = if pid == PID_GC_USB {
-        (0x20, 0xFF)
-    } else if led < 8 {
-        (0x20 + led, 1u32 << led)
-    } else if led < 11 {
-        (0x90 + (led - 8), 1u32 << led)
-    } else {
-        (0, 0)
+/// The arguments of OpenRGB `SetLEDEffect(led, mode, speed, brightness,
+/// random, color)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effect {
+    kind: u8,
+    speed: u32,
+    brightness: u8,
+    random: bool,
+    color: Rgb,
+}
+
+impl Effect {
+    /// `EFFECT_STATIC` without timing, as Direct and the resets use it.
+    fn fixed(color: Rgb, brightness: u8) -> Effect {
+        Effect {
+            kind: EFFECT_STATIC,
+            speed: 0,
+            brightness,
+            random: false,
+            color,
+        }
+    }
+
+    /// What OpenRGB passes for an effect mode: the mode's value, speed
+    /// and brightness, random when that colour mode is chosen, and the
+    /// first mode colour for mode-specific colours, black otherwise.
+    fn from_mode(mode: &ModeInfo, settings: &ModeSettings) -> Effect {
+        let color = match settings.color_mode {
+            ColorMode::ModeSpecific => settings.colors.first().copied().unwrap_or(Rgb::BLACK),
+            _ => Rgb::BLACK,
+        };
+
+        Effect {
+            kind: mode.value as u8,
+            speed: settings.speed,
+            brightness: settings.brightness.min(255) as u8,
+            random: settings.color_mode == ColorMode::Random,
+            color,
+        }
+    }
+}
+
+/// `PktEffect::Init` + `SetLEDEffect(led, ...)`; `led` `None` is OpenRGB's
+/// -1 (every slot), which the GC-USB card always uses. Returns the packet
+/// and its zone bits for the apply mask.
+fn effect_packet(led: Option<u8>, pid: u16, effect: &Effect) -> ([u8; PACKET_SIZE], u32) {
+    let led = if pid == PID_GC_USB { None } else { led };
+    let (header, zone0) = match led {
+        None if pid == PID_IT5711 => (0x20, 0x07FF),
+        None => (0x20, 0xFF),
+        Some(led) if led < 8 => (0x20 + led, 1u32 << led),
+        Some(led) if led < 11 => (0x90 + (led - 8), 1u32 << led),
+        Some(_) => (0, 0),
     };
+
+    let mut periods = [0u16; 4];
+    let mut params = [u8::from(effect.random) * 7, 0, 0, 0];
+    let mut kind = effect.kind;
+    // C arithmetic on `unsigned int`, stored in uint16_t fields
+    let speed = effect.speed;
+
+    match effect.kind {
+        EFFECT_PULSE => {
+            let period = if speed <= 6 {
+                400 + speed * 100
+            } else {
+                1000 + (speed - 6) * 200
+            } as u16;
+            periods[..3].copy_from_slice(&[period, period, 200]);
+        }
+        EFFECT_BLINKING | EFFECT_DFLASH => {
+            if effect.kind == EFFECT_DFLASH {
+                kind = EFFECT_BLINKING;
+                params[1] = 1;
+                params[2] = 2;
+            }
+            periods[..3].copy_from_slice(&[100, 100, (speed * 200 + 700) as u16]);
+        }
+        EFFECT_COLORCYCLE => {
+            let extra = if speed > 8 { 1300 * (speed - 8) } else { 0 };
+            let period = (speed * 100 + 300 + extra) as u16;
+            periods[..2].copy_from_slice(&[period, period.wrapping_sub(200)]);
+            params[0] = 7;
+        }
+        EFFECT_WAVE => {
+            let step = speed + 1;
+            periods[0] = ((step * step + step + 10) * 5 / 2) as u16;
+            params[0] = 7;
+            params[1] = 1;
+        }
+        EFFECT_RANDOM => {
+            periods[0] = 100;
+            params[0] = 1;
+            params[1] = 5;
+        }
+        EFFECT_WAVE1 => periods = [1200, 100, 360, 1200],
+        EFFECT_WAVE2 | EFFECT_WAVE4 => {
+            periods[0] = 200;
+            params[0] = 7;
+        }
+        EFFECT_WAVE3 => periods = [840, 20, 200, 840],
+        _ => {}
+    }
 
     let mut packet = [0u8; PACKET_SIZE];
     packet[0] = REPORT_ID;
     packet[1] = header;
     packet[2..6].copy_from_slice(&zone0.to_le_bytes());
-    packet[11] = EFFECT_STATIC;
-    packet[12] = BRIGHTNESS_MAX;
+    packet[11] = kind;
+    packet[12] = effect.brightness;
     // color0 = RGBToBGRColor(color), a little-endian 0x00RRGGBB
-    packet[14] = color.b;
-    packet[15] = color.g;
-    packet[16] = color.r;
+    packet[14] = effect.color.b;
+    packet[15] = effect.color.g;
+    packet[16] = effect.color.r;
+    for (i, period) in periods.iter().enumerate() {
+        packet[22 + 2 * i..24 + 2 * i].copy_from_slice(&period.to_le_bytes());
+    }
+    packet[30..34].copy_from_slice(&params);
     (packet, zone0)
+}
+
+/// OpenRGB's mode list in constructor order, culled by the effect bits of
+/// the layout id like `Init_Controller()`.
+fn device_modes(layout_id: u32) -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let brightness =
+        |mode: ModeInfo| mode.with_brightness(MODE_BRIGHTNESS_MIN, MODE_BRIGHTNESS_MAX, 255);
+    let one_color = |mode: ModeInfo| mode.with_mode_colors(1, 1, &[Rgb::BLACK]);
+    let entire = |mode: ModeInfo| mode.with_flags(ModeFlags::REQUIRES_ENTIRE_DEVICE);
+
+    let all = [
+        (
+            0,
+            brightness(ModeInfo::new("Direct", MODE_DIRECT)).with_per_led_colors(),
+        ),
+        (
+            0,
+            one_color(brightness(ModeInfo::new("Static", EFFECT_STATIC.into()))),
+        ),
+        (
+            GB_EFF_BREATH,
+            one_color(speed(
+                ModeInfo::new("Breathing", EFFECT_PULSE.into()).with_brightness(
+                    MODE_BRIGHTNESS_MIN,
+                    BREATHING_BRIGHTNESS_MAX,
+                    BREATHING_BRIGHTNESS_MAX,
+                ),
+            ))
+            .with_random_colors(),
+        ),
+        (
+            GB_EFF_FLASH,
+            one_color(speed(brightness(ModeInfo::new(
+                "Flashing",
+                EFFECT_BLINKING.into(),
+            ))))
+            .with_random_colors(),
+        ),
+        (
+            GB_EFF_CYCLE,
+            speed(brightness(ModeInfo::new(
+                "Color Cycle",
+                EFFECT_COLORCYCLE.into(),
+            ))),
+        ),
+        (
+            GB_EFF_DFLASH,
+            one_color(speed(brightness(ModeInfo::new(
+                "Double Flash",
+                EFFECT_DFLASH.into(),
+            ))))
+            .with_random_colors(),
+        ),
+        (
+            GB_EFF_WAVE,
+            entire(speed(brightness(ModeInfo::new("Wave", EFFECT_WAVE.into())))),
+        ),
+        (
+            GB_EFF_RANDOM,
+            brightness(ModeInfo::new("Random", EFFECT_RANDOM.into())),
+        ),
+        (
+            GB_EFF_WAVE1,
+            entire(brightness(ModeInfo::new("Wave 1", EFFECT_WAVE1.into()))),
+        ),
+        (
+            GB_EFF_WAVE2,
+            entire(brightness(ModeInfo::new("Wave 2", EFFECT_WAVE2.into()))),
+        ),
+        // OpenRGB maps Wave 3 to GB_EFF_WAVE1 and Wave 4 to GB_EFF_WAVE2
+        (
+            GB_EFF_WAVE1,
+            entire(brightness(ModeInfo::new("Wave 3", EFFECT_WAVE3.into()))),
+        ),
+        (
+            GB_EFF_WAVE2,
+            entire(brightness(ModeInfo::new("Wave 4", EFFECT_WAVE4.into()))),
+        ),
+    ];
+    let effects = layout_id & GB_EFF_CORE_MASK;
+
+    all.into_iter()
+        .filter(|(bit, _)| *bit == 0 || effects & bit != 0)
+        .map(|(_, mode)| mode)
+        .collect()
+}
+
+/// OpenRGB `zones[i].modes`: the device modes without the entire-device
+/// ones, the same for every zone.
+fn zone_mode_list(layout_id: u32) -> Vec<ModeInfo> {
+    device_modes(layout_id)
+        .into_iter()
+        .filter(|mode| !mode.requires_entire_device())
+        .collect()
 }
 
 /// `SetStripColors(hdr, colors, n)`: the per-LED packets of one ARGB
@@ -591,6 +874,12 @@ struct Controller<T: Transport> {
     /// Last `CC 32` mask; `None` = never sent (OpenRGB -1).
     effect_disabled: Option<u8>,
     initialized: bool,
+    /// An entire-device mode runs (or may run, after a failed write) in
+    /// slot 2 (OpenRGB `entire_device_effect_active`). Only this process's
+    /// own modes need it: one left running by an earlier process is cleared
+    /// by the `ResetController()` of [`Controller::initialize`] (`CC 22 00
+    /// 00` and the apply `CC 28 FF ..`) before this process's first write.
+    entire_device_effect: bool,
 }
 
 impl<T: Transport> Controller<T> {
@@ -603,6 +892,7 @@ impl<T: Transport> Controller<T> {
             report,
             effect_disabled: None,
             initialized: false,
+            entire_device_effect: false,
         }
     }
 
@@ -705,11 +995,18 @@ impl<T: Transport> Controller<T> {
 
     /// `SetStripBuiltinEffectState(hdr, false)`; `None` = every output.
     fn disable_builtin_effect(&mut self, slot: Option<usize>) -> io::Result<()> {
+        self.set_builtin_effect(slot, false)
+    }
+
+    /// `SetStripBuiltinEffectState(hdr, enable)`: `CC 32` with the mask of
+    /// outputs whose built-in effects are off, only when it changes.
+    fn set_builtin_effect(&mut self, slot: Option<usize>, enable: bool) -> io::Result<()> {
         let bits = match slot {
             Some(slot) => ARGB_EFFECT_BITS[slot],
             None => all_argb_effect_bits(self.pid),
         };
-        let mask = self.effect_disabled.unwrap_or(0) | bits;
+        let base = self.effect_disabled.unwrap_or(0);
+        let mask = if enable { base & !bits } else { base | bits };
 
         if self.effect_disabled == Some(mask) {
             return Ok(());
@@ -721,21 +1018,77 @@ impl<T: Transport> Controller<T> {
         result
     }
 
-    /// OpenRGB `SetupZones()` hardware part followed by
-    /// `DeviceUpdateLEDs()` in Direct mode.
-    fn show(&mut self, zones: &[ZoneDef], sizes: &[usize], colors: &[Rgb]) -> io::Result<()> {
+    /// `SetLEDEffect(led, ...)`: sends the effect packet and adds its zone
+    /// bits to `mask` (replaces it for `led` -1, as OpenRGB does).
+    fn send_effect(&mut self, led: Option<u8>, effect: &Effect, mask: &mut u32) -> io::Result<()> {
+        let (packet, zone0) = effect_packet(led, self.pid, effect);
+
+        if led.is_none() || self.pid == PID_GC_USB {
+            *mask = zone0;
+        } else {
+            *mask |= zone0;
+        }
+
+        self.transport.send_feature(&packet)
+    }
+
+    /// `ApplyEffect()`: `CC 28` with the collected zone mask.
+    fn apply_effect(&mut self, mask: u32) -> io::Result<()> {
+        self.transport.send_feature(&apply_packet(mask))
+    }
+
+    /// The controller set-up OpenRGB's constructor and `SetupZones()` do
+    /// before any mode: steps 1-4 once, the length classes (only when they
+    /// change) and, if never sent, built-in effects off on every output.
+    fn prepare(&mut self, zones: &[ZoneDef], sizes: &[usize]) -> io::Result<()> {
         if !self.initialized {
             self.initialize();
         }
 
-        let mut counts = [0usize; 6];
-        for (zone, &size) in zones.iter().zip(sizes) {
-            if !zone.is_single() {
-                counts[argb_slot(zone.idx)] = size;
-            }
+        self.set_led_count(header_counts(zones, sizes))?;
+
+        if self.effect_disabled.is_none() {
+            self.disable_builtin_effect(None)?;
         }
-        self.set_led_count(counts)?;
+
+        Ok(())
+    }
+
+    /// The start of `DeviceUpdateLEDs()` outside entire-device modes: slot
+    /// 2 back to static black after an entire-device mode.
+    fn end_entire_device_effect(&mut self) -> io::Result<()> {
+        if !self.entire_device_effect {
+            return Ok(());
+        }
+
+        let mut mask = 0;
+        self.send_effect(
+            Some(ENTIRE_DEVICE_SLOT),
+            &Effect::fixed(Rgb::BLACK, BRIGHTNESS_MAX),
+            &mut mask,
+        )?;
+        self.apply_effect(mask)?;
+        self.entire_device_effect = false;
+        Ok(())
+    }
+
+    /// OpenRGB `SetupZones()` hardware part followed by
+    /// `DeviceUpdateLEDs()` in Direct mode; `brightness` is Direct's
+    /// (255 for `set_colors`).
+    fn show(
+        &mut self,
+        zones: &[ZoneDef],
+        sizes: &[usize],
+        colors: &[Rgb],
+        brightness: u8,
+    ) -> io::Result<()> {
+        if !self.initialized {
+            self.initialize();
+        }
+
+        self.set_led_count(header_counts(zones, sizes))?;
         self.disable_builtin_effect(None)?;
+        self.end_entire_device_effect()?;
 
         let mut zone_mask = 0u32;
         let mut offset = 0usize;
@@ -746,13 +1099,8 @@ impl<T: Transport> Controller<T> {
 
             if zone.is_single() {
                 for &color in zone_colors {
-                    let (packet, bit) = static_effect_packet(zone.idx, self.pid, color);
-                    if self.pid == PID_GC_USB {
-                        zone_mask = bit;
-                    } else {
-                        zone_mask |= bit;
-                    }
-                    self.transport.send_feature(&packet)?;
+                    let effect = Effect::fixed(color, brightness);
+                    self.send_effect(Some(zone.idx), &effect, &mut zone_mask)?;
                 }
             } else if size > 0 {
                 let slot = argb_slot(zone.idx);
@@ -763,15 +1111,141 @@ impl<T: Transport> Controller<T> {
             }
         }
 
-        self.transport.send_feature(&apply_packet(zone_mask))
+        self.apply_effect(zone_mask)
     }
+
+    /// `DeviceUpdateLEDs()` for an entire-device mode (Wave, Wave 1-4).
+    fn show_entire_device_mode(
+        &mut self,
+        zones: &[ZoneDef],
+        sizes: &[usize],
+        effect: &Effect,
+    ) -> io::Result<()> {
+        self.prepare(zones, sizes)?;
+        self.set_builtin_effect(None, true)?;
+
+        let mut mask = 0;
+        self.send_effect(None, &Effect::fixed(Rgb::BLACK, BRIGHTNESS_MAX), &mut mask)?;
+        self.apply_effect(mask)?;
+        // Recorded before the effect is sent, as OpenRGB (which ignores
+        // write errors) always records it: should a write below fail, the
+        // next colours still take slot 2 back to static black.
+        self.entire_device_effect = true;
+        let mut mask = 0;
+        self.send_effect(Some(ENTIRE_DEVICE_SLOT), effect, &mut mask)?;
+        self.apply_effect(mask)
+    }
+
+    /// `DeviceUpdateLEDs()` for an effect mode on every zone.
+    fn show_mode(&mut self, zones: &[ZoneDef], sizes: &[usize], effect: &Effect) -> io::Result<()> {
+        self.prepare(zones, sizes)?;
+        self.end_entire_device_effect()?;
+
+        let mut mask = 0u32;
+
+        for (zone, &size) in zones.iter().zip(sizes) {
+            if zone.is_single() {
+                for _ in 0..size {
+                    self.send_effect(Some(zone.idx), effect, &mut mask)?;
+                }
+            } else if size > 0 {
+                self.set_builtin_effect(Some(argb_slot(zone.idx)), true)?;
+                self.send_effect(Some(zone.idx), effect, &mut mask)?;
+            }
+        }
+
+        self.apply_effect(mask)
+    }
+
+    /// `DeviceUpdateZoneLEDs(zone)`: `effect` on zone `index`, or the
+    /// zone's own colours (`colors`) with Direct's `brightness` when
+    /// `effect` is `None`.
+    fn show_zone_mode(
+        &mut self,
+        zones: &[ZoneDef],
+        sizes: &[usize],
+        index: usize,
+        effect: Option<&Effect>,
+        colors: &[Rgb],
+        brightness: u8,
+    ) -> io::Result<()> {
+        self.prepare(zones, sizes)?;
+
+        let zone = zones[index];
+        let size = sizes[index];
+        let mut mask = 0u32;
+
+        if zone.is_single() {
+            for led in 0..size {
+                let direct =
+                    Effect::fixed(colors.get(led).copied().unwrap_or(Rgb::BLACK), brightness);
+                self.send_effect(Some(zone.idx), effect.unwrap_or(&direct), &mut mask)?;
+            }
+            return self.apply_effect(mask);
+        }
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        let slot = argb_slot(zone.idx);
+
+        match effect {
+            None => {
+                self.disable_builtin_effect(Some(slot))?;
+                for packet in strip_packets(slot, &colors[..size], self.calibration[slot]) {
+                    self.transport.send_feature(&packet)?;
+                }
+                Ok(())
+            }
+            Some(effect) => {
+                self.set_builtin_effect(Some(slot), true)?;
+                self.send_effect(Some(zone.idx), effect, &mut mask)?;
+                self.apply_effect(mask)
+            }
+        }
+    }
+}
+
+/// The LED count of each of the six ARGB outputs (`SetupZones()` d1-d6).
+fn header_counts(zones: &[ZoneDef], sizes: &[usize]) -> [usize; 6] {
+    let mut counts = [0usize; 6];
+    for (zone, &size) in zones.iter().zip(sizes) {
+        if !zone.is_single() {
+            counts[argb_slot(zone.idx)] = size;
+        }
+    }
+    counts
 }
 
 /// A detected RGB Fusion 2 USB controller.
 struct Fusion2Device<T: Transport> {
     info: DeviceInfo,
     zones: Vec<ZoneDef>,
+    /// The board layout id; its low bits say which effects exist.
+    layout_id: u32,
     controller: Controller<T>,
+}
+
+impl<T: Transport> Fusion2Device<T> {
+    fn zone_sizes(&self) -> Vec<usize> {
+        self.info.zones.iter().map(|zone| zone.led_count).collect()
+    }
+
+    fn check_color_count(&self, colors: &[Rgb], expected: usize) -> Result<(), Error> {
+        if colors.len() != expected {
+            return Err(Error::config(format!(
+                "{}: expected {expected} colours, got {}",
+                self.info.name,
+                colors.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn write_error(&self, what: &str, err: io::Error) -> Error {
+        Error::io(format!("{what} of {}", self.info.name), err)
+    }
 }
 
 impl<T: Transport + Send> Device for Fusion2Device<T> {
@@ -792,8 +1266,103 @@ impl<T: Transport + Send> Device for Fusion2Device<T> {
 
         let sizes: Vec<usize> = self.info.zones.iter().map(|zone| zone.led_count).collect();
         self.controller
-            .show(&self.zones, &sizes, colors)
+            .show(&self.zones, &sizes, colors, BRIGHTNESS_MAX)
             .map_err(|err| Error::io(format!("writing the colours of {}", self.info.name), err))
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        device_modes(self.layout_id)
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(mode) = self.modes().into_iter().nth(index) else {
+            return Err(Error::NotFound(format!(
+                "{}: no mode {index}",
+                self.info.name
+            )));
+        };
+        let sizes = self.zone_sizes();
+
+        let result = if mode.value == MODE_DIRECT {
+            self.check_color_count(colors, self.info.led_count())?;
+            let brightness = settings.brightness.min(255) as u8;
+            self.controller
+                .show(&self.zones, &sizes, colors, brightness)
+        } else if mode.requires_entire_device() {
+            let effect = Effect::from_mode(&mode, settings);
+            self.controller
+                .show_entire_device_mode(&self.zones, &sizes, &effect)
+        } else {
+            let effect = Effect::from_mode(&mode, settings);
+            self.controller.show_mode(&self.zones, &sizes, &effect)
+        };
+
+        result.map_err(|err| self.write_error(&format!("setting mode {}", mode.name), err))
+    }
+
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> {
+        if zone < self.zones.len() {
+            zone_mode_list(self.layout_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn set_zone_mode(
+        &mut self,
+        zone: usize,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let Some(info) = self.info.zones.get(zone) else {
+            return Err(Error::NotFound(format!(
+                "{}: no zone {zone}",
+                self.info.name
+            )));
+        };
+        let zone_name = info.name.clone();
+        let zone_leds = info.led_count;
+        let Some(mode) = self.zone_modes(zone).into_iter().nth(index) else {
+            return Err(Error::NotFound(format!(
+                "{}: zone {zone_name} has no mode {index}",
+                self.info.name
+            )));
+        };
+
+        // OpenRGB redraws the entire-device mode instead
+        if self.controller.entire_device_effect {
+            return Err(Error::unsupported(format!(
+                "{}: zone modes do not apply while a mode runs on the entire device",
+                self.info.name
+            )));
+        }
+
+        let sizes = self.zone_sizes();
+        let brightness = settings.brightness.min(255) as u8;
+        let effect = (mode.value != MODE_DIRECT).then(|| Effect::from_mode(&mode, settings));
+
+        if effect.is_none() {
+            self.check_color_count(colors, zone_leds)?;
+        }
+
+        self.controller
+            .show_zone_mode(
+                &self.zones,
+                &sizes,
+                zone,
+                effect.as_ref(),
+                colors,
+                brightness,
+            )
+            .map_err(|err| {
+                self.write_error(&format!("setting mode {} on {zone_name}", mode.name), err)
+            })
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -963,6 +1532,7 @@ impl Fusion2UsbDriver {
         Some(Box::new(Fusion2Device {
             info: device_info,
             zones,
+            layout_id: layout.layout_id,
             controller: Controller::new(hid, info.product_id, report),
         }))
     }
@@ -1060,7 +1630,14 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use crate::openrgb::{OpenRgbMode, OpenRgbZone};
+
+    /// `SetLEDEffect(led, EFFECT_STATIC, 0, 255, false, color)`, the packet
+    /// of a fixed zone in `set_colors`.
+    fn static_effect_packet(led: u8, pid: u16, color: Rgb) -> ([u8; PACKET_SIZE], u32) {
+        effect_packet(Some(led), pid, &Effect::fixed(color, BRIGHTNESS_MAX))
+    }
 
     /// Records every feature report and answers queries with canned data.
     #[derive(Default)]
@@ -1304,7 +1881,7 @@ mod tests {
 
     fn x870_device(transport: MockTransport) -> Fusion2Device<MockTransport> {
         let report = Report::parse(&x870_report_bytes(), PACKET_SIZE).unwrap();
-        let (_, zones) = resolve_layout("X870 AORUS ELITE WIFI7", PID_IT5711, 0, 5, 19);
+        let (layout, zones) = resolve_layout("X870 AORUS ELITE WIFI7", PID_IT5711, 0, 5, 19);
 
         Fusion2Device {
             info: DeviceInfo {
@@ -1317,6 +1894,7 @@ mod tests {
                 zones: zones.iter().map(zone_info).collect(),
             },
             zones,
+            layout_id: layout.layout_id,
             controller: Controller::new(transport, PID_IT5711, report),
         }
     }
@@ -1585,5 +2163,793 @@ mod tests {
         );
         controller.vendor = "ASUS".to_string();
         assert!(Fusion2UsbDriver.import_openrgb(&controller).is_none());
+    }
+
+    fn mode_names(modes: &[ModeInfo]) -> Vec<&str> {
+        modes.iter().map(|mode| mode.name.as_str()).collect()
+    }
+
+    fn mode_index(device: &Fusion2Device<MockTransport>, name: &str) -> usize {
+        find_mode(&device.modes(), name).unwrap()
+    }
+
+    #[test]
+    fn mode_lists_are_consistent_for_every_layout() {
+        let mut masks: Vec<u32> = board_layouts()
+            .iter()
+            .map(|layout| layout.layout_id & GB_EFF_CORE_MASK)
+            .collect();
+        masks.sort_unstable();
+        masks.dedup();
+        assert_eq!(masks, [0x4D, 0x5F, 0x7F, 0xFF, 0x15F, 0x1DF]);
+
+        for layout in board_layouts() {
+            let modes = device_modes(layout.layout_id);
+            assert!(check_modes(&modes).is_empty(), "{}", layout.name);
+            let zone_modes = zone_mode_list(layout.layout_id);
+            assert!(check_modes(&zone_modes).is_empty(), "{}", layout.name);
+            assert!(zone_modes.iter().all(|mode| !mode.requires_entire_device()));
+            assert!(modes.iter().all(|mode| !mode.saves_automatically()));
+        }
+
+        // Every mode OpenRGB knows, in constructor order
+        assert_eq!(
+            mode_names(&device_modes(0x1FF)),
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Color Cycle",
+                "Double Flash",
+                "Wave",
+                "Random",
+                "Wave 1",
+                "Wave 2",
+                "Wave 3",
+                "Wave 4"
+            ]
+        );
+        assert!(check_modes(&device_modes(0x1FF)).is_empty());
+        assert!(check_modes(&zone_mode_list(0x1FF)).is_empty());
+        // Generic layouts (0x5F): no waves
+        assert_eq!(
+            mode_names(&device_modes(0x0000_005F)),
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Color Cycle",
+                "Double Flash",
+                "Random"
+            ]
+        );
+        assert_eq!(
+            mode_names(&device_modes(0x0000_004D)),
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Color Cycle",
+                "Double Flash"
+            ]
+        );
+    }
+
+    #[test]
+    fn x870_modes_like_openrgb() {
+        let device = x870_device(MockTransport::default());
+        let modes = device.modes();
+
+        // Layout 0x014001DF: everything but Wave (GB_EFF_WAVE)
+        assert_eq!(
+            mode_names(&modes),
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Color Cycle",
+                "Double Flash",
+                "Random",
+                "Wave 1",
+                "Wave 2",
+                "Wave 3",
+                "Wave 4"
+            ]
+        );
+        assert!(check_modes(&modes).is_empty());
+
+        let direct = &modes[0];
+        assert_eq!(direct.value, 0xFFFF);
+        assert_eq!(
+            direct.flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::PER_LED_COLOR
+        );
+        assert_eq!((direct.brightness_min, direct.brightness_max), (0, 255));
+        assert_eq!(direct.defaults.brightness, 255);
+        assert_eq!(direct.defaults.color_mode, ColorMode::PerLed);
+
+        let breathing = &modes[2];
+        assert_eq!(breathing.value, 2);
+        assert_eq!(
+            breathing.flags,
+            ModeFlags::BRIGHTNESS
+                | ModeFlags::SPEED
+                | ModeFlags::MODE_SPECIFIC_COLOR
+                | ModeFlags::RANDOM_COLOR
+        );
+        assert_eq!(
+            (breathing.brightness_max, breathing.defaults.brightness),
+            (100, 100)
+        );
+        assert_eq!((breathing.speed_min, breathing.speed_max), (9, 0));
+        assert_eq!(breathing.defaults.speed, 4);
+        assert_eq!((breathing.colors_min, breathing.colors_max), (1, 1));
+        assert_eq!(breathing.defaults.colors, [Rgb::BLACK]);
+        assert_eq!(breathing.defaults.color_mode, ColorMode::ModeSpecific);
+
+        let cycle = &modes[4];
+        assert_eq!(cycle.flags, ModeFlags::BRIGHTNESS | ModeFlags::SPEED);
+        assert_eq!(cycle.defaults.color_mode, ColorMode::None);
+        assert_eq!(modes[6].flags, ModeFlags::BRIGHTNESS);
+        assert_eq!(
+            modes[7].flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::REQUIRES_ENTIRE_DEVICE
+        );
+        assert_eq!(
+            device_modes(0x1FF)[6].flags,
+            ModeFlags::BRIGHTNESS | ModeFlags::SPEED | ModeFlags::REQUIRES_ENTIRE_DEVICE
+        );
+
+        // Zone modes: the device modes without the waves, on every zone
+        for zone in 0..device.zones.len() {
+            let zone_modes = device.zone_modes(zone);
+            assert_eq!(
+                mode_names(&zone_modes),
+                [
+                    "Direct",
+                    "Static",
+                    "Breathing",
+                    "Flashing",
+                    "Color Cycle",
+                    "Double Flash",
+                    "Random"
+                ]
+            );
+            assert!(check_modes(&zone_modes).is_empty());
+        }
+        assert!(device.zone_modes(device.zones.len()).is_empty());
+    }
+
+    /// `SetLEDEffect` bytes: header, zone0, type, brightness, colour,
+    /// periods and parameters.
+    fn effect_bytes(
+        header: u8,
+        zone0: u32,
+        kind: u8,
+        brightness: u8,
+        color: Rgb,
+        periods: [u16; 4],
+        params: [u8; 4],
+    ) -> [u8; PACKET_SIZE] {
+        let mut packet = [0u8; PACKET_SIZE];
+        packet[0] = 0xCC;
+        packet[1] = header;
+        packet[2..6].copy_from_slice(&zone0.to_le_bytes());
+        packet[11] = kind;
+        packet[12] = brightness;
+        packet[14..17].copy_from_slice(&[color.b, color.g, color.r]);
+        for (i, period) in periods.iter().enumerate() {
+            packet[22 + 2 * i..24 + 2 * i].copy_from_slice(&period.to_le_bytes());
+        }
+        packet[30..34].copy_from_slice(&params);
+        packet
+    }
+
+    fn effect(kind: u8, speed: u32, brightness: u8, random: bool, color: Rgb) -> Effect {
+        Effect {
+            kind,
+            speed,
+            brightness,
+            random,
+            color,
+        }
+    }
+
+    #[test]
+    fn effect_packets_like_set_led_effect() {
+        let red = Rgb::new(0xFF, 0x10, 0x01);
+        let packet = |led, e: Effect| effect_packet(led, PID_IT5711, &e).0;
+
+        // Breathing: 400 + speed * 100 up to speed 6, then 200 ms steps
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_PULSE, 3, 80, false, red)),
+            effect_bytes(0x22, 0x04, 2, 80, red, [700, 700, 200, 0], [0; 4])
+        );
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_PULSE, 9, 100, true, Rgb::BLACK)),
+            effect_bytes(
+                0x22,
+                0x04,
+                2,
+                100,
+                Rgb::BLACK,
+                [1600, 1600, 200, 0],
+                [7, 0, 0, 0]
+            )
+        );
+        // Flashing and Double Flash (sent as type 3 with two repeats)
+        assert_eq!(
+            packet(Some(9), effect(EFFECT_BLINKING, 4, 255, false, red)),
+            effect_bytes(0x91, 0x200, 3, 255, red, [100, 100, 1500, 0], [0; 4])
+        );
+        assert_eq!(
+            packet(Some(5), effect(EFFECT_DFLASH, 0, 255, true, Rgb::BLACK)),
+            effect_bytes(
+                0x25,
+                0x20,
+                3,
+                255,
+                Rgb::BLACK,
+                [100, 100, 700, 0],
+                [7, 1, 2, 0]
+            )
+        );
+        // Color Cycle jumps at speed 9
+        assert_eq!(
+            packet(
+                Some(0),
+                effect(EFFECT_COLORCYCLE, 9, 255, false, Rgb::BLACK)
+            ),
+            effect_bytes(
+                0x20,
+                0x01,
+                4,
+                255,
+                Rgb::BLACK,
+                [2500, 2300, 0, 0],
+                [7, 0, 0, 0]
+            )
+        );
+        assert_eq!(
+            packet(
+                Some(0),
+                effect(EFFECT_COLORCYCLE, 4, 255, false, Rgb::BLACK)
+            )[22..26],
+            [0xBC, 0x02, 0xF4, 0x01] // 700, 500
+        );
+        // Wave: 2.5(s+1)^2 + 2.5(s+1) + 25
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_WAVE, 4, 255, false, Rgb::BLACK)),
+            effect_bytes(0x22, 0x04, 6, 255, Rgb::BLACK, [100, 0, 0, 0], [7, 1, 0, 0])
+        );
+        assert_eq!(
+            packet(Some(4), effect(EFFECT_RANDOM, 0, 10, false, Rgb::BLACK)),
+            effect_bytes(0x24, 0x10, 8, 10, Rgb::BLACK, [100, 0, 0, 0], [1, 5, 0, 0])
+        );
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_WAVE1, 0, 255, false, Rgb::BLACK))[22..30],
+            [0xB0, 0x04, 100, 0, 0x68, 0x01, 0xB0, 0x04]
+        );
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_WAVE4, 0, 255, false, Rgb::BLACK)),
+            effect_bytes(
+                0x22,
+                0x04,
+                12,
+                255,
+                Rgb::BLACK,
+                [200, 0, 0, 0],
+                [7, 0, 0, 0]
+            )
+        );
+        assert_eq!(
+            packet(Some(2), effect(EFFECT_WAVE3, 0, 255, false, Rgb::BLACK))[22..30],
+            [0x48, 0x03, 20, 0, 200, 0, 0x48, 0x03]
+        );
+
+        // Every slot: 0x7FF on IT5711, 0xFF elsewhere; the GC-USB card
+        // always addresses every slot
+        let fixed = Effect::fixed(Rgb::BLACK, 255);
+        assert_eq!(effect_packet(None, PID_IT5711, &fixed).1, 0x07FF);
+        assert_eq!(effect_packet(None, 0x8297, &fixed).1, 0xFF);
+        let (gc, bits) = effect_packet(Some(5), PID_GC_USB, &fixed);
+        assert_eq!((gc[1], bits), (0x20, 0xFF));
+        assert_eq!(
+            static_effect_packet(4, PID_IT5711, red).0,
+            effect_bytes(0x24, 0x10, 1, 255, red, [0; 4], [0; 4])
+        );
+    }
+
+    /// Initialisation on the X870 without a calibration answer.
+    fn x870_init() -> Vec<[u8; PACKET_SIZE]> {
+        let mut expected = vec![cc(0x61, 0, 0), cc(0x48, 0, 0)];
+        expected.extend((0x20..=0x27).map(|reg| cc(reg, 0, 0)));
+        expected.extend((0x90..=0x92).map(|reg| cc(reg, 0, 0)));
+        expected.push(cc(0x28, 0xFF, 0x07));
+        expected.push(cc(0x31, 0, 0));
+        expected
+    }
+
+    #[test]
+    fn x870_effect_mode_sequence() {
+        let mut device = x870_device(MockTransport::default());
+        device.resize_zone(0, 10).unwrap();
+        device.resize_zone(1, 40).unwrap();
+        let blue = Rgb::new(0, 0, 0xFF);
+
+        // Static with its mode colour
+        let static_mode = &device.modes()[1];
+        let settings = static_mode.settings(&ModeChoice {
+            colors: Some(vec![blue]),
+            brightness: Some(200),
+            ..ModeChoice::new("Static")
+        });
+        device.set_mode(1, &settings, &[]).unwrap();
+
+        let mut expected = x870_init();
+        expected.push(led_count_packet([0, 1, 0, 0, 0, 0]));
+        expected.push(cc(0x32, 0x7B, 0)); // SetupZones: built-in effects off
+        expected.push(cc(0x32, 0x7A, 0)); // ARGB_V2_1 effects on
+        expected.push(effect_bytes(0x25, 0x20, 1, 200, blue, [0; 4], [0; 4]));
+        expected.push(cc(0x32, 0x78, 0)); // ARGB_V2_2 effects on
+        expected.push(effect_bytes(0x26, 0x40, 1, 200, blue, [0; 4], [0; 4]));
+        // ARGB_V2_3 has no LEDs; Chipset Accent and LED_C
+        expected.push(effect_bytes(0x22, 0x04, 1, 200, blue, [0; 4], [0; 4]));
+        expected.push(effect_bytes(0x24, 0x10, 1, 200, blue, [0; 4], [0; 4]));
+        expected.push(apply_packet(0x74));
+        assert_eq!(device.controller.transport.sent, expected);
+
+        // Breathing with random colours: no colour, parameter 7
+        device.controller.transport.sent.clear();
+        let index = mode_index(&device, "Breathing");
+        let mode = &device.modes()[index];
+        let settings = mode.settings(&ModeChoice {
+            speed: Some(0),
+            color_mode: Some(ColorMode::Random),
+            ..ModeChoice::new("Breathing")
+        });
+        device.set_mode(index, &settings, &[]).unwrap();
+        let breathe = |header, zone0| {
+            effect_bytes(
+                header,
+                zone0,
+                2,
+                100,
+                Rgb::BLACK,
+                [400, 400, 200, 0],
+                [7, 0, 0, 0],
+            )
+        };
+        assert_eq!(
+            device.controller.transport.sent,
+            [
+                breathe(0x25, 0x20),
+                breathe(0x26, 0x40),
+                breathe(0x22, 0x04),
+                breathe(0x24, 0x10),
+                apply_packet(0x74)
+            ]
+        );
+
+        // Never a save, persistent lighting or calibration write
+        assert!(!device
+            .controller
+            .transport
+            .sent
+            .iter()
+            .any(|packet| [0x33, 0x47, 0x5E].contains(&packet[1])));
+    }
+
+    #[test]
+    fn x870_entire_device_mode_and_back() {
+        let mut device = x870_device(MockTransport::default());
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        device.set_colors(&colors).unwrap();
+        device.controller.transport.sent.clear();
+
+        let index = mode_index(&device, "Wave 1");
+        let mode = &device.modes()[index];
+        let settings = mode.settings(&ModeChoice {
+            brightness: Some(128),
+            ..ModeChoice::new("Wave 1")
+        });
+        device.set_mode(index, &settings, &colors).unwrap();
+        assert_eq!(
+            device.controller.transport.sent,
+            [
+                cc(0x32, 0x00, 0), // built-in effects on everywhere
+                effect_bytes(0x20, 0x07FF, 1, 255, Rgb::BLACK, [0; 4], [0; 4]),
+                apply_packet(0x07FF),
+                effect_bytes(
+                    0x22,
+                    0x04,
+                    9,
+                    128,
+                    Rgb::BLACK,
+                    [1200, 100, 360, 1200],
+                    [0; 4]
+                ),
+                apply_packet(0x04),
+            ]
+        );
+        assert!(device.controller.entire_device_effect);
+
+        // Zone modes do not apply while the wave runs
+        device.controller.transport.sent.clear();
+        let static_settings = device.zone_modes(3)[1].settings(&ModeChoice::new("Static"));
+        assert!(device.set_zone_mode(3, 1, &static_settings, &[]).is_err());
+        assert!(device.controller.transport.sent.is_empty());
+
+        // Colours again: built-in effects off, slot 2 back to static
+        device.set_colors(&colors).unwrap();
+        assert_eq!(
+            device.controller.transport.sent,
+            [
+                cc(0x32, 0x7B, 0),
+                effect_bytes(0x22, 0x04, 1, 255, Rgb::BLACK, [0; 4], [0; 4]),
+                apply_packet(0x04),
+                static_effect_packet(2, PID_IT5711, colors[0]).0,
+                static_effect_packet(4, PID_IT5711, colors[1]).0,
+                apply_packet(0x14),
+            ]
+        );
+        assert!(!device.controller.entire_device_effect);
+    }
+
+    #[test]
+    fn direct_mode_is_set_colors_with_brightness() {
+        let colors = [Rgb::new(9, 8, 7), Rgb::new(6, 5, 4)];
+        let mut plain = x870_device(MockTransport::default());
+        plain.set_colors(&colors).unwrap();
+
+        let mut direct = x870_device(MockTransport::default());
+        let defaults = direct.modes()[0].defaults.clone();
+        direct.set_mode(0, &defaults, &colors).unwrap();
+        assert_eq!(
+            direct.controller.transport.sent,
+            plain.controller.transport.sent
+        );
+        assert!(direct.set_mode(0, &defaults, &colors[..1]).is_err());
+
+        direct.controller.transport.sent.clear();
+        let dim = ModeSettings {
+            brightness: 64,
+            ..defaults
+        };
+        direct.set_mode(0, &dim, &colors).unwrap();
+        let mut packet = static_effect_packet(2, PID_IT5711, colors[0]).0;
+        packet[12] = 64;
+        assert_eq!(direct.controller.transport.sent[0], packet);
+        assert!(direct.set_mode(11, &dim, &colors).is_err());
+    }
+
+    #[test]
+    fn x870_zone_modes() {
+        let mut device = x870_device(MockTransport::default());
+        device.resize_zone(0, 3).unwrap();
+        let green = Rgb::new(0, 0xFF, 0);
+
+        // Double Flash on ARGB_V2_1 with a mode colour
+        let index = 5;
+        let mode = &device.zone_modes(0)[index];
+        assert_eq!(mode.name, "Double Flash");
+        let settings = mode.settings(&ModeChoice {
+            speed: Some(9),
+            colors: Some(vec![green]),
+            ..ModeChoice::new("Double Flash")
+        });
+        device.set_zone_mode(0, index, &settings, &[]).unwrap();
+        let mut expected = x870_init();
+        expected.push(cc(0x32, 0x7B, 0));
+        expected.push(cc(0x32, 0x7A, 0));
+        expected.push(effect_bytes(
+            0x25,
+            0x20,
+            3,
+            255,
+            green,
+            [100, 100, 2500, 0],
+            [0, 1, 2, 0],
+        ));
+        expected.push(apply_packet(0x20));
+        assert_eq!(device.controller.transport.sent, expected);
+
+        // Color Cycle on the fixed LED_C
+        device.controller.transport.sent.clear();
+        let settings = device.zone_modes(4)[4].settings(&ModeChoice::new("Color Cycle"));
+        device.set_zone_mode(4, 4, &settings, &[]).unwrap();
+        assert_eq!(
+            device.controller.transport.sent,
+            [
+                effect_bytes(
+                    0x24,
+                    0x10,
+                    4,
+                    255,
+                    Rgb::BLACK,
+                    [700, 500, 0, 0],
+                    [7, 0, 0, 0]
+                ),
+                apply_packet(0x10)
+            ]
+        );
+
+        // Direct on ARGB_V2_1: effects off and colours, no apply (OpenRGB)
+        device.controller.transport.sent.clear();
+        let strip = [Rgb::new(1, 2, 3); 3];
+        let defaults = device.zone_modes(0)[0].defaults.clone();
+        assert!(device.set_zone_mode(0, 0, &defaults, &strip[..2]).is_err());
+        device.set_zone_mode(0, 0, &defaults, &strip).unwrap();
+        let mut expected = vec![cc(0x32, 0x7B, 0)];
+        expected.extend(strip_packets(0, &strip, 0x0000_0102));
+        assert_eq!(device.controller.transport.sent, expected);
+
+        // Direct on Chipset Accent: static with the zone colour
+        device.controller.transport.sent.clear();
+        device.set_zone_mode(3, 0, &defaults, &[green]).unwrap();
+        assert_eq!(
+            device.controller.transport.sent,
+            [
+                static_effect_packet(2, PID_IT5711, green).0,
+                apply_packet(0x04)
+            ]
+        );
+
+        // No such zone or mode
+        assert!(device.set_zone_mode(5, 0, &defaults, &[]).is_err());
+        assert!(device.set_zone_mode(0, 7, &defaults, &[]).is_err());
+    }
+
+    /// The X870 with 10 and 20 LEDs on ARGB_V2_1 and ARGB_V2_2 (length
+    /// class 0, so no `CC 34`), nothing on ARGB_V2_3, and its colours.
+    fn x870_with_strips() -> (Fusion2Device<MockTransport>, Vec<Rgb>) {
+        let mut device = x870_device(MockTransport::default());
+        device.resize_zone(0, 10).unwrap();
+        device.resize_zone(1, 20).unwrap();
+        let colors: Vec<Rgb> = (0..device.info().led_count() as u8)
+            .map(|n| Rgb::new(n, 0x40 + n, 0x80 + n))
+            .collect();
+        (device, colors)
+    }
+
+    /// What a fresh X870 sends for `colors` after steps 1-4.
+    fn x870_fresh_colors(colors: &[Rgb]) -> Vec<[u8; PACKET_SIZE]> {
+        let (mut fresh, _) = x870_with_strips();
+        fresh.set_colors(colors).unwrap();
+        let sent = &fresh.controller.transport.sent;
+        let init = x870_init();
+        assert_eq!(sent[..init.len()], init[..]);
+
+        let rest = sent[init.len()..].to_vec();
+        assert_eq!(rest[0], cc(0x32, 0x7B, 0));
+        assert_eq!(*rest.last().unwrap(), apply_packet(0x14));
+        rest
+    }
+
+    /// Settings for `mode` with `color_mode` and a non-black mode colour,
+    /// as the core seeds them from the configured colours.
+    fn seeded_settings(mode: &ModeInfo, color_mode: ColorMode) -> ModeSettings {
+        mode.settings(&ModeChoice {
+            color_mode: Some(color_mode),
+            colors: mode
+                .has_mode_colors()
+                .then(|| vec![Rgb::new(0x12, 0x34, 0x56)]),
+            ..ModeChoice::new(mode.name.clone())
+        })
+    }
+
+    #[test]
+    fn set_colors_after_mode_ends_every_device_effect() {
+        let (device, colors) = x870_with_strips();
+        let fresh = x870_fresh_colors(&colors);
+        let modes = device.modes();
+        assert_eq!(
+            mode_names(&modes),
+            [
+                "Direct",
+                "Static",
+                "Breathing",
+                "Flashing",
+                "Color Cycle",
+                "Double Flash",
+                "Random",
+                "Wave 1",
+                "Wave 2",
+                "Wave 3",
+                "Wave 4"
+            ]
+        );
+
+        for (index, mode) in modes.iter().enumerate().skip(1) {
+            for color_mode in mode.color_modes() {
+                let (mut device, colors) = x870_with_strips();
+                let settings = seeded_settings(mode, color_mode);
+                device.set_mode(index, &settings, &colors).unwrap();
+                assert_eq!(
+                    device.controller.entire_device_effect,
+                    mode.requires_entire_device()
+                );
+                device.controller.transport.sent.clear();
+
+                device.set_colors(&colors).unwrap();
+
+                // Built-in effects off again, slot 2 back to static black
+                // after Wave 1-4, then the same colours as a fresh device
+                let mut expected = vec![fresh[0]];
+                if mode.requires_entire_device() {
+                    expected.push(effect_bytes(0x22, 0x04, 1, 255, Rgb::BLACK, [0; 4], [0; 4]));
+                    expected.push(apply_packet(0x04));
+                }
+                expected.extend_from_slice(&fresh[1..]);
+                assert_eq!(
+                    device.controller.transport.sent, expected,
+                    "{} ({color_mode:?})",
+                    mode.name
+                );
+                assert!(!device.controller.entire_device_effect);
+                assert_eq!(device.controller.effect_disabled, Some(0x7B));
+            }
+        }
+    }
+
+    #[test]
+    fn set_colors_after_zone_mode_ends_every_zone_effect() {
+        let (device, colors) = x870_with_strips();
+        let fresh = x870_fresh_colors(&colors);
+
+        for zone in 0..device.zones.len() {
+            let argb_with_leds = !device.zones[zone].is_single() && device.zone_sizes()[zone] > 0;
+
+            for (index, mode) in device.zone_modes(zone).iter().enumerate().skip(1) {
+                for color_mode in mode.color_modes() {
+                    let (mut device, colors) = x870_with_strips();
+                    let settings = seeded_settings(mode, color_mode);
+                    device.set_zone_mode(zone, index, &settings, &[]).unwrap();
+                    device.controller.transport.sent.clear();
+
+                    device.set_colors(&colors).unwrap();
+
+                    // `CC 32` only when the zone mode turned the built-in
+                    // effects of an ARGB output on; the rest as on a fresh
+                    // device, every fixed slot overwritten with its colour
+                    let skip = usize::from(!argb_with_leds);
+                    assert_eq!(
+                        device.controller.transport.sent[..],
+                        fresh[skip..],
+                        "zone {zone}, {} ({color_mode:?})",
+                        mode.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_colors_after_zone_and_entire_device_modes_together() {
+        // Zone mode on ARGB_V2_2, then Wave 2 on the entire device, then
+        // colours: one CC 32, the slot 2 tear-down, the colours
+        let (mut device, colors) = x870_with_strips();
+        let fresh = x870_fresh_colors(&colors);
+        let flashing = mode_index(&device, "Flashing");
+        let settings = seeded_settings(&device.zone_modes(1)[flashing], ColorMode::ModeSpecific);
+        device.set_zone_mode(1, flashing, &settings, &[]).unwrap();
+        let wave = mode_index(&device, "Wave 2");
+        let defaults = device.modes()[wave].defaults.clone();
+        device.set_mode(wave, &defaults, &colors).unwrap();
+        device.controller.transport.sent.clear();
+
+        device.set_colors(&colors).unwrap();
+        let sent = &device.controller.transport.sent;
+        assert_eq!(sent[0], cc(0x32, 0x7B, 0));
+        assert_eq!(sent[2], apply_packet(0x04));
+        assert_eq!(sent[3..], fresh[1..]);
+    }
+
+    #[test]
+    fn fresh_instance_colors_after_mode_of_an_earlier_process() {
+        // An earlier process left Wave 1 in slot 2 and the built-in ARGB
+        // effects on, then exited
+        let (mut earlier, colors) = x870_with_strips();
+        let wave = mode_index(&earlier, "Wave 1");
+        let defaults = earlier.modes()[wave].defaults.clone();
+        earlier.set_mode(wave, &defaults, &colors).unwrap();
+        assert!(earlier.controller.entire_device_effect);
+        assert_eq!(earlier.controller.effect_disabled, Some(0));
+
+        // A new process knows nothing of it. Its first colours start with
+        // ResetController(): every slot cleared (slot 2 is CC 22 00 00) and
+        // applied with CC 28 FF 07, before CC 32 turns the built-in effects
+        // of every ARGB output off and the colours follow
+        let (mut device, colors) = x870_with_strips();
+        assert!(!device.controller.entire_device_effect);
+        device.set_colors(&colors).unwrap();
+        let sent = &device.controller.transport.sent;
+        let init = x870_init();
+        assert_eq!(sent[..init.len()], init[..]);
+        let position = |packet: [u8; PACKET_SIZE]| sent.iter().position(|sent| *sent == packet);
+        let reset = position(cc(0x22, 0, 0)).unwrap();
+        let apply = position(cc(0x28, 0xFF, 0x07)).unwrap();
+        let effects_off = position(cc(0x32, 0x7B, 0)).unwrap();
+        assert!(reset < apply && apply < effects_off);
+        assert_eq!(sent[init.len()..], x870_fresh_colors(&colors)[..]);
+
+        // The same for a zone mode or a mode as the new process's first write
+        for first in ["Breathing", "Wave 3"] {
+            let (mut device, colors) = x870_with_strips();
+            let index = mode_index(&device, first);
+            let defaults = device.modes()[index].defaults.clone();
+            device.set_mode(index, &defaults, &colors).unwrap();
+            assert_eq!(device.controller.transport.sent[..init.len()], init[..]);
+        }
+        let (mut device, _) = x870_with_strips();
+        let defaults = device.zone_modes(3)[2].defaults.clone();
+        device.set_zone_mode(3, 2, &defaults, &[]).unwrap();
+        assert_eq!(device.controller.transport.sent[..init.len()], init[..]);
+    }
+
+    #[test]
+    fn a_failed_entire_device_mode_is_still_torn_down() {
+        /// Fails every write after the first `fail_after`.
+        struct Flaky {
+            inner: MockTransport,
+            fail_after: usize,
+        }
+
+        impl Transport for Flaky {
+            fn send_feature(&mut self, packet: &[u8; PACKET_SIZE]) -> io::Result<()> {
+                if self.inner.sent.len() >= self.fail_after {
+                    return Err(io::Error::other("gone"));
+                }
+                self.inner.send_feature(packet)
+            }
+
+            fn get_feature(&mut self, buffer: &mut [u8; PACKET_SIZE]) -> io::Result<usize> {
+                self.inner.get_feature(buffer)
+            }
+
+            fn pause(&mut self, duration: Duration) {
+                self.inner.pause(duration);
+            }
+        }
+
+        let (template, colors) = x870_with_strips();
+        let mut device = Fusion2Device {
+            info: template.info.clone(),
+            zones: template.zones.clone(),
+            layout_id: template.layout_id,
+            controller: Controller::new(
+                Flaky {
+                    inner: MockTransport::default(),
+                    fail_after: usize::MAX,
+                },
+                PID_IT5711,
+                template.controller.report.clone(),
+            ),
+        };
+        device.set_colors(&colors).unwrap();
+        let wave = mode_index(&template, "Wave 4");
+        let defaults = device.modes()[wave].defaults.clone();
+
+        // The slot 2 effect goes out, its apply fails
+        let sent = device.controller.transport.inner.sent.len();
+        device.controller.transport.fail_after = sent + 4;
+        assert!(device.set_mode(wave, &defaults, &colors).is_err());
+        assert!(device.controller.entire_device_effect);
+
+        device.controller.transport.fail_after = usize::MAX;
+        device.controller.transport.inner.sent.clear();
+        device.set_colors(&colors).unwrap();
+        let sent = &device.controller.transport.inner.sent;
+        assert_eq!(sent[0], cc(0x32, 0x7B, 0));
+        assert_eq!(
+            sent[1],
+            effect_bytes(0x22, 0x04, 1, 255, Rgb::BLACK, [0; 4], [0; 4])
+        );
+        assert_eq!(sent[2], apply_packet(0x04));
+        assert!(!device.controller.entire_device_effect);
     }
 }

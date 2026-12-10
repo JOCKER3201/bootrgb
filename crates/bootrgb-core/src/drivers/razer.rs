@@ -62,6 +62,31 @@
 //! - The Orbweaver Chroma's unused hardware cell in row 4 is sent black;
 //!   OpenRGB sends uninitialised memory there.
 //!
+//! Lighting modes (`modes`/`set_mode`) are those of `RGBController_Razer`,
+//! `RGBController_RazerAddressable`, `RGBController_RazerKraken`,
+//! `RGBController_RazerKrakenV3`, `RGBController_RazerKrakenV4` and
+//! `RGBController_RazerHanbo`, sending what their `DeviceUpdateMode` sends,
+//! every effect with storage byte 0x00 ("no save") where the report has
+//! one. Breathing and Wave on the standard protocol follow OpenRGB's
+//! product id lists. Not ported:
+//! - Reactive, Starlight, Ripple and Fire (standard protocol) and Reactive
+//!   (addressable controller): OpenRGB offers them only when the firmware
+//!   lists them in its supported-effect query (class 0x0F commands 0x80 and
+//!   0x81), which bootrgb does not send during detection; without that list
+//!   OpenRGB does not offer them either.
+//! - Standard-protocol devices without a matrix (no table entry with one)
+//!   have no modes: OpenRGB lists modes for them but sends nothing.
+//!
+//! Colours after a mode: a standard-protocol `set_colors` always ends with
+//! the "custom frame" effect (the custom matrix devices send their LED
+//! effect 0 reports) and starts with the maximum brightness, so it replaces
+//! any effect and restores the brightness, also in a new process. The
+//! addressable controller's Direct mode is only the six channel frames and
+//! the brightness reports, as in OpenRGB (its `razer_set_mode_custom` sends
+//! nothing for this matrix type), so no mode switch is sent there; that the
+//! frames replace a running effect is OpenRGB's assumption, not verified
+//! here.
+//!
 //! Skipped: `RazerDeviceGuard` (a Windows-only named mutex shared with
 //! Synapse); the Bluetooth registrations, which OpenRGB 1.1 has commented
 //! out.
@@ -80,6 +105,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ColorMode, Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 use devices::*;
@@ -224,6 +250,26 @@ fn check_count(info: &DeviceInfo, colors: &[Rgb]) -> Result<(), Error> {
     }
 }
 
+/// `modes[index]`, or an error naming the device.
+fn mode_at(info: &DeviceInfo, modes: Vec<ModeInfo>, index: usize) -> Result<ModeInfo, Error> {
+    modes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| Error::unsupported(format!("{} has no mode {index}", info.name)))
+}
+
+/// A brightness setting as the protocol byte.
+fn brightness_byte(brightness: u32) -> u8 {
+    u8::try_from(brightness).unwrap_or(u8::MAX)
+}
+
+/// `mode` with OpenRGB's initial `direction` set although the mode offers
+/// no direction (the Kraken V3/V4 "Wave").
+fn with_initial_direction(mut mode: ModeInfo, direction: Direction) -> ModeInfo {
+    mode.defaults.direction = direction;
+    mode
+}
+
 /// `R, G, B` bytes of `count` colours starting at `start`, black where
 /// `colors` ends.
 fn rgb_bytes(colors: &[Rgb], start: usize, count: usize) -> Vec<u8> {
@@ -359,6 +405,342 @@ impl Proto {
     fn get_wireless_connections(self) -> [u8; REPORT_LEN] {
         self.report(0x00, COMMAND_GET_WIRELESS_CONNECTIONS, 0x50, &[])
     }
+
+    /// `razer_create_mode_*_standard_matrix_report` (class 0x03 command
+    /// 0x0A, which has no storage byte).
+    fn effect_standard(self, effect: Effect) -> [u8; REPORT_LEN] {
+        match effect {
+            Effect::None => self.report(0x03, 0x0A, 0x01, &[0x00]),
+            Effect::Static(c) => self.report(0x03, 0x0A, 0x04, &[0x06, c.r, c.g, c.b]),
+            Effect::BreathingOne(c) => self.report(0x03, 0x0A, 0x08, &[0x03, 0x01, c.r, c.g, c.b]),
+            Effect::BreathingRandom => self.report(0x03, 0x0A, 0x08, &[0x03, 0x03]),
+            Effect::BreathingTwo(a, b) => self.report(
+                0x03,
+                0x0A,
+                0x08,
+                &[0x03, 0x02, a.r, a.g, a.b, b.r, b.g, b.b],
+            ),
+            Effect::SpectrumCycle => self.report(0x03, 0x0A, 0x01, &[0x04]),
+            Effect::Wave(direction) => self.report(0x03, 0x0A, 0x02, &[0x01, direction]),
+        }
+    }
+
+    /// `razer_create_mode_*_extended_matrix_report` (class 0x0F command
+    /// 0x02), always with storage byte 0x00.
+    fn effect_extended(self, led_id: u8, effect: Effect) -> [u8; REPORT_LEN] {
+        const NO_SAVE: u8 = STORAGE_NO_SAVE;
+
+        match effect {
+            Effect::None => self.report(0x0F, 0x02, 0x06, &[NO_SAVE, led_id, 0x00]),
+            Effect::Static(c) => self.report(
+                0x0F,
+                0x02,
+                0x09,
+                &[NO_SAVE, led_id, 0x01, 0x00, 0x00, 0x01, c.r, c.g, c.b],
+            ),
+            Effect::BreathingOne(c) => self.report(
+                0x0F,
+                0x02,
+                0x09,
+                &[NO_SAVE, led_id, 0x02, 0x01, 0x00, 0x01, c.r, c.g, c.b],
+            ),
+            Effect::BreathingRandom => self.report(0x0F, 0x02, 0x06, &[NO_SAVE, led_id, 0x02]),
+            Effect::BreathingTwo(a, b) => self.report(
+                0x0F,
+                0x02,
+                0x0C,
+                &[
+                    NO_SAVE, led_id, 0x02, 0x02, 0x00, 0x02, a.r, a.g, a.b, b.r, b.g, b.b,
+                ],
+            ),
+            Effect::SpectrumCycle => self.report(0x0F, 0x02, 0x06, &[NO_SAVE, led_id, 0x03]),
+            Effect::Wave(direction) => {
+                self.report(0x0F, 0x02, 0x06, &[NO_SAVE, led_id, 0x04, direction, 0x28])
+            }
+        }
+    }
+}
+
+// Mode values (`RAZER_MODE_*`; `RAZER_ADDRESSABLE_MODE_*` are the same up
+// to Wave)
+const MODE_DIRECT: u32 = 0;
+const MODE_OFF: u32 = 1;
+const MODE_STATIC: u32 = 2;
+const MODE_BREATHING: u32 = 3;
+const MODE_SPECTRUM_CYCLE: u32 = 4;
+const MODE_WAVE: u32 = 5;
+
+/// One `razer_set_mode_*` call of `DeviceUpdateMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    None,
+    Static(Rgb),
+    BreathingOne(Rgb),
+    BreathingRandom,
+    BreathingTwo(Rgb, Rgb),
+    SpectrumCycle,
+    /// 1 = right, 2 = left.
+    Wave(u8),
+}
+
+impl Effect {
+    /// The effect `DeviceUpdateMode` sends for mode `value`; `None` for
+    /// "Direct" and where OpenRGB sends no effect (a colour count it does
+    /// not handle).
+    fn for_mode(value: u32, settings: &ModeSettings) -> Option<Effect> {
+        match (value, settings.colors.as_slice()) {
+            (MODE_OFF, _) => Some(Effect::None),
+            (MODE_STATIC, &[color]) => Some(Effect::Static(color)),
+            (MODE_BREATHING, colors) => match (settings.color_mode, colors) {
+                (ColorMode::Random, _) => Some(Effect::BreathingRandom),
+                (ColorMode::ModeSpecific, &[color]) => Some(Effect::BreathingOne(color)),
+                (ColorMode::ModeSpecific, &[first, second]) => {
+                    Some(Effect::BreathingTwo(first, second))
+                }
+                _ => None,
+            },
+            (MODE_SPECTRUM_CYCLE, _) => Some(Effect::SpectrumCycle),
+            (MODE_WAVE, _) => Some(Effect::Wave(if settings.direction == Direction::Left {
+                2
+            } else {
+                1
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// `RGBController_Razer`'s mode list: `SupportsBreathing` and
+/// `SupportsWave` by product id (the firmware effect list is not queried).
+fn standard_modes(pid: u16, max_brightness: u8) -> Vec<ModeInfo> {
+    let max = u32::from(max_brightness);
+    let mut modes = vec![
+        ModeInfo::new("Direct", MODE_DIRECT)
+            .with_per_led_colors()
+            .with_brightness(0, max, max),
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Static", MODE_STATIC)
+            .with_mode_colors(1, 1, &[Rgb::BLACK])
+            .with_brightness(0, max, max),
+    ];
+
+    if supports_breathing(pid) {
+        modes.push(
+            ModeInfo::new("Breathing", MODE_BREATHING)
+                .with_mode_colors(1, 2, &[Rgb::BLACK])
+                .with_random_colors()
+                .with_brightness(0, max, max),
+        );
+    }
+
+    modes.push(ModeInfo::new("Spectrum Cycle", MODE_SPECTRUM_CYCLE).with_brightness(0, max, max));
+
+    if supports_wave(pid) {
+        modes.push(
+            ModeInfo::new("Wave", MODE_WAVE)
+                .with_directions(ModeFlags::DIRECTION_LR, Direction::Right)
+                .with_brightness(0, max, max),
+        );
+    }
+
+    modes
+}
+
+/// `RGBController_RazerAddressable`'s mode list: the standard list with
+/// brightness up to 255 (Reactive needs the firmware effect list and has
+/// no `DeviceUpdateMode` branch).
+fn argb_modes() -> Vec<ModeInfo> {
+    standard_modes(CHROMA_ADDRESSABLE_RGB_CONTROLLER_PID, u8::MAX)
+}
+
+/// `SupportsBreathing` without a firmware effect list.
+fn supports_breathing(pid: u16) -> bool {
+    !matches!(
+        pid,
+        BASILISK_V3_PID
+            | BASILISK_V3_35K_PID
+            | BASILISK_V3_PRO_WIRED_PID
+            | BASILISK_V3_PRO_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_WIRED_PID
+            | BASILISK_V3_PRO_35K_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_PG_WIRED_PID
+            | BASILISK_V3_PRO_35K_PG_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_PG_BLUETOOTH_PID
+            | BASILISK_V3_PRO_BLUETOOTH_PID
+    )
+}
+
+/// `SupportsWave` without a firmware effect list.
+fn supports_wave(pid: u16) -> bool {
+    matches!(
+        pid,
+        // Keyboards, keypads and laptops
+        BLACKWIDOW_CHROMA_PID
+            | BLACKWIDOW_CHROMA_TE_PID
+            | BLACKWIDOW_CHROMA_V2_PID
+            | BLACKWIDOW_OVERWATCH_PID
+            | BLACKWIDOW_V3_PID
+            | BLACKWIDOW_V3_PRO_WIRED_PID
+            | BLACKWIDOW_V3_PRO_BLUETOOTH_PID
+            | BLACKWIDOW_V3_PRO_WIRELESS_PID
+            | BLACKWIDOW_V3_TKL_PID
+            | BLACKWIDOW_V3_MINI_WIRED_PID
+            | BLACKWIDOW_V3_MINI_WIRELESS_PID
+            | BLACKWIDOW_V4_PID
+            | BLACKWIDOW_V4_PRO_PID
+            | BLACKWIDOW_V4_PRO_75_WIRED_PID
+            | BLACKWIDOW_V4_PRO_75_WIRELESS_PID
+            | BLACKWIDOW_V4_75_WIRED_PID
+            | BLACKWIDOW_V4_X_PID
+            | BLACKWIDOW_V4_TKL_WIRED_PID
+            | BLACKWIDOW_V4_TKL_WIRELESS_PID
+            | BLACKWIDOW_V4_LOWPROFILE_TKL_WIRED_PID
+            | BLACKWIDOW_V4_LOWPROFILE_TKL_WIRELESS_PID
+            | BLACKWIDOW_X_CHROMA_PID
+            | BLACKWIDOW_X_CHROMA_TE_PID
+            | BLADE_2016_PID
+            | BLADE_LATE_2016_PID
+            | BLADE_2018_ADVANCED_PID
+            | BLADE_2018_MERCURY_PID
+            | BLADE_2019_ADVANCED_PID
+            | BLADE_2019_BASE_PID
+            | BLADE_2019_MERCURY_PID
+            | BLADE_2019_STUDIO_PID
+            | BLADE_2020_ADVANCED_PID
+            | BLADE_LATE_2020_PID
+            | BLADE_2020_BASE_PID
+            | BLADE_2021_ADVANCED_PID
+            | BLADE_2021_BASE_PID
+            | BLADE_2021_BASE_V2_PID
+            | BLADE_LATE_2021_ADVANCED_PID
+            | BLADE_14_2021_PID
+            | BLADE_14_2022_PID
+            | BLADE_14_2023_PID
+            | BLADE_15_2022_PID
+            | BLADE_PRO_2016_PID
+            | BLADE_PRO_2017_PID
+            | BLADE_PRO_2017_FULLHD_PID
+            | BLADE_PRO_2019_PID
+            | BLADE_PRO_LATE_2019_PID
+            | BLADE_PRO_17_2020_PID
+            | BLADE_PRO_17_2021_PID
+            | BLADE_STEALTH_2016_PID
+            | BLADE_STEALTH_LATE_2016_PID
+            | BLADE_STEALTH_2017_PID
+            | BLADE_STEALTH_LATE_2017_PID
+            | BOOK_13_2020_PID
+            | CYNOSA_CHROMA_PID
+            | CYNOSA_V2_PID
+            | DEATHSTALKER_CHROMA_PID
+            | DEATHSTALKER_V2_PID
+            | DEATHSTALKER_V2_PRO_TKL_WIRED_PID
+            | DEATHSTALKER_V2_PRO_TKL_WIRELESS_PID
+            | DEATHSTALKER_V2_PRO_WIRED_PID
+            | DEATHSTALKER_V2_PRO_WIRELESS_PID
+            | ORNATA_CHROMA_PID
+            | ORNATA_CHROMA_V2_PID
+            | ORNATA_V3_PID
+            | ORNATA_V3_REV2_PID
+            | ORNATA_V3_TKL_PID
+            | ORNATA_V3_X_PID
+            | HUNTSMAN_PID
+            | HUNTSMAN_ELITE_PID
+            | HUNTSMAN_MINI_PID
+            | HUNTSMAN_MINI_ANALOG_PID
+            | HUNTSMAN_TE_PID
+            | HUNTSMAN_V2_ANALOG_PID
+            | HUNTSMAN_V2_TKL_PID
+            | HUNTSMAN_V2_PID
+            | HUNTSMAN_V3_PRO_PID
+            | HUNTSMAN_V3_PRO_TKL_WHITE_PID
+            | ORBWEAVER_CHROMA_PID
+            | TARTARUS_PRO_PID
+            | TARTARUS_V2_PID
+            // Mice
+            | BASILISK_ULTIMATE_WIRED_PID
+            | BASILISK_ULTIMATE_WIRELESS_PID
+            | BASILISK_V3_PID
+            | BASILISK_V3_35K_PID
+            | BASILISK_V3_PRO_WIRED_PID
+            | BASILISK_V3_PRO_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_WIRED_PID
+            | BASILISK_V3_PRO_35K_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_PG_WIRED_PID
+            | BASILISK_V3_PRO_35K_PG_WIRELESS_PID
+            | BASILISK_V3_PRO_35K_PG_BLUETOOTH_PID
+            | BASILISK_V3_PRO_BLUETOOTH_PID
+            | COBRA_PRO_WIRED_PID
+            | COBRA_PRO_WIRELESS_PID
+            | DIAMONDBACK_CHROMA_PID
+            | MAMBA_2015_WIRED_PID
+            | MAMBA_2015_WIRELESS_PID
+            | MAMBA_ELITE_PID
+            | MAMBA_TE_PID
+            | NAGA_LEFT_HANDED_PID
+            // Headsets
+            | TIAMAT_71_V2_PID
+            // Accessories
+            | BASE_STATION_CHROMA_PID
+            | BASE_STATION_V2_CHROMA_PID
+            | CHARGING_PAD_CHROMA_PID
+            | CHROMA_ADDRESSABLE_RGB_CONTROLLER_PID
+            | CHROMA_MUG_PID
+            | CHROMA_HDK_PID
+            | CHROMA_PC_CASE_LIGHTING_KIT_PID
+            | CORE_PID
+            | CORE_X_PID
+            | FIREFLY_PID
+            | FIREFLY_V2_PID
+            | FIREFLY_V2_PRO_PID
+            | FIREFLY_HYPERFLUX_PID
+            | LAPTOP_STAND_CHROMA_PID
+            | LAPTOP_STAND_CHROMA_V2_PID
+            | LEVIATHAN_V2_PID
+            | LEVIATHAN_V2X_PID
+            | MOUSE_BUNGEE_V3_CHROMA_PID
+            | MOUSE_DOCK_PRO_PID
+            | NOMMO_CHROMA_PID
+            | NOMMO_PRO_PID
+            | O11_DYNAMIC_PID
+            | STRIDER_CHROMA_PID
+            | THUNDERBOLT_4_DOCK_CHROMA_PID
+            | THUNDERBOLT_5_DOCK_CHROMA_PID
+    )
+}
+
+/// The LEDs a custom-matrix device drives with single-LED reports
+/// (`razer_create_set_led_rgb_report`/`_effect_report`), in OpenRGB's
+/// order; empty for the Orbweaver, which takes standard-matrix reports.
+fn custom_leds(pid: u16) -> &'static [u8] {
+    match pid {
+        TARTARUS_CHROMA_PID => &[LED_ID_BACKLIGHT],
+        DEATHADDER_CHROMA_PID => &[LED_ID_SCROLL_WHEEL, LED_ID_LOGO],
+        NAGA_EPIC_CHROMA_PID => &[LED_ID_SCROLL_WHEEL, LED_ID_BACKLIGHT],
+        MAMBA_2012_WIRED_PID | MAMBA_2012_WIRELESS_PID => &[LED_ID_SCROLL_WHEEL],
+        _ => &[],
+    }
+}
+
+/// The single-LED reports of `razer_set_mode_*` on a custom-matrix device:
+/// a colour (when the effect has one) and an effect number per LED.
+fn custom_effect_reports(proto: Proto, leds: &[u8], effect: Effect) -> Vec<[u8; REPORT_LEN]> {
+    let (color, effect_id) = match effect {
+        Effect::None => (Some(Rgb::BLACK), 0),
+        Effect::Static(color) => (Some(color), 0),
+        Effect::BreathingOne(color) => (Some(color), 2),
+        Effect::SpectrumCycle => (None, 4),
+        Effect::BreathingRandom | Effect::BreathingTwo(..) | Effect::Wave(_) => return Vec::new(),
+    };
+    let mut reports = Vec::new();
+
+    for &led_id in leds {
+        if let Some(color) = color {
+            reports.push(proto.set_led_rgb(led_id, &[color.r, color.g, color.b]));
+        }
+        reports.push(proto.set_led_effect(led_id, effect_id));
+    }
+
+    reports
 }
 
 /// `razer_calculate_crc`: XOR of bytes 3..89.
@@ -621,6 +1003,77 @@ impl<P: Port> StandardDevice<P> {
             MatrixType::None | MatrixType::ExtendedArgb => Ok(()),
         }
     }
+
+    /// The software-mode switch OpenRGB's constructor sends to a few
+    /// devices, sent before the first colours or mode.
+    fn ensure_software_mode(&mut self) -> Result<(), Error> {
+        if self.software_mode_pending {
+            let report = self.proto.device_mode(DEVICE_MODE_SOFTWARE);
+            self.send(&report)?;
+            self.software_mode_pending = false;
+        }
+
+        Ok(())
+    }
+
+    /// The reports of one `razer_set_mode_*` call.
+    fn effect_reports(&self, effect: Effect) -> Vec<[u8; REPORT_LEN]> {
+        let proto = self.proto;
+
+        match self.spec.matrix {
+            MatrixType::Standard | MatrixType::Linear => vec![proto.effect_standard(effect)],
+            MatrixType::Extended | MatrixType::ExtendedArgb => {
+                vec![proto.effect_extended(self.led_id, effect)]
+            }
+            MatrixType::Custom if self.pid == ORBWEAVER_CHROMA_PID => {
+                vec![proto.effect_standard(effect)]
+            }
+            MatrixType::Custom => custom_effect_reports(proto, custom_leds(self.pid), effect),
+            MatrixType::None => Vec::new(),
+        }
+    }
+
+    /// Sends one effect; the Naga Epic Chroma gets 1 ms between reports.
+    fn send_effect(&mut self, effect: Effect) -> Result<(), Error> {
+        for (index, report) in self.effect_reports(effect).iter().enumerate() {
+            if index > 0 && self.pid == NAGA_EPIC_CHROMA_PID {
+                Self::sleep_ms(1);
+            }
+            self.send(report)?;
+        }
+
+        Ok(())
+    }
+
+    /// OpenRGB "Direct": the brightness, then `SetLEDs` (one custom frame
+    /// per matrix row and the custom-frame effect).
+    fn write_direct(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
+        check_count(&self.info, colors)?;
+
+        if self.spec.matrix == MatrixType::None {
+            return Err(Error::unsupported(format!(
+                "{} has no direct mode",
+                self.info.name
+            )));
+        }
+
+        self.ensure_software_mode()?;
+        self.set_brightness(brightness)?;
+
+        // `SetLEDs`: the device matrix, row by row, from the flat colours
+        let rows = self.spec.rows;
+        let cols = self.spec.cols;
+        let stop = u8::try_from(cols.saturating_sub(1)).unwrap_or(u8::MAX);
+
+        for row in 0..rows {
+            let rgb = rgb_bytes(colors, row * cols, cols);
+            Self::sleep_ms(1);
+            self.set_custom_frame(row as u8, stop, &rgb)?;
+        }
+
+        Self::sleep_ms(1);
+        self.set_mode_custom()
+    }
 }
 
 /// The Orbweaver Chroma's fourth row: one key, a hole, then four keys.
@@ -637,36 +1090,43 @@ impl<P: Port> Device for StandardDevice<P> {
     }
 
     fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
-        check_count(&self.info, colors)?;
+        self.write_direct(colors, self.max_brightness)
+    }
 
+    fn modes(&self) -> Vec<ModeInfo> {
         if self.spec.matrix == MatrixType::None {
-            return Err(Error::unsupported(format!(
-                "{} has no direct mode",
-                self.info.name
-            )));
+            return Vec::new();
         }
 
-        if self.software_mode_pending {
-            let report = self.proto.device_mode(DEVICE_MODE_SOFTWARE);
-            self.send(&report)?;
-            self.software_mode_pending = false;
+        standard_modes(self.pid, self.max_brightness)
+    }
+
+    /// `RGBController_Razer::DeviceUpdateMode`: the effect, then the
+    /// mode's brightness (255 for modes without one).
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_at(&self.info, self.modes(), index)?;
+        let brightness = if mode.has_brightness() {
+            brightness_byte(settings.brightness)
+        } else {
+            u8::MAX
+        };
+
+        if mode.value == MODE_DIRECT {
+            return self.write_direct(colors, brightness);
         }
 
-        self.set_brightness(self.max_brightness)?;
+        self.ensure_software_mode()?;
 
-        // `SetLEDs`: the device matrix, row by row, from the flat colours
-        let rows = self.spec.rows;
-        let cols = self.spec.cols;
-        let stop = u8::try_from(cols.saturating_sub(1)).unwrap_or(u8::MAX);
-
-        for row in 0..rows {
-            let rgb = rgb_bytes(colors, row * cols, cols);
-            Self::sleep_ms(1);
-            self.set_custom_frame(row as u8, stop, &rgb)?;
+        if let Some(effect) = Effect::for_mode(mode.value, settings) {
+            self.send_effect(effect)?;
         }
 
-        Self::sleep_ms(1);
-        self.set_mode_custom()
+        self.set_brightness(brightness)
     }
 }
 
@@ -730,6 +1190,8 @@ struct ArgbDevice<P: Port> {
     control: P,
     frames: P,
     proto: Proto,
+    /// The LED id of the effect reports (`dev_led_id`).
+    led_id: u8,
 }
 
 impl<P: Port> ArgbDevice<P> {
@@ -739,14 +1201,20 @@ impl<P: Port> ArgbDevice<P> {
             .map(|_| ())
             .map_err(|err| io_error(&self.info.name, "sending a report", err))
     }
-}
 
-impl<P: Port> Device for ArgbDevice<P> {
-    fn info(&self) -> &DeviceInfo {
-        &self.info
+    /// `razer_set_brightness` for the extended ARGB matrix: one report per
+    /// channel.
+    fn set_brightness(&mut self, brightness: u8) -> Result<(), Error> {
+        for led_id in LED_ID_ARGB_CHANNELS {
+            let report = self.proto.brightness_extended(led_id, brightness);
+            self.send(&report)?;
+        }
+
+        Ok(())
     }
 
-    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+    /// OpenRGB "Direct": `DeviceUpdateLEDs`, then the brightness.
+    fn write_direct(&mut self, colors: &[Rgb], brightness: u8) -> Result<(), Error> {
         check_count(&self.info, colors)?;
 
         // `DeviceUpdateLEDs`: every channel padded to 80 LEDs
@@ -769,13 +1237,49 @@ impl<P: Port> Device for ArgbDevice<P> {
                 .map_err(|err| io_error(&self.info.name, "sending a channel frame", err))?;
         }
 
-        // Direct mode's brightness, at the maximum
-        for led_id in LED_ID_ARGB_CHANNELS {
-            let report = self.proto.brightness_extended(led_id, 255);
+        self.set_brightness(brightness)
+    }
+}
+
+impl<P: Port> Device for ArgbDevice<P> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// Direct mode at full brightness.
+    fn set_colors(&mut self, colors: &[Rgb]) -> Result<(), Error> {
+        self.write_direct(colors, u8::MAX)
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        argb_modes()
+    }
+
+    /// `RGBController_RazerAddressable::DeviceUpdateMode`: the effect on
+    /// interface 0, then the six channel brightness reports.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = mode_at(&self.info, self.modes(), index)?;
+        let brightness = if mode.has_brightness() {
+            brightness_byte(settings.brightness)
+        } else {
+            u8::MAX
+        };
+
+        if mode.value == MODE_DIRECT {
+            return self.write_direct(colors, brightness);
+        }
+
+        if let Some(effect) = Effect::for_mode(mode.value, settings) {
+            let report = self.proto.effect_extended(self.led_id, effect);
             self.send(&report)?;
         }
 
-        Ok(())
+        self.set_brightness(brightness)
     }
 
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
@@ -907,7 +1411,12 @@ impl RazerDriver {
                 node.product_id,
             ))],
             Detector::KrakenV3 => {
-                vec![Box::new(kraken::KrakenV3Device::new(info, port, spec.cols))]
+                vec![Box::new(kraken::KrakenV3Device::new(
+                    info,
+                    port,
+                    node.product_id,
+                    spec.cols,
+                ))]
             }
             Detector::KrakenV4 => vec![Box::new(kraken::KrakenV4Device::new(
                 info,
@@ -1011,6 +1520,7 @@ impl RazerDriver {
             control,
             frames,
             proto: Proto::for_pid(node.product_id, spec.transaction_id),
+            led_id: led_id_for(node.product_id),
         })]
     }
 }
@@ -1120,8 +1630,33 @@ fn import_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, find_mode, ModeChoice};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+
+    /// Runs `choice` through `set_mode` like `config::apply` does, with
+    /// `colors` as the per-LED colours.
+    pub(super) fn apply_with(device: &mut dyn Device, choice: &ModeChoice, colors: &[Rgb]) {
+        let modes = device.modes();
+        let index = find_mode(&modes, &choice.name)
+            .unwrap_or_else(|| panic!("{} has no mode {}", device.info().name, choice.name));
+        let settings = modes[index].settings(choice);
+        device.set_mode(index, &settings, colors).unwrap();
+    }
+
+    /// [`apply_with`] with black per-LED colours.
+    pub(super) fn apply(device: &mut dyn Device, choice: &ModeChoice) {
+        let colors = vec![Rgb::BLACK; device.info().led_count()];
+        apply_with(device, choice, &colors);
+    }
+
+    pub(super) fn choice(name: &str) -> ModeChoice {
+        ModeChoice::new(name)
+    }
+
+    pub(super) fn names(modes: &[ModeInfo]) -> Vec<&str> {
+        modes.iter().map(|mode| mode.name.as_str()).collect()
+    }
 
     /// What a fake port saw: (kind, bytes) with kind `w` (write), `s`
     /// (send feature), `g` (get feature).
@@ -1454,6 +1989,7 @@ mod tests {
             control,
             frames,
             proto: Proto::for_pid(spec.pid, spec.transaction_id),
+            led_id: led_id_for(spec.pid),
         };
         assert_eq!(device.info().led_count(), 0);
         device.resize_zone(5, 2).unwrap();
@@ -1472,6 +2008,353 @@ mod tests {
         let control = sent_reports(&control_log);
         assert_eq!(control.len(), 6);
         assert_eq!(&control[0][7..12], &[0x0F, 0x04, 0x00, 0x1A, 255]);
+    }
+
+    #[test]
+    fn standard_mode_lists() {
+        for reg in REGISTRATIONS
+            .iter()
+            .filter(|reg| reg.detector == Detector::Standard)
+        {
+            let modes = standard_modes(reg.pid, max_brightness_for(reg.pid));
+            assert!(check_modes(&modes).is_empty(), "{}", reg.name);
+        }
+        assert!(check_modes(&argb_modes()).is_empty());
+
+        let all = [
+            "Direct",
+            "Off",
+            "Static",
+            "Breathing",
+            "Spectrum Cycle",
+            "Wave",
+        ];
+        let (keyboard, _) = standard(BLACKWIDOW_V3_PID);
+        assert_eq!(names(&keyboard.modes()), all);
+        assert_eq!(names(&argb_modes()), all);
+
+        // No hardware breathing on the Basilisk V3
+        let (basilisk, _) = standard(BASILISK_V3_PID);
+        assert_eq!(
+            names(&basilisk.modes()),
+            ["Direct", "Off", "Static", "Spectrum Cycle", "Wave"]
+        );
+
+        // Brightness up to 100, no wave
+        let (deathadder, _) = standard(DEATHADDER_ESSENTIAL_V2_PID);
+        let modes = deathadder.modes();
+        assert_eq!(
+            names(&modes),
+            ["Direct", "Off", "Static", "Breathing", "Spectrum Cycle"]
+        );
+        assert_eq!(
+            (modes[0].brightness_max, modes[0].defaults.brightness),
+            (100, 100)
+        );
+
+        let breathing = &keyboard.modes()[3];
+        assert_eq!(breathing.value, MODE_BREATHING);
+        assert_eq!((breathing.colors_min, breathing.colors_max), (1, 2));
+        assert_eq!(breathing.defaults.color_mode, ColorMode::ModeSpecific);
+        assert_eq!(breathing.defaults.colors, [Rgb::BLACK]);
+        assert_eq!(breathing.flags.bits(), (1 << 4) | (1 << 6) | (1 << 7));
+        let wave = &keyboard.modes()[5];
+        assert_eq!(wave.defaults.direction, Direction::Right);
+        assert_eq!(wave.flags.bits(), (1 << 1) | (1 << 4));
+
+        // A table entry without a matrix has no modes
+        let (headset, _) = standard(KRAKEN_V3_PID);
+        assert!(headset.modes().is_empty());
+    }
+
+    #[test]
+    fn extended_matrix_mode_reports() {
+        let (mut device, log) = standard(BLACKWIDOW_V3_PID);
+        let red = Rgb::new(255, 0, 0);
+        let blue = Rgb::new(0, 0, 255);
+
+        let mut static_red = choice("Static");
+        static_red.colors = Some(vec![red]);
+        static_red.brightness = Some(128);
+        apply(&mut device, &static_red);
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            &sent[0][6..18],
+            &[0x09, 0x0F, 0x02, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 255, 0, 0]
+        );
+        assert_eq!(&sent[1][6..12], &[0x03, 0x0F, 0x04, 0x00, 0x05, 128]);
+
+        let mut random = choice("Breathing");
+        random.color_mode = Some(ColorMode::Random);
+        apply(&mut device, &random);
+        let mut two = choice("Breathing");
+        two.colors = Some(vec![red, blue]);
+        apply(&mut device, &two);
+        let mut left = choice("Wave");
+        left.direction = Some(Direction::Left);
+        apply(&mut device, &left);
+        apply(&mut device, &choice("Off"));
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 2 + 4 * 2);
+        assert_eq!(&sent[2][6..12], &[0x06, 0x0F, 0x02, 0x00, 0x05, 0x02]);
+        assert_eq!(sent[3][11], 255);
+        assert_eq!(
+            &sent[4][6..21],
+            &[0x0C, 0x0F, 0x02, 0x00, 0x05, 0x02, 0x02, 0x00, 0x02, 255, 0, 0, 0, 0, 255]
+        );
+        assert_eq!(
+            &sent[6][6..14],
+            &[0x06, 0x0F, 0x02, 0x00, 0x05, 0x04, 0x02, 0x28]
+        );
+        assert_eq!(&sent[8][6..12], &[0x06, 0x0F, 0x02, 0x00, 0x05, 0x00]);
+        // Off has no brightness: OpenRGB sends 255
+        assert_eq!(&sent[9][7..12], &[0x0F, 0x04, 0x00, 0x05, 255]);
+        for report in &sent {
+            assert_eq!(report[89], report[3..89].iter().fold(0, |a, b| a ^ b));
+            assert_eq!(
+                report[2],
+                spec_for(BLACKWIDOW_V3_PID).unwrap().transaction_id
+            );
+        }
+
+        // Direct: brightness, six rows, custom frame effect
+        let (mut device, log) = standard(BLACKWIDOW_V3_PID);
+        let mut colors = vec![Rgb::BLACK; device.info().led_count()];
+        colors[0] = Rgb::new(7, 8, 9);
+        let mut direct = choice("Direct");
+        direct.brightness = Some(100);
+        apply_with(&mut device, &direct, &colors);
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 8);
+        assert_eq!(&sent[0][7..12], &[0x0F, 0x04, 0x00, 0x05, 100]);
+        assert_eq!(&sent[1][14..17], &[7, 8, 9]);
+        assert_eq!(&sent[7][7..12], &[0x0F, 0x02, 0x00, 0x00, 0x08]);
+    }
+
+    #[test]
+    fn standard_matrix_mode_reports() {
+        let (mut device, log) = standard(BLACKWIDOW_CHROMA_PID);
+        let mut breathing = choice("Breathing");
+        breathing.colors = Some(vec![Rgb::new(1, 2, 3)]);
+        breathing.brightness = Some(9);
+        apply(&mut device, &breathing);
+        apply(&mut device, &choice("Spectrum Cycle"));
+        apply(&mut device, &choice("Wave"));
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(&sent[0][6..14], &[0x08, 0x03, 0x0A, 0x03, 0x01, 1, 2, 3]);
+        assert_eq!(&sent[1][6..12], &[0x03, 0x03, 0x03, 0x00, 0x05, 9]);
+        assert_eq!(&sent[2][6..10], &[0x01, 0x03, 0x0A, 0x04]);
+        assert_eq!(&sent[4][6..11], &[0x02, 0x03, 0x0A, 0x01, 0x01]);
+        assert_eq!(sent[5][11], 255);
+
+        // The Orbweaver takes standard reports
+        let (mut orbweaver, log) = standard(ORBWEAVER_CHROMA_PID);
+        let mut left = choice("Wave");
+        left.direction = Some(Direction::Left);
+        apply(&mut orbweaver, &left);
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(&sent[0][6..11], &[0x02, 0x03, 0x0A, 0x01, 0x02]);
+        assert_eq!(&sent[1][7..9], &[0x03, 0x03]);
+    }
+
+    #[test]
+    fn custom_matrix_mode_reports() {
+        let (mut device, log) = standard(DEATHADDER_CHROMA_PID);
+        let mut static_color = choice("Static");
+        static_color.colors = Some(vec![Rgb::new(4, 5, 6)]);
+        apply(&mut device, &static_color);
+        let sent = sent_reports(&log);
+        // colour and effect per LED, no brightness report
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            &sent[0][7..14],
+            &[0x03, 0x01, 0x00, LED_ID_SCROLL_WHEEL, 4, 5, 6]
+        );
+        assert_eq!(&sent[1][7..12], &[0x03, 0x02, 0x00, LED_ID_SCROLL_WHEEL, 0]);
+        assert_eq!(&sent[2][7..14], &[0x03, 0x01, 0x00, LED_ID_LOGO, 4, 5, 6]);
+        assert_eq!(&sent[3][7..12], &[0x03, 0x02, 0x00, LED_ID_LOGO, 0]);
+
+        // Spectrum cycle: effect 4 only; random breathing: nothing
+        apply(&mut device, &choice("Spectrum Cycle"));
+        let mut random = choice("Breathing");
+        random.color_mode = Some(ColorMode::Random);
+        apply(&mut device, &random);
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(&sent[4][7..12], &[0x03, 0x02, 0x00, LED_ID_SCROLL_WHEEL, 4]);
+        assert_eq!(&sent[5][7..12], &[0x03, 0x02, 0x00, LED_ID_LOGO, 4]);
+    }
+
+    #[test]
+    fn modes_switch_to_software_mode_first() {
+        let (mut device, log) = standard(CHARGING_PAD_CHROMA_PID);
+        apply(&mut device, &choice("Spectrum Cycle"));
+        apply(&mut device, &choice("Spectrum Cycle"));
+        let sent = sent_reports(&log);
+        assert_eq!(sent.len(), 1 + 2 + 2);
+        assert_eq!(&sent[0][7..11], &[0x00, 0x04, DEVICE_MODE_SOFTWARE, 0x00]);
+        assert_eq!(&sent[1][7..12], &[0x0F, 0x02, 0x00, LED_ID_ZERO, 0x03]);
+    }
+
+    #[test]
+    fn addressable_mode_reports() {
+        let spec = spec_for(CHROMA_ADDRESSABLE_RGB_CONTROLLER_PID).unwrap();
+        let (control, control_log) = FakePort::new();
+        let (frames, frame_log) = FakePort::new();
+        let mut device = ArgbDevice {
+            info: DeviceInfo {
+                id: "hid:test".to_string(),
+                name: "argb".to_string(),
+                vendor: "Razer".to_string(),
+                kind: spec.kind,
+                location: String::new(),
+                driver: "razer_argb".to_string(),
+                zones: argb_zones(spec),
+            },
+            control,
+            frames,
+            proto: Proto::for_pid(spec.pid, spec.transaction_id),
+            led_id: led_id_for(spec.pid),
+        };
+        let mut static_color = choice("Static");
+        static_color.colors = Some(vec![Rgb::new(1, 2, 3)]);
+        static_color.brightness = Some(50);
+        apply(&mut device, &static_color);
+        let control = sent_reports(&control_log);
+        assert_eq!(control.len(), 1 + 6);
+        assert_eq!(
+            &control[0][6..18],
+            &[0x09, 0x0F, 0x02, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 1, 2, 3]
+        );
+        assert_eq!(&control[1][7..12], &[0x0F, 0x04, 0x00, 0x1A, 50]);
+        assert_eq!(&control[6][7..12], &[0x0F, 0x04, 0x00, 0x1F, 50]);
+        assert!(sent_reports(&frame_log).is_empty());
+
+        // Direct: six frames on interface 1, then the brightness
+        device.resize_zone(0, 1).unwrap();
+        let mut direct = choice("Direct");
+        direct.brightness = Some(10);
+        apply_with(&mut device, &direct, &[Rgb::new(9, 9, 9)]);
+        let frames = sent_reports(&frame_log);
+        assert_eq!(frames.len(), 6);
+        assert_eq!(&frames[0][6..9], &[9, 9, 9]);
+        let control = sent_reports(&control_log);
+        assert_eq!(control.len(), 7 + 6);
+        assert_eq!(control[12][11], 10);
+    }
+
+    fn clear(log: &Log) {
+        log.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn standard_set_colors_after_mode_matches_a_fresh_device() {
+        for pid in [
+            BLACKWIDOW_V3_PID,
+            BLACKWIDOW_CHROMA_PID,
+            DEATHADDER_CHROMA_PID,
+            ORBWEAVER_CHROMA_PID,
+            BASILISK_V3_PID,
+        ] {
+            let (mut fresh, fresh_log) = standard(pid);
+            let colors: Vec<Rgb> = (0..fresh.info().led_count())
+                .map(|i| Rgb::new(i as u8, 20, 30))
+                .collect();
+            fresh.set_colors(&colors).unwrap();
+            let expected = sent_reports(&fresh_log);
+            assert!(!expected.is_empty());
+
+            let (mut device, log) = standard(pid);
+            let mode_names = names(&device.modes())
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+
+            for name in mode_names {
+                // A dim effect, then the colours: the colour path switches
+                // the device to its custom frame again at full brightness
+                let mut dim = choice(&name);
+                dim.brightness = Some(3);
+                apply_with(&mut device, &dim, &colors);
+                clear(&log);
+
+                device.set_colors(&colors).unwrap();
+                assert_eq!(sent_reports(&log), expected, "{pid:04x} {name}");
+                clear(&log);
+            }
+        }
+    }
+
+    #[test]
+    fn software_mode_devices_stay_in_software_mode_after_a_mode() {
+        let (mut fresh, fresh_log) = standard(CHARGING_PAD_CHROMA_PID);
+        let colors = vec![Rgb::new(1, 2, 3); fresh.info().led_count()];
+        fresh.set_colors(&colors).unwrap();
+        let expected = sent_reports(&fresh_log);
+
+        let (mut device, log) = standard(CHARGING_PAD_CHROMA_PID);
+        apply(&mut device, &choice("Spectrum Cycle"));
+        clear(&log);
+        device.set_colors(&colors).unwrap();
+
+        // The mode already switched the pad to software mode
+        assert_eq!(sent_reports(&log), expected[1..]);
+        assert_eq!(
+            &expected[0][7..11],
+            &[0x00, 0x04, DEVICE_MODE_SOFTWARE, 0x00]
+        );
+    }
+
+    #[test]
+    fn addressable_set_colors_after_mode_sends_the_frames_and_full_brightness() {
+        let spec = spec_for(CHROMA_ADDRESSABLE_RGB_CONTROLLER_PID).unwrap();
+        let build = || {
+            let (control, control_log) = FakePort::new();
+            let (frames, frame_log) = FakePort::new();
+            let mut device = ArgbDevice {
+                info: DeviceInfo {
+                    id: "hid:test".to_string(),
+                    name: "argb".to_string(),
+                    vendor: "Razer".to_string(),
+                    kind: spec.kind,
+                    location: String::new(),
+                    driver: "razer_argb".to_string(),
+                    zones: argb_zones(spec),
+                },
+                control,
+                frames,
+                proto: Proto::for_pid(spec.pid, spec.transaction_id),
+                led_id: led_id_for(spec.pid),
+            };
+            device.resize_zone(0, 2).unwrap();
+            (device, control_log, frame_log)
+        };
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+
+        let (mut fresh, fresh_control, fresh_frames) = build();
+        fresh.set_colors(&colors).unwrap();
+        let expected = (sent_reports(&fresh_control), sent_reports(&fresh_frames));
+
+        let (mut device, control_log, frame_log) = build();
+        let mode_names = names(&device.modes())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+
+        for name in mode_names {
+            let mut dim = choice(&name);
+            dim.brightness = Some(3);
+            apply_with(&mut device, &dim, &colors);
+            clear(&control_log);
+            clear(&frame_log);
+
+            device.set_colors(&colors).unwrap();
+            let sent = (sent_reports(&control_log), sent_reports(&frame_log));
+            assert_eq!(sent, expected, "{name}");
+        }
     }
 
     #[test]

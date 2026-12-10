@@ -30,6 +30,15 @@
 //! packet: `FF EE 02 01 00 32 00` and 50 LEDs as green, red, blue, each
 //! scaled to 72 % of the requested value (OpenRGB's `max_brightness`). The
 //! firmware keeps showing the last frame; there is no save command.
+//!
+//! # Lighting modes
+//!
+//! OpenRGB's `RGBController_HYTEMousemat` has a single mode, "Direct" (value
+//! 0, per-LED colours): its `DeviceUpdateMode` switches the firmware
+//! animation off and `DeviceUpdateLEDs` streams a frame, which is what
+//! `set_colors` does. The "Rainbow Wave" mode (firmware animation, value 1)
+//! is commented out in OpenRGB because the mousemat cannot return to its
+//! firmware animation after streaming; it is not ported.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -41,6 +50,7 @@ use crate::config::DeviceConfig;
 use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 use crate::sysfs;
 
@@ -59,6 +69,14 @@ const PACKET_SIZE: usize = 157;
 const MAX_BRIGHTNESS: u32 = 72;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_RETRY: Duration = Duration::from_millis(1);
+
+/// OpenRGB's `HYTE_CNVS_MODE_DIRECT`.
+const MODE_DIRECT: u32 = 0;
+
+/// The mode list of OpenRGB's `RGBController_HYTEMousemat`.
+fn mousemat_modes() -> Vec<ModeInfo> {
+    vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+}
 
 /// OpenRGB `FirmwareAnimationControl`.
 fn animation_packet(enabled: bool) -> [u8; 4] {
@@ -316,6 +334,28 @@ impl Device for Mousemat {
 
         send_frame(port, &mut self.animation_off, frame).map_err(|err| Error::io(context, err))
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        mousemat_modes()
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let _ = settings;
+
+        match index {
+            // "Direct": animation off, then the frame
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{} has no mode {index}",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +363,17 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_only_mode_is_direct() {
+        let modes = mousemat_modes();
+        assert!(crate::mode::check_modes(&modes).is_empty());
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "Direct");
+        assert_eq!(modes[0].value, 0);
+        assert_eq!(modes[0].defaults.color_mode, crate::mode::ColorMode::PerLed);
+        assert!(!modes[0].has_speed() && !modes[0].has_brightness());
+    }
 
     #[test]
     fn animation_packet_matches_openrgb() {

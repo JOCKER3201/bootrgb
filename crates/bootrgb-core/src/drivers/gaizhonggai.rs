@@ -49,6 +49,12 @@
 //! are not needed and left out. A device that does not answer is skipped.
 //! Detection is identical in a dry run.
 //!
+//! # Modes
+//!
+//! OpenRGB gives every product one mode, "Direct" (value 0xFFFF, per-LED
+//! colours), and its `DeviceUpdateMode()` is empty. `set_mode` therefore
+//! sends the colours like `set_colors`. There are no zone modes.
+//!
 //! # Writing
 //!
 //! `set_colors` sends the colour packets above and nothing else.
@@ -80,6 +86,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const DRIVER_NAME: &str = "gaizhonggai";
@@ -97,6 +104,9 @@ const READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const MEASURE_TIMEOUT: Duration = Duration::from_millis(5000);
 const PACKET_GAP: Duration = Duration::from_millis(2);
 const RESIZE_SETTLE: Duration = Duration::from_millis(50);
+
+/// OpenRGB's value of the "Direct" mode.
+const MODE_DIRECT: u32 = 0xFFFF;
 
 const CMD_SET_LENGTHS: u8 = 0x86;
 const CMD_GET_LENGTHS: u8 = 0x87;
@@ -625,6 +635,24 @@ impl<T: Transport> Device for GaiZhongGaiDevice<T> {
         self.send_all(&packets)
     }
 
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        if index != 0 {
+            return Err(Error::unsupported("no such mode"));
+        }
+
+        // OpenRGB's DeviceUpdateMode() is empty: "Direct" is the colours.
+        self.set_colors(colors)
+    }
+
     fn resize_zone(&mut self, zone: usize, leds: usize) -> Result<(), Error> {
         let channels = self.model.channels();
 
@@ -827,6 +855,7 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode, ModeChoice, ModeFlags};
     use crate::openrgb::{OpenRgbMode, OpenRgbZone};
 
     #[derive(Default)]
@@ -955,6 +984,71 @@ mod tests {
         assert_eq!(report[..5], [0, 0x10, 8, 9, 7]);
         assert_eq!(report[2 + 11], 7);
         assert!(report[2 + 12..].iter().all(|byte| *byte == 0));
+    }
+
+    /// A device of `model` whose detection requests are answered.
+    fn answered_device(model: Model) -> GaiZhongGaiDevice<Mock> {
+        let mut mock = Mock::default();
+
+        match model {
+            Model::HubGreen | Model::HubBlue => {
+                mock.answers.push(hub_answer(&[3, 2, 0, 0, 0, 0, 0, 0]));
+            }
+            Model::LightBoard => {
+                for (offset, length) in [(0usize, 60usize), (60, 60), (120, 8)] {
+                    let mut answer = vec![0u8; READ_LEN];
+                    answer[0] = CMD_READ_FLASH;
+                    answer[1] = offset as u8;
+                    answer[2] = length as u8;
+
+                    if offset == 0 {
+                        answer[3] = 0x20;
+                    }
+
+                    mock.answers.push(answer);
+                }
+            }
+            _ => {}
+        }
+
+        device(model, mock)
+    }
+
+    #[test]
+    fn direct_is_the_only_mode_for_every_product() {
+        for (_, model, name) in PRODUCTS {
+            let device = answered_device(model);
+            let modes = device.modes();
+
+            assert!(check_modes(&modes).is_empty(), "{name}");
+            assert_eq!(modes.len(), 1, "{name}");
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0xFFFF);
+            assert_eq!(modes[0].flags, ModeFlags::PER_LED_COLOR);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+            assert!(device.zone_modes(0).is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_what_set_colors_sends() {
+        for (_, model, name) in PRODUCTS {
+            let mut by_mode = answered_device(model);
+            let mut by_colors = answered_device(model);
+            let leds = by_mode.info().led_count();
+            let colors: Vec<Rgb> = (0..leds)
+                .map(|i| Rgb::new(i as u8, (i * 3) as u8, 200))
+                .collect();
+            let settings = by_mode.modes()[0].settings(&ModeChoice::new("Direct"));
+            let detection_writes = by_mode.transport.written.len();
+
+            by_mode.set_mode(0, &settings, &colors).unwrap();
+            by_colors.set_colors(&colors).unwrap();
+
+            assert!(by_mode.transport.written.len() > detection_writes, "{name}");
+            assert_eq!(by_mode.transport.written, by_colors.transport.written);
+            assert!(by_mode.set_mode(1, &settings, &colors).is_err());
+        }
     }
 
     #[test]

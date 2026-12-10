@@ -45,6 +45,12 @@
 //! more is sent (OpenRGB would continue with a zero answer).
 //!
 //! Nothing is saved to the monitor; both models are direct-only.
+//!
+//! # Modes
+//!
+//! Both OpenRGB controllers have exactly one mode, `Direct` (value 0, per-LED
+//! colours), whose `DeviceUpdateMode` sends nothing by itself; this driver
+//! lists it and runs it like `set_colors`.
 
 use std::collections::HashMap;
 use std::io;
@@ -56,12 +62,16 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const VENDOR: &str = "Alienware";
 const ALIENWARE_VID: u16 = 0x187C;
 const USAGE_PAGE: u16 = 0xFFDA;
 const USAGE: u16 = 0x00DA;
+
+/// OpenRGB leaves the value of the only mode at its default.
+const MODE_DIRECT: u32 = 0;
 
 const LED_LOGO: u8 = 0x01;
 const LED_NUMBER: u8 = 0x02;
@@ -426,6 +436,25 @@ impl<P: Port> Device for MonitorDevice<P> {
 
         Ok(())
     }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        vec![ModeInfo::new("Direct", MODE_DIRECT).with_per_led_colors()]
+    }
+
+    fn set_mode(
+        &mut self,
+        index: usize,
+        _settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        match index {
+            0 => self.set_colors(colors),
+            _ => Err(Error::unsupported(format!(
+                "{}: no such mode",
+                self.info.name
+            ))),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +582,7 @@ fn import_with(
 mod tests {
     use super::*;
     use crate::hid::{HidUsage, BUS_USB};
+    use crate::mode::{check_modes, ColorMode, ModeChoice};
     use std::path::PathBuf;
 
     #[derive(Default)]
@@ -597,6 +627,31 @@ mod tests {
             physical_path: format!("usb-0000:0d:00.0-2/input{}", path.len() % 3),
             usages: vec![HidUsage { page, usage: USAGE }],
         }
+    }
+
+    #[test]
+    fn direct_is_the_only_mode() {
+        for protocol in [Protocol::Aw3225qf, Protocol::Aw3423dwf] {
+            let dev = device(protocol, Mock::default());
+            let modes = dev.modes();
+            assert!(check_modes(&modes).is_empty());
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].name, "Direct");
+            assert_eq!(modes[0].value, 0);
+            assert_eq!(modes[0].defaults.color_mode, ColorMode::PerLed);
+        }
+    }
+
+    #[test]
+    fn direct_mode_sends_the_same_as_set_colors() {
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)];
+        let mut direct = device(Protocol::Aw3225qf, Mock::default());
+        let mut plain = device(Protocol::Aw3225qf, Mock::default());
+        let settings = direct.modes()[0].settings(&ModeChoice::new("Direct"));
+        direct.set_mode(0, &settings, &colors).unwrap();
+        plain.set_colors(&colors).unwrap();
+        assert_eq!(direct.port.writes, plain.port.writes);
+        assert!(direct.set_mode(1, &settings, &colors).is_err());
     }
 
     #[test]

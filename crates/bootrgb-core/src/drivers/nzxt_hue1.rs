@@ -36,11 +36,26 @@
 //! `02 4B <mode> <direction bit 4> <colour index << 5 | speed>` followed by
 //! up to 20 colours, then `03` followed by the rest. Nothing is saved.
 //!
+//! # Modes
+//!
+//! The twelve OpenRGB modes (`RGBController_NZXTHue1`): Direct (fixed mode
+//! 0x00, the colour path above) and eleven firmware effects. `set_mode`
+//! sends what `DeviceUpdateMode()` sends: for Direct the per-LED colours,
+//! otherwise OpenRGB's `SetEffect`: the mode, speed, direction (OpenRGB sets
+//! the direction bit for `Left`, also for modes without a direction) and the
+//! mode's colours. Without colours one report pair carries no colour data;
+//! with up to eight colours one pair per colour index carries that colour
+//! 40 times. Hue 1 has no flash save command and none is sent. The device
+//! keeps no state in the driver: every `set_colors` sends the fixed-mode
+//! report pair, which replaces whatever effect runs (also one started by an
+//! earlier process).
+//!
 //! One deliberate difference from OpenRGB: its second report copies the
 //! colour bytes from the start of the buffer again, so LEDs 20 and up would
 //! repeat LEDs 0 to 19; here the second report carries LEDs 20 to 39, which
 //! is what the protocol (and liquidctl) defines.
 
+use std::io;
 use std::time::Duration;
 
 use crate::config::DeviceConfig;
@@ -48,6 +63,7 @@ use crate::detect::{DetectContext, Driver};
 use crate::device::{Device, DeviceInfo, DeviceKind, Rgb, ZoneInfo};
 use crate::error::Error;
 use crate::hid::{self, HidDevice, HidDeviceInfo};
+use crate::mode::{Direction, ModeFlags, ModeInfo, ModeSettings};
 use crate::openrgb::OpenRgbController;
 
 const NZXT_VID: u16 = 0x1E71;
@@ -69,6 +85,24 @@ const MAX_LEDS: usize = 40;
 const LEDS_PER_REPORT: usize = 20;
 
 const MODE_FIXED: u8 = 0x00;
+const MODE_FADING: u32 = 0x01;
+const MODE_SPECTRUM: u32 = 0x02;
+const MODE_MARQUEE: u32 = 0x03;
+const MODE_COVER_MARQUEE: u32 = 0x04;
+const MODE_ALTERNATING: u32 = 0x05;
+const MODE_PULSING: u32 = 0x06;
+const MODE_BREATHING: u32 = 0x07;
+const MODE_ALERT: u32 = 0x08;
+const MODE_CANDLELIGHT: u32 = 0x09;
+const MODE_WINGS: u32 = 0x0C;
+const MODE_WAVE: u32 = 0x0D;
+
+const SPEED_SLOWEST: u32 = 0x00;
+const SPEED_NORMAL: u32 = 0x02;
+const SPEED_FASTEST: u32 = 0x04;
+
+/// Colours per colour index in an indexed effect report pair.
+const INDEXED_LEDS: usize = 40;
 
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     vec![Box::new(NzxtHue1)]
@@ -160,6 +194,57 @@ fn colour_reports(
     }
 
     [first, second]
+}
+
+/// OpenRGB `SetEffect()`: the report pairs for a mode with `colors` as its
+/// own colours (up to eight, one pair per colour index, each colour
+/// repeated for 40 LEDs; none, one pair without colour data).
+fn effect_reports(mode: u8, speed: u8, direction: bool, colors: &[Rgb]) -> Vec<[u8; PACKET_LEN]> {
+    if colors.is_empty() {
+        return colour_reports(mode, direction, 0, speed, &[]).to_vec();
+    }
+
+    let mut reports = Vec::new();
+
+    for (index, color) in colors.iter().take(8).enumerate() {
+        let fill = [*color; INDEXED_LEDS];
+        reports.extend(colour_reports(mode, direction, index as u8, speed, &fill));
+    }
+
+    reports
+}
+
+/// OpenRGB `RGBController_NZXTHue1` constructor.
+fn hue1_modes() -> Vec<ModeInfo> {
+    let speed = |mode: ModeInfo| mode.with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL);
+    let direction =
+        |mode: ModeInfo| mode.with_directions(ModeFlags::DIRECTION_LR, Direction::Right);
+    let black = |count: usize| vec![Rgb::BLACK; count];
+
+    vec![
+        ModeInfo::new("Direct", u32::from(MODE_FIXED)).with_per_led_colors(),
+        speed(ModeInfo::new("Fading", MODE_FADING)).with_mode_colors(1, 8, &black(2)),
+        direction(speed(ModeInfo::new("Rainbow Wave", MODE_SPECTRUM))),
+        direction(speed(ModeInfo::new("Marquee", MODE_MARQUEE))).with_mode_colors(1, 1, &black(1)),
+        direction(speed(ModeInfo::new("Cover Marquee", MODE_COVER_MARQUEE))).with_mode_colors(
+            1,
+            8,
+            &black(2),
+        ),
+        direction(speed(ModeInfo::new("Alternating", MODE_ALTERNATING))).with_mode_colors(
+            1,
+            2,
+            &black(2),
+        ),
+        speed(ModeInfo::new("Pulsing", MODE_PULSING)).with_mode_colors(1, 8, &black(2)),
+        speed(ModeInfo::new("Breathing", MODE_BREATHING))
+            .with_mode_colors(1, 8, &black(2))
+            .with_per_led_colors(),
+        ModeInfo::new("Alert", MODE_ALERT),
+        ModeInfo::new("Candlelight", MODE_CANDLELIGHT).with_mode_colors(1, 1, &black(1)),
+        speed(ModeInfo::new("Wings", MODE_WINGS)).with_mode_colors(1, 1, &black(1)),
+        speed(ModeInfo::new("Wave", MODE_WAVE)).with_per_led_colors(),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -276,12 +361,24 @@ fn import_with(controller: &OpenRgbController, nodes: &[HidDeviceInfo]) -> Optio
     Some(config)
 }
 
-struct HueDevice {
-    info: DeviceInfo,
-    hid: HidDevice,
+/// What the lighting commands need from the node, so that tests can record
+/// the reports.
+trait Output: Send {
+    fn write_report(&mut self, report: &[u8]) -> io::Result<usize>;
 }
 
-impl Device for HueDevice {
+impl Output for HidDevice {
+    fn write_report(&mut self, report: &[u8]) -> io::Result<usize> {
+        self.write(report)
+    }
+}
+
+struct HueDevice<T: Output> {
+    info: DeviceInfo,
+    hid: T,
+}
+
+impl<T: Output> Device for HueDevice<T> {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -303,8 +400,50 @@ impl Device for HueDevice {
 
         for report in colour_reports(MODE_FIXED, false, 0, 0, colors) {
             self.hid
-                .write(&report)
+                .write_report(&report)
                 .map_err(|err| Error::io("Hue 1 colour report", err))?;
+        }
+
+        Ok(())
+    }
+
+    fn modes(&self) -> Vec<ModeInfo> {
+        hue1_modes()
+    }
+
+    /// OpenRGB `DeviceUpdateMode()`: Direct sends the colours, every other
+    /// mode `SetEffect()` with the mode's own colours.
+    fn set_mode(
+        &mut self,
+        index: usize,
+        settings: &ModeSettings,
+        colors: &[Rgb],
+    ) -> Result<(), Error> {
+        let mode = hue1_modes()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::unsupported(format!("{NAME}: no mode {index}")))?;
+
+        if mode.value == u32::from(MODE_FIXED) {
+            return self.set_colors(colors);
+        }
+
+        // OpenRGB sends the mode's colours whatever the colour mode is.
+        let reports = effect_reports(
+            mode.value as u8,
+            settings.speed as u8,
+            settings.direction == Direction::Left,
+            if mode.has_mode_colors() {
+                &settings.colors
+            } else {
+                &[]
+            },
+        );
+
+        for report in reports {
+            self.hid
+                .write_report(&report)
+                .map_err(|err| Error::io("Hue 1 effect report", err))?;
         }
 
         Ok(())
@@ -333,6 +472,7 @@ impl Device for HueDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{check_modes, ColorMode};
 
     fn status_report(kind: u8, count: u8) -> Vec<u8> {
         let mut report = vec![0u8; STATUS_REPORT_LEN];
@@ -403,6 +543,123 @@ mod tests {
         assert_eq!(&second[58..61], &[2, 1, 3]);
         assert_eq!(first.len(), 65);
         assert_eq!(second.len(), 65);
+    }
+
+    #[test]
+    fn mode_list_is_consistent_and_matches_openrgb() {
+        let modes = hue1_modes();
+        assert!(check_modes(&modes).is_empty());
+
+        let names: Vec<&str> = modes.iter().map(|mode| mode.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Direct",
+                "Fading",
+                "Rainbow Wave",
+                "Marquee",
+                "Cover Marquee",
+                "Alternating",
+                "Pulsing",
+                "Breathing",
+                "Alert",
+                "Candlelight",
+                "Wings",
+                "Wave"
+            ]
+        );
+        assert_eq!(modes[11].value, 0x0D);
+        assert_eq!(modes[10].value, 0x0C);
+        assert_eq!(modes[7].defaults.color_mode, ColorMode::ModeSpecific);
+        assert!(modes[7].has(ModeFlags::PER_LED_COLOR));
+        assert_eq!(modes[11].defaults.color_mode, ColorMode::PerLed);
+        assert_eq!(modes[1].defaults.colors.len(), 2);
+        assert_eq!((modes[1].speed_min, modes[1].speed_max), (0, 4));
+    }
+
+    #[test]
+    fn effect_without_colours_is_one_pair_without_colour_data() {
+        // Rainbow Wave, fastest, direction right.
+        let reports = effect_reports(0x02, 4, false, &[]);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(&reports[0][..5], &[0x02, 0x4B, 0x02, 0x00, 0x04]);
+        assert!(reports[0][5..].iter().all(|&byte| byte == 0));
+        assert_eq!(reports[1][0], 0x03);
+        assert!(reports[1][1..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn effect_with_colours_sends_one_pair_per_colour_index() {
+        // Cover Marquee, direction left, two colours.
+        let colors = [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let reports = effect_reports(0x04, 2, true, &colors);
+        assert_eq!(reports.len(), 4);
+
+        assert_eq!(&reports[0][..5], &[0x02, 0x4B, 0x04, 0x10, 2]);
+        assert_eq!(&reports[0][5..8], &[2, 1, 3]);
+        assert_eq!(&reports[0][62..65], &[2, 1, 3]);
+        assert_eq!(&reports[1][..4], &[0x03, 2, 1, 3]);
+
+        // Colour index 1 sits in bits 5 and up of byte 4.
+        assert_eq!(&reports[2][..5], &[0x02, 0x4B, 0x04, 0x10, (1 << 5) | 2]);
+        assert_eq!(&reports[2][5..8], &[5, 4, 6]);
+        assert_eq!(&reports[3][58..61], &[5, 4, 6]);
+        assert!(reports[3][61..].iter().all(|&byte| byte == 0));
+    }
+
+    /// Records the reports a device writes.
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl Output for Recorder {
+        fn write_report(&mut self, report: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().push(report.to_vec());
+            Ok(report.len())
+        }
+    }
+
+    fn recorded_device(leds: usize) -> (HueDevice<Recorder>, Recorder) {
+        let log = Recorder(Default::default());
+        let info = DeviceInfo {
+            id: "hue1".into(),
+            name: NAME.into(),
+            vendor: "NZXT".into(),
+            kind: DeviceKind::LedStrip,
+            location: String::new(),
+            driver: "nzxt_hue1".into(),
+            zones: vec![ZoneInfo::resizable("Hue 1 Channel", leds, 0, MAX_LEDS)],
+        };
+        let device = HueDevice {
+            info,
+            hid: Recorder(log.0.clone()),
+        };
+        (device, log)
+    }
+
+    #[test]
+    fn set_colors_after_mode_sends_the_fixed_mode_reports() {
+        let colors: Vec<Rgb> = (0..16).map(|i| Rgb::new(i, 2, 3)).collect();
+        let fixed = colour_reports(MODE_FIXED, false, 0, 0, &colors).to_vec();
+
+        let (mut fresh, fresh_log) = recorded_device(16);
+        fresh.set_colors(&colors).unwrap();
+        assert_eq!(*fresh_log.0.lock().unwrap(), fixed);
+
+        let modes = hue1_modes();
+        let (mut device, log) = recorded_device(16);
+
+        for (index, mode) in modes.iter().enumerate().skip(1) {
+            device.set_mode(index, &mode.defaults, &colors).unwrap();
+            assert!(!log.0.lock().unwrap().is_empty(), "{}", mode.name);
+            log.0.lock().unwrap().clear();
+
+            device.set_colors(&colors).unwrap();
+            assert_eq!(*log.0.lock().unwrap(), fixed, "{}", mode.name);
+            log.0.lock().unwrap().clear();
+        }
+
+        // The Direct mode is set_colors
+        device.set_mode(0, &modes[0].defaults, &colors).unwrap();
+        assert_eq!(*log.0.lock().unwrap(), fixed);
     }
 
     #[test]

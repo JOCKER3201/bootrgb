@@ -91,6 +91,10 @@ pub trait Device: Send {
     fn external_control(&self) -> Option<String> { None }              // Some(reason): LEDs follow another controller
     fn can_detect_led_counts(&self) -> bool { false }
     fn detect_led_counts(&mut self) -> Result<Vec<Option<usize>>, Error> { Err(Unsupported) }  // per zone
+    fn modes(&self) -> Vec<ModeInfo> { Vec::new() }                    // hardware effects, OpenRGB order
+    fn set_mode(&mut self, index: usize, settings: &ModeSettings, colors: &[Rgb]) -> Result<(), Error> { Err(Unsupported) }
+    fn zone_modes(&self, zone: usize) -> Vec<ModeInfo> { Vec::new() }  // OpenRGB zone-specific modes
+    fn set_zone_mode(&mut self, zone: usize, index: usize, settings: &ModeSettings, colors: &[Rgb]) -> Result<(), Error> { Err(Unsupported) }
 }
 
 pub struct DeviceOption {          // e.g. zotac_blackwell's `lighting_source`
@@ -142,6 +146,240 @@ Rules for devices:
 - `name` is the product name shown to users (e.g. `G.Skill DDR5 DRAM`,
   `X870 AORUS ELITE WIFI7`); `vendor` the brand; `location` free text with
   the bus/node (may change between boots); `driver` = `Driver::name()`.
+
+### Lighting modes (`mode`)
+
+Hardware effects (Static, Breathing, Spectrum Cycle, Rainbow Wave, ...)
+run in the device's firmware, so they keep running after `bootrgb apply`
+exits. They are OpenRGB's modes, ported per controller with the same
+names, order, values, flags and ranges.
+
+```rust
+pub struct ModeFlags(u32);   // OpenRGB MODE_FLAG_* bits: SPEED, DIRECTION_LR/UD/HV/DIAG, BRIGHTNESS,
+                             // PER_LED_COLOR, MODE_SPECIFIC_COLOR, RANDOM_COLOR, AUTOMATIC_SAVE,
+                             // REQUIRES_ENTIRE_DEVICE (no MANUAL_SAVE: bootrgb never saves to flash)
+pub enum ColorMode { None, PerLed, ModeSpecific, Random }              // MODE_COLORS_*
+pub enum Direction { Left, Right, Up, Down, Horizontal, Vertical, UpLeft, UpRight, DownLeft, DownRight }
+pub struct ModeSettings { pub speed: u32, pub brightness: u32, pub direction: Direction,
+                          pub color_mode: ColorMode, pub colors: Vec<Rgb> }
+pub struct ModeInfo { pub name: String, pub value: u32, pub flags: ModeFlags,
+                      pub speed_min: u32, pub speed_max: u32, pub brightness_min: u32, pub brightness_max: u32,
+                      pub colors_min: usize, pub colors_max: usize, pub defaults: ModeSettings }
+impl ModeInfo {
+    pub fn new(name, value) -> ModeInfo;                                // no flags, ColorMode::None
+    pub fn with_speed(self, min, max, default) -> ModeInfo;             // OpenRGB speed_min/speed_max/speed
+    pub fn with_brightness(self, min, max, default) -> ModeInfo;
+    pub fn with_directions(self, ModeFlags::DIRECTION_*, default: Direction) -> ModeInfo;
+    pub fn with_per_led_colors(self) -> ModeInfo;                       // first colour option = initial colour mode
+    pub fn with_mode_colors(self, min, max, defaults: &[Rgb]) -> ModeInfo;
+    pub fn with_random_colors(self) -> ModeInfo;
+    pub fn with_color_mode(self, ColorMode) -> ModeInfo;                // OpenRGB's initial color_mode
+    pub fn with_flags(self, ModeFlags) -> ModeInfo;                     // AUTOMATIC_SAVE, REQUIRES_ENTIRE_DEVICE
+    pub fn settings(&self, choice: &ModeChoice) -> ModeSettings;        // checked, clamped, defaults filled in
+    pub fn check_choice(&self, choice: &ModeChoice) -> Vec<String>;      // what settings() would clamp or ignore
+    pub fn seed_choice(&self, choice: &ModeChoice, configured: &[Rgb]) -> ModeChoice; // mode colours from the entry
+}
+pub struct ModeChoice { pub name: String, pub speed: Option<u32>, pub brightness: Option<u32>,
+                        pub direction: Option<Direction>, pub color_mode: Option<ColorMode>,
+                        pub colors: Option<Vec<Rgb>> }                  // what the configuration stores
+pub fn find_mode(modes: &[ModeInfo], name: &str) -> Option<usize>;     // exact, then ASCII case-insensitive
+pub fn check_modes(modes: &[ModeInfo]) -> Vec<String>;                  // consistency problems, for driver tests
+
+// config
+pub struct ModeExtras { pub mode: Vec<(String, Value)>, pub zones: Vec<Vec<(String, Value)>> } // unknown members, kept
+pub fn apply_modes(device: &mut dyn Device, entry: &DeviceConfig) -> ModesReport; // sent, mode, zone_modes, skipped, errors, warnings
+pub fn mode_warnings(device: &dyn Device, entry: &DeviceConfig) -> Vec<String>;   // check_choice + unknown members, no I/O
+pub fn resize_zones(device: &mut dyn Device, sizes: &[usize]) -> Result<(), Error>; // a driver panic becomes an error (boot and GUI)
+pub fn saved_modes(device: &dyn Device, entry: &DeviceConfig) -> Vec<String>;     // configured AUTOMATIC_SAVE modes
+pub fn read_modes(object: &Value, owner: &str) -> Result<(Option<ModeChoice>, Vec<Option<ModeChoice>>, ModeExtras), Error>;
+pub fn write_modes(members: &mut Vec<(String, Value)>, mode: Option<&ModeChoice>, zone_modes: &[Option<ModeChoice>], extras: &ModeExtras);
+```
+
+Contract:
+
+- `modes()` lists the device's modes exactly as the OpenRGB
+  `RGBController_<X>` constructor pushes them: same `name` strings, same
+  order, the protocol value in `value`, the same flags, ranges and initial
+  settings (OpenRGB's `speed`, `brightness`, `direction`, `color_mode`,
+  `colors`). Keep OpenRGB's "Direct", "Static" and "Off" entries. When
+  OpenRGB builds the list conditionally (per model, firmware version or
+  detected feature), decide from data the device already holds from
+  detection. `modes()` never does I/O and returns the same list for the
+  lifetime of the device. One documented exception: on ASRock Polychrome
+  v1 (`asrock_smbus`), a successful "ARGB Header Config" mode (and
+  `resize_zone`) updates the addressable header zone's `led_count` and
+  rebuilds the mode list, so that mode's default speed is the new header
+  size.
+- `set_mode(index, settings, colors)` ports `DeviceUpdateMode()` for
+  `modes()[index]`. `settings` are already checked: speed and brightness
+  within the ranges (either order), a direction and colour mode the mode
+  offers, and `colors_min..=colors_max` mode colours. `colors` holds the
+  per-LED colours (zones concatenated, `info().led_count()` of them); send
+  them as OpenRGB's `DeviceUpdateLEDs()` would when the colour mode is
+  `PerLed`, ignore them otherwise. For "Direct" do what `set_colors` does.
+  Leave the device in the new mode until the next `set_mode` or
+  `set_colors` call.
+- `set_colors(colors)` is binding: afterwards the device shows exactly
+  these colours, the same as on a freshly detected device, and any hardware
+  effect that `set_mode` or `set_zone_mode` started (on the device or on
+  any zone) has ended. Where OpenRGB has to switch the controller to its
+  direct/static mode for that, send what OpenRGB sends for it, and only
+  that. Front ends rely on this: the GUI's "Off" sends black through
+  `set_colors` to end an effect, and choosing plain colours after an effect
+  goes through `set_colors` too. This holds in-process and across
+  processes: a freshly detected instance's first `set_colors` sends the
+  colour path's mode switch in every driver, so an effect left running by
+  an earlier `bootrgb set-mode` ends with the next `bootrgb apply` or GUI
+  colour change, without extra boot-path writes.
+- Per-process state of the colour path (a "direct mode selected",
+  "brightness sent", "prepared" or "first write" flag) is updated by
+  `set_mode`/`set_zone_mode` before their first write, so a failed or
+  half-done mode write cannot leave it stale (cleared in Thermaltake
+  Poseidon Z, ASUS Aura Core GA15DH and laptops, AMD Wraith Prism and
+  Winbond; Gigabyte Fusion2 USB sets its slot-2 `entire_device_effect`
+  flag before the slot-2 write). It stays set after a mode that does not itself send
+  the preparation the next `set_colors` would send on a freshly opened
+  device (steelseries `Session::first` after Rival 5 Rainbow or Apex M750
+  Onboard). A cache may skip the mode switch only while the last mode
+  write equals what the colour path sends (EVision V1 Custom block, Roccat
+  Burst Pro Air Direct report, Corsair Lighting Node, Realtek bridge, Valve
+  Steam Machine, Kraken V4, Robobloq and Mad Catz Cyborg brightness).
+- Tests: every module whose devices have a non-direct mode has a test
+  whose name contains `colors_after_mode` (and `colors_after_zone_mode` for
+  zone modes) that compares what `set_colors` sends after a mode with what
+  a fresh instance sends. Devices that own a real `/dev/i2c-*` bus or
+  hidraw node and have no mock seam (ENE DRAM, ZOTAC, EVGA, Galax, Palit,
+  Gigabyte GPU/SMBus, ASUS Aura GPU, Lian Li hubs, the HID devices in
+  `asus_legacy_usb`, `evga_usb` and similar) are tested through the write
+  and packet builders that `set_mode` and `set_colors` are made of.
+- Where OpenRGB's Direct path has no mode switch, bootrgb sends none
+  either, and whether the firmware ends a running effect is unverified on
+  hardware: Razer addressable controller (`razer_argb` channel frames) and
+  Kraken V4 (custom-frame report); ASUS Aura USB mice with a native direct
+  mode (Chakram X), TUF keyboards other than the Claymore, the mousemat,
+  headset stand and Spatha; Corsair DRAM protocol 4 and newer (direct
+  packets 0x31/0x32 over a stored effect); `jginyue_usb_v2` CDC serial
+  frames (a HID Static download would be stored, so none is sent); Roccat
+  Sense Aimo (direct report 0x03 over a stored mode report; use the Static
+  mode through `set_mode` to be sure); Clevo ITE 829x (OpenRGB defines
+  `StopAnimation829x`, `CC 00 03`, but never sends it); Cooler Master MM711
+  (`41 80` + `51 A8` only, OpenRGB's `0xB0` apply is commented out); Govee
+  Razer mode after a per-LED frame (`SendRazerDisable` is never sent);
+  Edifier Halo pixel display; EVGA Z15/Z20 keyboards; Robobloq
+  `SET_SYNC_SCREEN`; Logitech zone devices on a cluster without a Static
+  effect (not the G502 HERO). The HyperX Alloy Elite keeps its Static, Wave
+  and Breathing effects in onboard profile 1 (`AUTOMATIC_SAVE`): its direct
+  frames (packet 0x16) show over the stored effect until the keyboard falls
+  back to the profile a few seconds after the last frame, and bootrgb never
+  rewrites the profile from `set_colors` or at boot.
+- Differences from OpenRGB that come from this contract (details in each
+  module header): after a `set_mode` that changed the brightness, the next
+  `set_colors` writes it back (Realtek bridge control header, Valve Steam
+  Machine `brightness_scale`, Kraken V4 brightness 255, Corsair Lighting
+  Node brightness 100, Robobloq brightness 255 (`0x87`), Mad Catz Cyborg
+  `A6 00 64`, ASUS Aura Core laptop `5D BA C5 C4 03` + `5D BC 00`); EVision
+  V1 re-sends its Custom block after another Custom setting or an effect;
+  Nanoleaf starts external control again after an effect; the Roccat Burst
+  Pro Air re-sends its Direct report after a Direct with another speed or
+  brightness; Gigabyte Fusion2 SMBus colours start from zeroed slots
+  instead of the last effect's timer and option bytes; the Holtek A070's
+  first `set_colors` (and the first after another mode) sends the Static
+  mode report with SAVE byte 0 (`07 0B 00 01 ...`; OpenRGB's mode report
+  carries SAVE 1, so whether the mouse acts on it is unverified); MSI GPU v1
+  "Off" writes mode register 0x22 = 0x01 (OpenRGB's v1 Off writes nothing);
+  the Logitech G522 (0x0620 headset) "Off" sends the black `set_colors`
+  frame (OpenRGB's Off only claims host mode and leaves the earcups lit);
+  Gigabyte Fusion2 USB records `entire_device_effect` before the slot-2
+  effect write, so a failed write is still torn down by the next colours
+  (OpenRGB ignores write errors); Keychron (QMK) effects without a
+  brightness ("Digital Rain") set the RGB matrix brightness to 255 instead
+  of OpenRGB's 0, because the colour path writes no brightness and would
+  otherwise stay dark. The Cooler Master RGB controller
+  (0x004F) sends OpenRGB's apply `50 55` (`SendApply()`, opcode
+  `UNKNOWN_50`) only in `set_mode`; `set_colors` (the boot path) leaves it
+  out as in 0.3.6 (`41 80`, `51 30`, `51 A8`, `51 28 00 00 04`, `51 30`,
+  `51 2C`, `41 00`). The same bytes are the "save profile" command of the
+  vendor's mouse, MM711 and keyboard protocols, so whether the controller
+  persists the mode on `50 55`, and whether the colours end an effect
+  without it, are unverified on hardware. Until that is known, all six of
+  its modes carry `AUTOMATIC_SAVE`: boot leaves a configured mode alone,
+  `set-mode` needs `--force` and the GUI throttles it.
+- `zone_modes(zone)` and `set_zone_mode(zone, index, settings, colors)` port
+  OpenRGB's zone-specific modes (`zones[i].modes`, `DeviceUpdateZoneMode`),
+  which only a few controllers have (Gigabyte RGB Fusion 2 USB, Corsair
+  Lighting Node, NZXT Hue 2 and Hue+, Cooler Master ARGB, Cryorig H7 Quad
+  Lumi, Zalman Z-Sync). `colors` there are that zone's per-LED colours.
+  `config::apply` runs the device mode first and then each configured zone
+  mode, skipping zone modes while the device mode has
+  `REQUIRES_ENTIRE_DEVICE` (reported in `ModesReport::skipped`). A choice
+  without `colors` for a mode with mode-specific colours gets them from the
+  entry (`ModeInfo::seed_choice`): the entry's per-LED colours (a zone
+  mode: that zone's part) in order, each once, up to `colors_max` (one when
+  the mode gives no upper limit), repeated up to `colors_min`; without
+  configured colours the mode's initial colours, or white when those are all
+  black (OpenRGB's `colors.resize(n)` default). `set-mode` and the GUI
+  write the seeded colours into the choice they show and store. Parameters
+  that `ModeInfo::check_choice` rejects are clamped or ignored as before and
+  reported as warnings (`ModesReport::warnings`, `ApplyReport::warnings`,
+  printed by `bootrgb apply` and `apply -n`, shown by the GUI next to apply
+  errors), together with members of a `mode` object or `zone_modes` entry
+  this version does not know; those are kept in `DeviceConfig::mode_extras`
+  and written back on save, like unknown top-level keys.
+  The boot path (`config::apply_found` with `resend_saved = false`,
+  `bootrgb apply` without `--force`) leaves an
+  entry alone whose configured device or zone mode has `AUTOMATIC_SAVE`
+  (`config::saved_modes`): the firmware already keeps that mode, and
+  sending it again would rewrite flash or an onboard profile at every
+  boot. It is reported in `ApplyReport::modes_skipped`.
+- **Never** port `DeviceSaveMode()`, `SaveMode()`, "save to device/flash/
+  profile/onboard memory" commands or anything behind
+  `MODE_FLAG_MANUAL_SAVE`. Where OpenRGB marks a mode
+  `MODE_FLAG_AUTOMATIC_SAVE` (the firmware itself stores every change), keep
+  the flag: front ends warn and hold back live writes for such modes.
+- No new writes during detection. Modes that OpenRGB cannot set on Linux
+  (Windows-only paths) are left out and said so in the module header.
+- Unit tests: `assert!(check_modes(&modes).is_empty())` for every mode list
+  a driver can build (per model or firmware variant, and every zone list).
+  For at least the first mode with each parameter kind (speed,
+  brightness, direction, mode colours, random colours, per-LED colours),
+  compare the bytes `set_mode` sends through the driver's mock transport
+  with what the OpenRGB code path sends.
+
+Porting example (ENE-style register protocol):
+
+```rust
+fn modes(&self) -> Vec<ModeInfo> {
+    vec![
+        ModeInfo::new("Direct", 0xFF).with_per_led_colors(),
+        ModeInfo::new("Off", MODE_OFF),
+        ModeInfo::new("Static", MODE_STATIC).with_per_led_colors(),
+        ModeInfo::new("Breathing", MODE_BREATHING)
+            .with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL)
+            .with_per_led_colors()
+            .with_random_colors(),
+        ModeInfo::new("Spectrum Cycle", MODE_SPECTRUM_CYCLE)
+            .with_speed(SPEED_SLOWEST, SPEED_FASTEST, SPEED_NORMAL)
+            .with_directions(ModeFlags::DIRECTION_LR, Direction::Right),
+    ]
+}
+
+fn set_mode(&mut self, index: usize, settings: &ModeSettings, colors: &[Rgb]) -> Result<(), Error> {
+    let mode = self.modes().get(index).cloned().ok_or_else(|| Error::unsupported("no such mode"))?;
+    if mode.name == "Direct" {
+        return self.set_colors(colors);
+    }
+    let random = settings.color_mode == ColorMode::Random;
+    let mut bus = smbus::lock(&self.bus);
+    write_register(&mut bus, self.address, REG_MODE, mode.value as u8)?;
+    write_register(&mut bus, self.address, REG_SPEED, settings.speed as u8)?;
+    write_register(&mut bus, self.address, REG_DIRECTION, (settings.direction == Direction::Left) as u8)?;
+    write_register(&mut bus, self.address, REG_RANDOM, random as u8)?;
+    if settings.color_mode == ColorMode::PerLed {
+        write_effect_colors(&mut bus, self.address, colors)?;
+    }
+    write_register(&mut bus, self.address, REG_APPLY, APPLY_VALUE) // APPLY, never SAVE
+}
+```
 
 ### Device ids (`id` module)
 
@@ -393,7 +631,12 @@ File format, schema version 1 (unknown top-level keys are kept on load and writt
     { "id": "smbus:SMBus PIIX4 adapter port 0 at 0b00:0x71", "name": "G.Skill DDR5 DRAM",
       "enabled": true, "colors": ["00ff00"], "zone_sizes": [] },
     { "id": "i2c-pci:10de:2b85:19da:1761:0x4b", "name": "ZOTAC GAMING GeForce RTX 5090 SOLID OC",
-      "enabled": true, "colors": ["ff0000"], "zone_sizes": [], "options": { "lighting_source": "card" } }
+      "enabled": true, "colors": ["ff0000"], "zone_sizes": [], "options": { "lighting_source": "card" },
+      "mode": { "name": "Breathing", "speed": 2, "color_mode": "per-led" } },
+    { "id": "hid:048d:5711:usb-0000:0d:00.0-6", "name": "X870 AORUS ELITE WIFI7",
+      "enabled": true, "colors": ["0000ff"], "zone_sizes": [],
+      "mode": { "name": "Color Cycle", "speed": 1 },
+      "zone_modes": [null, { "name": "Static", "colors": ["ffffff"] }] }
   ],
   "disabled_drivers": ["wooting"],
   "enabled_drivers": [],
@@ -410,6 +653,20 @@ File format, schema version 1 (unknown top-level keys are kept on load and writt
 - `options`: left out when empty; wanted values of the device's
   `DeviceOption`s (strings). An unknown key or value is reported as a
   failure of that device, but its colours are still sent.
+- `mode`: left out when unset; `{"name", "speed", "brightness",
+  "direction", "color_mode", "colors"}` with everything but `name`
+  optional (`ModeChoice`). `config::apply_modes` looks the name up with
+  `find_mode` in `Device::modes()`, turns the choice into settings with
+  `ModeInfo::settings` (clamped, defaults filled in) and calls `set_mode`
+  with the per-LED `colors` (white for every LED when `colors` is empty).
+  An unknown name is a failure of that device (`unknown mode `X`; modes:
+  A, B, ...`) and the colours go out through `set_colors` instead. Without
+  `mode`, `set_colors` exactly as before (nothing when `colors` is empty).
+- `zone_modes`: left out when empty; one entry per zone, `null` for zones
+  that follow the device. Run after the device mode with that zone's slice
+  of the per-LED colours, unless the device mode has
+  `REQUIRES_ENTIRE_DEVICE` (reported in `modes_skipped`). An unknown name
+  or zone is a failure; the other zones still run.
 - `disabled_drivers`: `Driver::name()`s that are not run. A missing key
   means `drivers::DEFAULT_DISABLED` (`wooting`, `corsair_commander_core`, `corsair_icue_link`, `arctic` and `skydimo_serial`; see README.md); new
   configurations list them explicitly.
@@ -429,8 +686,10 @@ File format, schema version 1 (unknown top-level keys are kept on load and writt
   it parses), so sections of newer versions survive.
 
 ```rust
-pub struct DeviceConfig { pub id: String, pub name: String, pub enabled: bool, pub colors: Vec<Rgb>, pub zone_sizes: Vec<usize> }
-impl DeviceConfig { pub fn new(id, name, colors: Vec<Rgb>) -> DeviceConfig; pub fn colors_for(&self, led_count: usize) -> Vec<Rgb> }
+pub struct DeviceConfig { pub id: String, pub name: String, pub enabled: bool, pub colors: Vec<Rgb>, pub zone_sizes: Vec<usize>,
+                          pub options: Vec<(String, String)>, pub mode: Option<ModeChoice>, pub zone_modes: Vec<Option<ModeChoice>> }
+impl DeviceConfig { pub fn new(id, name, colors: Vec<Rgb>) -> DeviceConfig; pub fn colors_for(&self, led_count: usize) -> Vec<Rgb>;
+                    pub fn zone_mode(&self, zone) -> Option<&ModeChoice>; pub fn set_zone_mode(&mut self, zone, Option<ModeChoice>) }
 pub struct Config { pub devices: Vec<DeviceConfig>, pub disabled_drivers, pub enabled_drivers: Vec<String>, pub endpoints, pub settings, pub extra: Vec<(String, Value)> }
 impl Config {
     pub fn parse(text: &str) -> Result<Config, Error>; pub fn to_json(&self) -> String; pub fn to_value(&self) -> Value;
@@ -441,8 +700,16 @@ impl Config {
     pub fn set_driver_enabled(&mut self, name: &str, enabled: bool); pub fn effective_disabled_drivers(&self) -> Vec<String>;
     pub fn endpoints(&self, driver: &str) -> &[Value]; pub fn settings(&self, driver: &str) -> Option<&Value>;
 }
-pub fn config::apply(config: &Config, devices: &mut [Box<dyn Device>]) -> ApplyReport;  // resize zones, then colours
-pub struct ApplyReport { pub applied, pub disabled, pub missing, pub unconfigured: Vec<String>, pub failed: Vec<(String, Error)> }
+pub fn config::apply(config: &Config, devices: &mut [Box<dyn Device>]) -> ApplyReport;  // resize zones, options, then apply_modes
+pub struct ApplyReport { pub applied, pub disabled, pub missing, pub unconfigured: Vec<String>, pub failed: Vec<(String, Error)>,
+                         pub options_set: Vec<String>, pub skipped: Vec<(String, String)>,
+                         pub modes_set: Vec<String>,                  // "<id>: mode = Breathing", "<id> zone 1: mode = Static"
+                         pub modes_skipped: Vec<(String, String)> }   // ("<id> zone 1", reason): whole-device mode
+pub fn config::apply_modes(device: &mut dyn Device, entry: &DeviceConfig) -> ModesReport;  // one device: mode or colours, then zone modes
+pub struct ModesReport { pub sent: bool, pub mode: Option<String>, pub zone_modes: Vec<(usize, String)>,
+                         pub skipped: Vec<(usize, String)>, pub errors: Vec<Error> }
+pub fn config::mode_json(choice: &ModeChoice) -> String;  // compact JSON as stored under "mode"
+impl ModeInfo { pub fn check_choice(&self, choice: &ModeChoice) -> Vec<String> }  // strict check for front ends (no clamping)
 pub fn config::wait_for_devices(config: &Config, timeout: Duration) -> Vec<String>;  // ids still missing
 pub fn config::system_config_path() -> PathBuf;          // /etc/bootrgb/config.json (boot)
 pub fn config::user_config_path() -> Option<PathBuf>;    // $XDG_CONFIG_HOME/bootrgb/config.json or ~/.config/... (GUI)
@@ -502,7 +769,7 @@ drivers have not been run on hardware yet.
 
 | Order | Module | Kind | Detection-time writes (not in a dry run unless noted) | Hardware | OpenRGB source |
 |---|---|---|---|---|---|
-| 1 | `ene` | DRAM | remap from 0x77 (ENE signature required) | detected, colours tested (ramrgb) | `ENESMBusController` |
+| 1 | `ene` | DRAM | remap from 0x77 (ENE signature required); every register read is a register-pointer word write (command 0x00) plus a byte read (0x81): Micron check 0x1030 (16), version 0x1000 (16), LED count (config byte 2, or 3 on AUMA0-E6K5-0107 and newer), and on AUDA0-E6K5-0101 the 8 channel bytes 0x1C13-0x1C1A for the Mode 14 (Double Fade) check (OpenRGB reads the whole table 0x1C00-0x1C3F; a failed read means no Mode 14) | detected, colours tested (ramrgb) | `ENESMBusController` |
 | 2 | `corsair_dram` | DRAM | selector writes 0x61/0x21 to read the id, also in a dry run | no device | `CorsairDRAMController` |
 | 3 | `crucial` | DRAM | remap from 0x27 (full Crucial signature required) | no device | `CrucialController` |
 | 4 | `gigabyte_fusion2_dram` | DRAM | quick write + 0xE1=1 at 0x67 (dry run: quick write only, not identified) | no device | `GigabyteRGBFusion2DRAMController` |
@@ -514,7 +781,14 @@ drivers have not been run on hardware yet.
 | 10 | `tforce_xtreem` | DRAM (SPD) | remap from 0x77, quick-write probes | no device | `TForceXtreemController` |
 | 11 | `zotac_blackwell` | GPU (I2C, PCI ids) | none; the 5090 SOLID OC phantom adapter is skipped | detected | `ZotacBlackwellGPUController` |
 | 12 | `gigabyte_fusion2_usb` | motherboard (HID) | `CC 60` info query, also in a dry run | detected | `GigabyteRGBFusion2USBController` |
-| 13 | `logitech_hidpp20` | mouse etc. (HID++) | none (feature queries only) | detected | `LogitechHIDPP20Controller` |
+| 13 | `logitech_hidpp20` | mouse etc. (HID++) | none (feature queries only) | detected | `LogitechHIDPP20Controller` (OpenRGB 1.1 drives the G502 HERO with `LogitechLightspeedController`, see below) |
+
+OpenRGB 1.1 registers the G502 HERO (046d:c08b) and the other
+`WIRED_PIDS_LEFT_TO_HIDPP20` devices with `DetectLogitechWired` (the legacy
+`LogitechLightspeedController` / `RGBController_LogitechLightspeed`) and the
+unified `DetectLogitechHIDPP20` detectors last; bootrgb drives them with
+the unified HID++ 2.0 controller (`RGBController_LogitechHIDPP20`) for
+colours and modes. Its detection only reads.
 
 Each module header documents its exact detection conditions, write
 sequences and deviations from OpenRGB. One driver carries a large data
@@ -537,6 +811,24 @@ list of families, generated from `drivers::all()` in detection order, is in
 default (`drivers::DEFAULT_DISABLED`). The generic `hid_lamp_array` driver
 gives its devices the id `<hid id>#lamparray`, so an entry made for a
 vendor driver is never applied through LampArray.
+
+Detection-time traffic of stage-2 drivers worth knowing (all reads unless
+noted; the 0.4.0 review added no detection-time write to any driver):
+
+- `qmk`: the QMK OpenRGB protocol revision 9 sends one read-only
+  `GET_ENABLED_MODES` (`GET_IS_MODE_ENABLED`) request per mode of OpenRGB's
+  revision 9 list (42 requests, plus one version, one device info and one
+  LED info request per LED), because `modes()` may not do I/O; OpenRGB 1.1
+  sends the same. Revisions B to E send one `GET_ENABLED_MODES` request.
+- `msi_gpu_v1`: one read of register 0x22 instead of the constructor's
+  mode, speed, brightness and colour reads; nothing is written.
+- `jginyue_usb_v2`: two read-only HID requests (`01 0F` status, then
+  `01 11 <header>` per header); the serial port is opened only by the
+  first `set_colors`.
+- `gigabyte_fusion2_smbus`: one SMBus quick write to 0x68.
+- `robobloq_light_strip`: device info request `0x82` only.
+- `holtek_a070`: none (its Static mode report is sent by `set_colors`, not
+  by detection).
 
 Detection runs at boot, so it must stay fast on machines where most
 families are absent. `detect()` logs every driver that takes 100 ms or
@@ -571,11 +863,12 @@ gtk4 0.11 (`v4_24`) and libadwaita 0.9 (`v1_10`), app id
 
 | Module | Purpose |
 |---|---|
-| `model` | GUI-independent state: per-device base colours, brightness, on/off, "All devices" membership, dirty tracking, conversion to `DeviceConfig` (unit tested) |
-| `gui_state` | `~/.config/bootrgb/gtk-state.json`: the GUI-only extras (brightness, on/off, base colours); `config.json` always holds the final colours |
-| `worker` | the `bootrgb-devices` thread that owns all `Device`s and does every hardware and file access; requests are coalesced per device (about 100 ms) |
+| `model` | GUI-independent state: per-device base colours, brightness, on/off, modes, "All devices" membership, dirty tracking, conversion to `DeviceConfig` (unit tested). Off keeps the modes: the device gets black through `set_colors` (which ends them), On sends them again. The boot entry of an Off device is black without modes, as before modes existed; its modes go to `gtk-state.json`. An entry with modes but no colours is sent without colours, so the modes run with white LEDs as in `bootrgb apply` |
+| `gui_state` | `~/.config/bootrgb/gtk-state.json`: the GUI-only extras (brightness, on/off, base colours, and the `mode`/`zone_modes` of an Off device in the configuration's format); `config.json` always holds the final colours |
+| `worker` | the `bootrgb-devices` thread that owns all `Device`s and does every hardware and file access; requests (colours, device mode, zone modes) are coalesced per device (about 100 ms; 2 s for `PERSISTENT_WRITE_DRIVERS` and for modes in `config::saved_modes`). Each request becomes a `DeviceConfig` and goes through `config::resize_zones` and `config::apply_modes`, the same code as `bootrgb apply`: errors become `ApplyFailed`, warnings come with `Applied` |
 | `processes` | detects a running `openrgb` process for the warning banner |
 | `strings` | every user-visible string |
+| `ui/effect` | the Effect group: the device's and its zones' modes, with only the controls (speed, brightness, direction, colour mode, mode colours) the chosen mode offers, and the `AUTOMATIC_SAVE` warning. Mode colours start from the device's colours (`ModeInfo::seed_choice`) and are stored explicitly; while the device is Off the group shows its kept modes insensitive |
 | `ui/` | window, sidebar (`AdwSidebar`), device and "All devices" pages, widgets |
 
 The UI thread talks to the worker through `std::sync::mpsc` (requests) and
@@ -586,11 +879,30 @@ Data files (desktop entry, AppStream metadata, icon) are in
 
 ## CLI and services
 
-- `bootrgb apply [-c FILE] [-w SECONDS] [-n]`: waits (default 10 s) for the
-  buses/hidraw nodes of the enabled devices, detects with the configured
-  `disabled_drivers`, applies. Default file `/etc/bootrgb/config.json`.
+- `bootrgb apply [-c FILE] [-w SECONDS] [-n] [-f]`: waits (default 10 s)
+  for the buses/hidraw nodes of the enabled devices, detects with the
+  configured `disabled_drivers`, applies. Entries with an `AUTOMATIC_SAVE`
+  mode are left alone unless `--force`. Default file `/etc/bootrgb/config.json`.
 - `bootrgb list [-n] [-v]`: id, name, vendor, kind, driver, location,
-  zones.
+  zones, options, `modes:` (names) and one `zone N (name) modes:` line per
+  zone with zone modes; `-v` adds each mode's parameters.
+- `bootrgb modes ID [-n]`: every mode of one device with speed range (slow
+  to fast), brightness range, directions, colour modes, mode-colour count
+  and initial values, `REQUIRES_ENTIRE_DEVICE` and a warning for
+  `AUTOMATIC_SAVE`; then the zone modes.
+- `bootrgb set-mode ID NAME [--zone N] [--speed N] [--brightness N]
+  [--direction D] [--color-mode M] [--colors RRGGBB[,RRGGBB...]] [-n] [-f]`
+  and `bootrgb set-mode ID --clear [--zone N]`: like `set-option` (detects
+  with every driver, refused while OpenRGB runs unless `--force`, `-n`
+  prints what would be sent, never edits a configuration file). The mode
+  and its parameters are checked strictly against the detected device
+  (`ModeInfo::check_choice`). The device's configured entry (from `-c` or
+  `/etc/bootrgb/config.json`) with this mode set (or dropped with
+  `--clear`) goes through `config::apply_modes`, so the configured colours
+  and other zone modes come along. Refused while the LEDs follow another
+  controller, and for `AUTOMATIC_SAVE` modes without `--force`. Prints the
+  JSON (`config::mode_json`) to keep the mode. `--zone` takes the zone's
+  number or name.
 - `bootrgb import-openrgb PROFILE [-o FILE]`.
 - `bootrgb sync [-o FILE]`: copies the user's `config.json` (settings from
   `/etc/default/bootrgb`: `BOOTRGB_USER`, default the UID 1000 user); never
