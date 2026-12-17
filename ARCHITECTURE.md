@@ -310,7 +310,7 @@ Contract:
   otherwise stay dark. The Cooler Master RGB controller
   (0x004F) sends OpenRGB's apply `50 55` (`SendApply()`, opcode
   `UNKNOWN_50`) only in `set_mode`; `set_colors` (the boot path) leaves it
-  out as in 0.3.6 (`41 80`, `51 30`, `51 A8`, `51 28 00 00 04`, `51 30`,
+  out, as it always has (`41 80`, `51 30`, `51 A8`, `51 28 00 00 04`, `51 30`,
   `51 2C`, `41 00`). The same bytes are the "save profile" command of the
   vendor's mouse, MM711 and keyboard protocols, so whether the controller
   persists the mode on `50 55`, and whether the colours end an effect
@@ -685,7 +685,7 @@ File format, schema version 1 (unknown top-level keys are kept on load and writt
   configurations list them explicitly.
 - `enabled_drivers`: default-disabled drivers the user switched on. A
   driver is off when it is in `disabled_drivers`, or in `DEFAULT_DISABLED`
-  and not in `enabled_drivers` (so 0.2.0 files with `[]` keep Wooting off).
+  and not in `enabled_drivers` (so older files with `[]` keep Wooting off).
 - `endpoints`: per driver name, a list of devices the driver cannot
   discover (network lamps, serial LED strips); read with
   `DetectContext::endpoints(name)`. Known gap: the stage-2 network and
@@ -826,7 +826,8 @@ gives its devices the id `<hid id>#lamparray`, so an entry made for a
 vendor driver is never applied through LampArray.
 
 Detection-time traffic of stage-2 drivers worth knowing (all reads unless
-noted; the 0.4.0 review added no detection-time write to any driver):
+noted; the lighting-modes review added no detection-time write to any
+driver):
 
 - `qmk`: the QMK OpenRGB protocol revision 9 sends one read-only
   `GET_ENABLED_MODES` (`GET_IS_MODE_ENABLED`) request per mode of OpenRGB's
@@ -879,10 +880,10 @@ gtk4 0.11 (`v4_24`) and libadwaita 0.9 (`v1_10`), app id
 | `model` | GUI-independent state: per-device base colours, brightness, on/off, modes, "All devices" membership, dirty tracking, conversion to `DeviceConfig` (unit tested). Off keeps the modes: the device gets black through `set_colors` (which ends them), On sends them again. The boot entry of an Off device is black without modes, as before modes existed; its modes go to `gtk-state.json`. An entry with modes but no colours is sent without colours, so the modes run with white LEDs as in `bootrgb apply` |
 | `gui_state` | `~/.config/bootrgb/gtk-state.json`: the GUI-only extras (brightness, on/off, base colours, and the `mode`/`zone_modes` of an Off device in the configuration's format); `config.json` always holds the final colours |
 | `worker` | the `bootrgb-devices` thread that owns all `Device`s and does every hardware and file access; requests (colours, device mode, zone modes) are coalesced per device (about 100 ms; 2 s for `PERSISTENT_WRITE_DRIVERS` and for modes in `config::saved_modes`). Each request becomes a `DeviceConfig` and goes through `config::resize_zones` and `config::apply_modes`, the same code as `bootrgb apply`: errors become `ApplyFailed`, warnings come with `Applied` |
-| `processes` | detects a running `openrgb` process for the warning banner |
+| `processes` | detects a running `openrgb` process for the warning banner, and a running `bootrgb apply` (the boot service) |
 | `strings` | every user-visible string |
 | `ui/effect` | the Effect group: the device's and its zones' modes, with only the controls (speed, brightness, direction, colour mode, mode colours) the chosen mode offers, and the `AUTOMATIC_SAVE` warning. Mode colours start from the device's colours (`ModeInfo::seed_choice`) and are stored explicitly; while the device is Off the group shows its kept modes insensitive |
-| `ui/` | window, sidebar (`AdwSidebar`), device and "All devices" pages, widgets |
+| `ui/` | window, sidebar (`AdwSidebar`), device and "All devices" pages, widgets. The window subscribes to logind's `PrepareForSleep` on the system bus; after waking it waits at least 2 s and until no `bootrgb apply` runs (at most 40 s), then detects again, because USB devices come back with new device nodes |
 
 The UI thread talks to the worker through `std::sync::mpsc` (requests) and
 `async-channel` (events). The GUI detects with `dry_run = false`, like
@@ -928,3 +929,9 @@ Data files (desktop entry, AppStream metadata, icon) are in
   early-devices.target`, `waits-for: early-modules.target`) and
   `bootrgb-sync` (`bootrgb sync` as command and stop-command, `depends-on:
   local.target`).
+- elogind: `elogind/system-sleep/bootrgb`, installed to
+  `/usr/lib/elogind/system-sleep/`. Devices lose their colours while the
+  machine sleeps, so on `post` (after suspend or hibernation) it runs
+  `dinitctl restart --no-wait --ignore-unstarted bootrgb`: the boot
+  service applies the boot configuration again, without holding up
+  resume, and stays off when it is not enabled.

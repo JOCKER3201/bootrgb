@@ -36,49 +36,9 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.4.0" date="2026-12-10">
+    <release version="0.0.1" date="2026-12-17">
       <description>
-        <p>Hardware lighting modes from OpenRGB for all devices: effects such as Breathing, Spectrum Cycle or Wave with their speed, brightness, direction and colours, per device and per zone, in the new Effect group of the device page, in the boot configuration and with the new bootrgb modes and bootrgb set-mode commands.</p>
-      </description>
-    </release>
-    <release version="0.3.6" date="2026-12-10">
-      <description>
-        <p>Own udev rules and module list; the boot service does nothing until colours are saved.</p>
-      </description>
-    </release>
-    <release version="0.3.5" date="2026-12-10">
-      <description>
-        <p>The ARGB Gen2 scan sends the same commands as OpenRGB again.</p>
-      </description>
-    </release>
-    <release version="0.3.4" date="2026-12-10">
-      <description>
-        <p>BootRGB's own profiles, independent of OpenRGB; sync never imports OpenRGB profiles.</p>
-      </description>
-    </release>
-    <release version="0.3.3" date="2026-12-10">
-      <description>
-        <p>Detect the LED counts of ARGB Gen2 devices on Gigabyte boards; the first start begins with the boot configuration.</p>
-      </description>
-    </release>
-    <release version="0.3.2" date="2026-12-10">
-      <description>
-        <p>ZOTAC RTX 5090 SOLID OC: the infinity mirror on the front is a third lighting zone.</p>
-      </description>
-    </release>
-    <release version="0.3.1" date="2026-12-10">
-      <description>
-        <p>Device settings: switch a ZOTAC RTX 50 card between its own lighting and the motherboard (SPECTRA LINK).</p>
-      </description>
-    </release>
-    <release version="0.3.0" date="2026-12-10">
-      <description>
-        <p>All device families of OpenRGB 1.1, device search, network devices page and safer detection.</p>
-      </description>
-    </release>
-    <release version="0.2.0" date="2026-12-10">
-      <description>
-        <p>First release of the graphical interface.</p>
+        <p>Colours for every device family of OpenRGB 1.1, set early during boot and again after waking from sleep, with OpenRGB's hardware lighting modes per device and per zone, BootRGB's own profiles and a GTK interface.</p>
       </description>
     </release>
   </releases>

@@ -460,6 +460,12 @@ installed, with no command to run afterwards:
 - `bootrgb-sync`: runs `bootrgb sync` at boot and at shutdown, so changes
   reach the next boot.
 
+Devices lose their colours while the machine sleeps. An elogind sleep hook
+(`/usr/lib/elogind/system-sleep/bootrgb`) restarts the `bootrgb` service
+after waking from suspend or hibernation, so the colours of the boot
+configuration come back; `doas dinitctl restart bootrgb` does the same by
+hand. An open GUI detects the devices again once that has run.
+
 Do not run another program that talks to the same SMBus at the same time
 during boot (for example an OpenRGB boot service): interleaved register
 accesses can write to the wrong register. While a process named `openrgb`

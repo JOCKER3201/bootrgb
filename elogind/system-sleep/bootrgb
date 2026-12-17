@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# elogind runs every program in /usr/lib/elogind/system-sleep before ("pre")
+# and after ("post") suspend and hibernation. RGB devices lose their colours
+# while the machine sleeps, so after waking this restarts the bootrgb boot
+# service: it runs `bootrgb apply` again exactly as at boot, including the
+# wait of up to 10 s for the devices to come back.
+#
+# --no-wait keeps resume from waiting for it. restart never starts a service
+# that is not started, so a disabled service stays off; --ignore-unstarted
+# makes that a success instead of an error.
+
+[ "$1" = "post" ] || exit 0
+command -v dinitctl >/dev/null 2>&1 || exit 0
+
+dinitctl restart --no-wait --ignore-unstarted bootrgb >/dev/null 2>&1 || true
+exit 0

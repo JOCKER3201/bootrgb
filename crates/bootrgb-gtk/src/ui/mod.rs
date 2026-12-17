@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use bootrgb_core::{drivers, profiles, DeviceKind};
@@ -22,6 +23,7 @@ use gtk::{gio, glib};
 use crate::catalog;
 use crate::endpoints::{registered_network_drivers, NetworkDriver};
 use crate::model::{short_location, ApplyRequest, DeviceModes, DeviceState, LiveOptions, Model};
+use crate::processes;
 use crate::strings;
 use crate::worker::{Detection, Event, Request};
 
@@ -35,6 +37,21 @@ const DETECTING_KEY: &str = "detecting";
 const EMPTY_KEY: &str = "empty";
 /// How often to look for a running OpenRGB.
 const PROCESS_CHECK_SECONDS: u32 = 5;
+
+/// logind (elogind) announces sleep and waking with `PrepareForSleep`.
+const LOGIN1_NAME: &str = "org.freedesktop.login1";
+const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
+
+/// After waking, devices come back and the sleep hook restarts the boot
+/// service (`bootrgb apply`). Detection starts once that has run, so the
+/// two do not talk to the same device at once: at least this long after
+/// waking ...
+const RESUME_SETTLE: Duration = Duration::from_secs(2);
+/// ... and then once no `bootrgb apply` runs, checked this often ...
+const RESUME_POLL: Duration = Duration::from_millis(500);
+/// ... but no later than this.
+const RESUME_MAX_WAIT: Duration = Duration::from_secs(40);
 
 const CSS: &str = "
 .bootrgb-swatch { padding: 3px; min-width: 0; min-height: 0; }
@@ -122,6 +139,9 @@ pub struct Window {
     profile_names: RefCell<Vec<String>>,
     /// Open the profiles dialog when the next profile list arrives.
     profiles_wanted: Cell<bool>,
+    /// The subscription to logind's `PrepareForSleep`, kept while the
+    /// window lives.
+    sleep_watch: RefCell<Option<gio::SignalSubscription>>,
 }
 
 impl Window {
@@ -315,10 +335,12 @@ impl Window {
             profiles_dialog: RefCell::new(None),
             profile_names: RefCell::new(Vec::new()),
             profiles_wanted: Cell::new(false),
+            sleep_watch: RefCell::new(None),
         });
 
         this.connect_signals(app);
         this.listen(events);
+        this.watch_sleep();
         this.update_actions();
         this.send(Request::Start);
         this.send(Request::CheckProcesses);
@@ -1040,6 +1062,52 @@ impl Window {
         if revert.detect_again {
             self.detect();
         }
+    }
+
+    /// Detects the devices again after the machine wakes from sleep: USB
+    /// devices come back with new device nodes, and the handles the worker
+    /// holds no longer reach them. Without a system bus (or logind) nothing
+    /// is watched.
+    fn watch_sleep(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(connection) = gio::bus_get_future(gio::BusType::System).await else {
+                return;
+            };
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let subscription = connection.subscribe_to_signal(
+                Some(LOGIN1_NAME),
+                Some(LOGIN1_MANAGER),
+                Some("PrepareForSleep"),
+                Some(LOGIN1_PATH),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    // `true` before sleeping, `false` after waking
+                    if signal.parameters.get::<(bool,)>() == Some((false,)) {
+                        upgrade(&weak, |this| this.after_resume());
+                    }
+                },
+            );
+            *this.sleep_watch.borrow_mut() = Some(subscription);
+        });
+    }
+
+    fn after_resume(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let woke = Instant::now();
+        glib::timeout_add_local(RESUME_POLL, move || {
+            let waited = woke.elapsed();
+            let wait_more = waited < RESUME_SETTLE
+                || (waited < RESUME_MAX_WAIT && processes::bootrgb_apply_running());
+            if wait_more {
+                return glib::ControlFlow::Continue;
+            }
+            upgrade(&weak, |this| this.detect());
+            glib::ControlFlow::Break
+        });
     }
 
     fn detect(self: &Rc<Self>) {

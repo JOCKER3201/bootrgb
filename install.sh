@@ -18,15 +18,18 @@ with `cargo build --release -p bootrgb-gtk`):
                                      device access for the user's session
   <prefix>/lib/modules-load.d/bootrgb.conf
                                      loads i2c-dev at boot
-  <prefix>/share/doc/bootrgb/        README.md, ARCHITECTURE.md,
+  <prefix>/lib/elogind/system-sleep/bootrgb
+                                     restarts the boot service after waking
+                                     from sleep
+  <prefix>/share/doc/bootrgb/        README.md, ARCHITECTURE.md, NOTICE,
                                      config.example.json, bootrgb.default,
                                      bootrgb.cfg (GRUB drop-in)
 
 The dinit services refer to the installed binary. Nothing is enabled and
 nothing is written to /etc; copy bootrgb.default to /etc/default/bootrgb if
 you need to change its settings, and enable the services with dinitctl.
-udev and modules-load.d read only /usr/lib and /etc, so the rules and the
-module list take effect with --prefix=/usr. RGB memory on AMD boards also
+udev, modules-load.d and elogind read only /usr/lib and /etc, so the rules,
+the module list and the sleep hook take effect with --prefix=/usr. RGB memory on AMD boards also
 needs the kernel parameter acpi_enforce_resources=lax: copy bootrgb.cfg to
 /etc/default/grub.d/ and run update-grub. The Chimera package does all of
 this by itself.
@@ -114,8 +117,9 @@ install_file "$here/dinit/bootrgb" "$prefix/lib/dinit.d/bootrgb" 644
 install_file "$here/dinit/bootrgb-sync" "$prefix/lib/dinit.d/bootrgb-sync" 644
 install_file "$here/udev/60-bootrgb.rules" "$prefix/lib/udev/rules.d/60-bootrgb.rules" 644
 install_file "$here/modules-load.d/bootrgb.conf" "$prefix/lib/modules-load.d/bootrgb.conf" 644
+install_file "$here/elogind/system-sleep/bootrgb" "$prefix/lib/elogind/system-sleep/bootrgb" 755
 
-for doc in README.md ARCHITECTURE.md config.example.json bootrgb.default; do
+for doc in README.md ARCHITECTURE.md NOTICE config.example.json bootrgb.default; do
 	install_file "$here/$doc" "$prefix/share/doc/bootrgb/$doc" 644
 done
 install_file "$here/grub/bootrgb.cfg" "$prefix/share/doc/bootrgb/bootrgb.cfg" 644
